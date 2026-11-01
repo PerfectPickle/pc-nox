@@ -85,7 +85,7 @@ States = Dict[str, Array]
 
 @functools.lru_cache(maxsize=None)
 def _children_of(config: GraphModelConfig) -> Dict[str, Tuple[str, ...]]:
-    """Cached `config.children()` (configs are hashable; this runs at trace time)."""
+    """Cached `config.children()`: ordinary children only (skip edges are excluded on purpose, see there)."""
     return config.children()
 
 
@@ -234,8 +234,18 @@ class GraphModel(eqx.Module, ModelBase):
             fields["children_curr"] = gather("children_curr", kids)
         if node.needs_control_input:
             fields["control_input"] = control_input
-        if node.needs_skips_td:
+        # Skip inputs are gathered from the spec's own lists, never from `config.children()`, so a skip
+        # edge can not leak into `parents_curr` / `children_curr`.
+        if node.needs_skip_parents_curr:
             fields["skip_parents_curr"] = combine([cur(p) for p in spec.skip_parents], layout)
+        if node.needs_skip_children_curr:
+            def kid(c):    # a child-side neighbour: the same rules as the `children_curr` loop above
+                if c in curr:
+                    return curr[c]
+                if zero_fill == "children" or self.config.spec(c).clamped:
+                    return jnp.zeros(self.config.spec(c).shape)
+                raise KeyError(f"node {spec.name!r} needs the current state of skip child {c!r}, which was not provided")
+            fields["skip_children_curr"] = combine([kid(c) for c in spec.skip_children], layout)
         return NodeInputs(**fields)
 
     # ------------------------------------------------------------------ #
@@ -291,8 +301,9 @@ class GraphModel(eqx.Module, ModelBase):
             bidirectional, and its children must be observed or already swept.
 
         A node with no prediction in the sweep direction (e.g. a released
-        data root in a "td" sweep) starts at zero, as the paper initialises
-        missing pixels. Clamped observations are used as given.
+        data root in a "td" sweep, or a bottom-up aux node in one) starts at
+        zero, as the paper initialises missing pixels. Clamped observations
+        are used as given.
         """
         direction = direction or self.config.init_direction
         if direction not in ("td", "bu"):

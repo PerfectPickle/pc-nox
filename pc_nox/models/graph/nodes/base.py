@@ -139,21 +139,21 @@ class NodeBase(eqx.Module):
     @abstractmethod
     def predict(self, inp: NodeInputs) -> NodePrediction:
         """Run every prediction path this node has, given `inp`.
-
-        Must return a "td" entry in `predictions` -- the TOP-DOWN
-        prediction, i.e. of this node's state from its PARENTS -- unless
-        the node is clamped. `GraphModel.init_activities` starts every
-        inferred (unclamped) node at its own "td" prediction, sweeping
-        parents before children, and validation rejects an unclamped node
-        that has none. Clamped nodes are data and are never initialised,
-        so they may return no "td" (`InputNode` returns nothing at all).
+        An inferred (unclamped) node must return at least one entry: usually
+        "td" -- the TOP-DOWN prediction, i.e. of this node's state from its
+        PARENTS. `GraphModel.init_activities` starts every inferred node at
+        its own prediction in the sweep direction (a node with none in that
+        direction starts at zero), and validation rejects an unclamped node
+        that predicts nothing. A bottom-up-only node (a "bu" aux node) is
+        allowed. Clamped nodes are data and are never initialised, so they
+        may return nothing at all (`InputNode`).
 
         "td" and "bu" name graph DIRECTIONS (parent -> child, and child ->
         parent), not task roles. In a supervised chain (image -> ... ->
         label) "td" is the DISCRIMINATIVE direction; in a latent-on-top
-        graph (latent -> ... -> image) it is the generative one. Only a
-        top-down initialisation sweep exists; there is currently no
-        bottom-up sweep, and the "bu" path is never used to initialise.
+        graph (latent -> ... -> image) it is the generative one. Both
+        initialisation sweeps exist (`config.init_direction`): "td" uses each
+        node's "td" prediction, "bu" its "bu" prediction.
 
         Every returned array must have shape `state_shape`.
         Read only the `inp` fields this node declares it needs; call
@@ -210,22 +210,12 @@ class NodeBase(eqx.Module):
         return False
 
     @property
-    def needs_skips_td(self) -> bool:
-        """Whether `predict` reads `inp.skip_parents_curr` (skip connection source nodes)."""
-        return False
-
-    @property
     def supports_bottom_up(self) -> bool:
         """Whether this node type CAN have a bottom-up (child-driven) path.
         Whether it is switched on is a separate, per-instance setting
         (`NodeSpec.bidirectional`); `validate_pairings` rejects switching
         it on for a node type that cannot support it.
         """
-        return False
-
-    @property
-    def needs_skips_bu(self) -> bool:
-        """Whether `predict` reads `inp.skip_children_curr` (skip connection source nodes)."""
         return False
 
     @property
@@ -253,11 +243,15 @@ class NodeBase(eqx.Module):
         return False
 
     @property
-    def needs_skip_parents_curr(self): 
+    def needs_skip_parents_curr(self) -> bool:
+        """Whether `predict` reads `inp.skip_parents_curr`: the combined state of the
+        spec's `skip_parents` (top-down outer-skip sources; see `NodeSpec`)."""
         return False
 
     @property
-    def needs_skip_children_curr(self): 
+    def needs_skip_children_curr(self) -> bool:
+        """Whether `predict` reads `inp.skip_children_curr`: the combined state of the
+        spec's `skip_children` (bottom-up outer-skip sources; see `NodeSpec`)."""
         return False
 
     # ------------------------------------------------------------------ #

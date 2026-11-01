@@ -99,6 +99,16 @@ class NodeSpec:
             time, or an image is generated from a label.
         weight_norm: Per-node override of the model-wide `weight_norm`
             ("none" | "variance"); None = inherit.
+        skip_parents: Sources of TOP-DOWN outer skips: this node's td prediction becomes
+            `act(W x + b) + skip(source)`. They are LEVEL-parents (strictly lower levels) but not
+            `parents`: they never enter `parents_curr`, and this node is not one of the source's
+            `children`, so a source's bottom-up path never sees it. A top-down aux node (a delayed
+            copy of one source) lists that source here (or, in "parents" wiring, in `parents`).
+        skip_children: Sources of BOTTOM-UP outer skips: this node's bu prediction becomes
+            `act(W_bu children) + skip(source)`. The mirror image. The source must sit at a strictly
+            HIGHER level: `X.skip_children` containing `Y` makes X a level-parent of Y. Needs the
+            bottom-up path, so `bidirectional` must not be False. A bottom-up aux node lists the
+            single node it copies here.
     """
     name: str
     kind: str
@@ -132,7 +142,7 @@ class NodeSpec:
         object.__setattr__(self, "shape", tuple(shape))
         object.__setattr__(self, "parents", tuple(self.parents))
         object.__setattr__(self, "skip_parents", tuple(self.skip_parents))
-        object.__setattr__(self, "skip_parents", tuple(self.skip_parents))
+        object.__setattr__(self, "skip_children", tuple(self.skip_children))     # JSON gives a list
         object.__setattr__(self, "highway_from_td", tuple(self.highway_from_td))
         object.__setattr__(self, "highway_from_bu", tuple(self.highway_from_bu))
 
@@ -155,13 +165,20 @@ class NodeSpec:
             errs.append(f"shape {self.shape} must be a non-empty tuple of positive ints")
         if len(set(self.all_parents)) != len(self.all_parents):
             errs.append(f"duplicate parents {self.all_parents}")
-        # Check for overlap between parents and skip_parents
+        # skip edges
         overlap = set(self.parents) & set(self.skip_parents)
         if overlap:
-            raise ValueError(
-                f"Invalid NodeSpec: 'skip_parents' overlaps with 'parents'. "
-                f"Overlapping elements: {overlap}"
-            )
+            errs.append(f"skip_parents overlaps with parents: {sorted(overlap)}")
+        for field in ("skip_parents", "skip_children"):
+            srcs = getattr(self, field)
+            if not all(isinstance(n, str) for n in srcs):
+                errs.append(f"{field} must be node names (strings), got {srcs}")
+            if self.name in srcs:
+                errs.append(f"{field} lists the node itself ({self.name!r})")
+        if len(set(self.skip_children)) != len(self.skip_children):
+            errs.append(f"duplicate skip_children {self.skip_children}")
+        if self.skip_children and self.bidirectional is False:
+            errs.append("skip_children feed the bottom-up path, so bidirectional must not be False")
         if self.alpha is not None and not (0.0 < self.alpha <= 1.0):
             errs.append(f"alpha must be in (0, 1], got {self.alpha}")
         if self.alpha is not None and self.clamped:
@@ -217,12 +234,24 @@ class NodeSpec:
 def _resolve_levels(by_name: Mapping[str, NodeSpec]) -> Tuple[Dict[str, int], List[str]]:
     """Resolve every node's level; detect cycles; check strict increase.
 
-    A node with `level=None` gets 1 + the deepest parent (0 for a root).
-    An explicit level is kept, but must exceed every parent's level.
+    A node with `level=None` gets 1 + the deepest level-parent (0 for a root).
+    An explicit level is kept, but must exceed every level-parent's level.
+
+    A node's LEVEL-parents are its `parents`, its `skip_parents`, and every node X
+    that lists it in `skip_children` (X must sit above it). The last rule is what
+    gives a bottom-up aux chain, whose nodes have no ordinary parents, levels
+    strictly between its skip source's and its consumer's.
     """
     resolved: Dict[str, int] = {}
     visiting: set = set()
     errors: List[str] = []
+    lists_as_skip_child: Dict[str, List[str]] = {n: [] for n in by_name}
+    for x, xs in by_name.items():
+        for y in xs.skip_children:
+            lists_as_skip_child[y].append(x)
+
+    def level_parents(name: str) -> Tuple[str, ...]:
+        return tuple(by_name[name].all_parents) + tuple(lists_as_skip_child[name])
 
     def level_of(name: str) -> Optional[int]:
         if name in resolved:
@@ -232,7 +261,7 @@ def _resolve_levels(by_name: Mapping[str, NodeSpec]) -> Tuple[Dict[str, int], Li
             return None
         visiting.add(name)
         spec = by_name[name]
-        parent_levels = [level_of(p) for p in spec.all_parents]
+        parent_levels = [level_of(p) for p in level_parents(name)]
         visiting.discard(name)
         if any(pl is None for pl in parent_levels):
             return None
@@ -244,11 +273,12 @@ def _resolve_levels(by_name: Mapping[str, NodeSpec]) -> Tuple[Dict[str, int], Li
         level_of(n)
     if not errors:
         for n, spec in by_name.items():
-            for p in spec.all_parents:
+            for p in level_parents(n):
                 if resolved[p] >= resolved[n]:
                     errors.append(
                         f"node {n!r} (level {resolved[n]}) has parent {p!r} at level "
-                        f"{resolved[p]}; parents must have strictly lower levels"
+                        f"{resolved[p]}; parents, skip parents and nodes listing it as a skip child "
+                        "must all have strictly lower levels"
                     )
     return resolved, errors
 
@@ -374,6 +404,9 @@ class GraphModelConfig:
                     errs.append(f"node {s.name!r} lists itself as a parent")
                 elif p not in by_name:
                     errs.append(f"node {s.name!r} has unknown parent {p!r}")
+            for c in s.skip_children:
+                if c != s.name and c not in by_name:
+                    errs.append(f"node {s.name!r} has unknown skip child {c!r}")
             # HEP
             for field in ("highway_from_td", "highway_from_bu"):
                 for src in getattr(s, field):
@@ -402,7 +435,7 @@ class GraphModelConfig:
         # data roots get a bottom-up-only path and leaves stay top-down-only (the paper's x1 / xL asymmetry).
         n_children = {s.name: 0 for s in canonical}
         for s in canonical:
-            for p in s.all_parents:
+            for p in s.parents:          # ordinary parents only: skip edges never feed a node's bottom-up input
                 n_children[p] += 1
         canonical = tuple(
             replace(s, bidirectional=bool(self.bidirectional and n_children[s.name] > 0)) if s.bidirectional is None else s
@@ -441,11 +474,17 @@ class GraphModelConfig:
         raise KeyError(f"no node named {name!r}; nodes: {self.names}")
 
     def children(self) -> Dict[str, Tuple[str, ...]]:
-        """name -> names of nodes that list it as a parent (the inverse of
-        `parents`), in canonical order."""
+        """name -> names of nodes that list it as a PARENT (the inverse of
+        `parents`), in canonical order.
+
+        Skip edges are deliberately NOT included. This is what the model gathers
+        into a node's `children_curr` (its bottom-up input), and a top-down aux
+        node is a copy of its source: as a regular child it would let the source's
+        bottom-up path predict itself from that copy. Skip edges are read directly
+        from `skip_parents` / `skip_children`, and only matter for level resolution."""
         out: Dict[str, List[str]] = {s.name: [] for s in self.node_specs}
         for s in self.node_specs:
-            for p in s.all_parents:
+            for p in s.parents:
                 out[p].append(s.name)
         return {k: tuple(v) for k, v in out.items()}
 

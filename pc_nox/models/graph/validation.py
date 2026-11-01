@@ -61,6 +61,15 @@ def validate_pairings(
             errors.append(f"{where}: needs parents but the spec lists none")
         if spec.parents and not node.needs_parents_curr:
             errors.append(f"{where}: spec lists parents {spec.parents} but this node type ignores them")
+        # skip wiring: the spec's lists and the node's declared needs must agree
+        if spec.skip_parents and not node.needs_skip_parents_curr:
+            errors.append(f"{where}: spec lists skip_parents {spec.skip_parents} but this node has no top-down skip path")
+        if node.needs_skip_parents_curr and not spec.skip_parents:
+            errors.append(f"{where}: has a top-down skip path but the spec lists no skip_parents")
+        if spec.skip_children and not node.needs_skip_children_curr:
+            errors.append(f"{where}: spec lists skip_children {spec.skip_children} but this node has no bottom-up skip path")
+        if node.needs_skip_children_curr and not spec.skip_children:
+            errors.append(f"{where}: has a bottom-up skip path but the spec lists no skip_children")
         if node.needs_parents_prev:
             for p in spec.parents:
                 if config.spec(p).clamped:
@@ -73,11 +82,10 @@ def validate_pairings(
         if node.needs_control_input and config.input_size == 0:
             errors.append(f"{where}: needs the control input but config.input_size is 0")
 
-        if not spec.clamped and "td" not in keys:
+        if not spec.clamped and not keys:
             errors.append(
-                f"{where}: an inferred (unclamped) node must return a 'td' prediction, "
-                f"but this node returns {sorted(keys) or 'no predictions'}; "
-                "a node that only carries data should be clamped=True"
+                f"{where}: an inferred (unclamped) node must return at least one prediction ('td' or 'bu'), "
+                "but this node returns none; a node that only carries data should be clamped=True"
             )
 
         if spec.release and not keys:

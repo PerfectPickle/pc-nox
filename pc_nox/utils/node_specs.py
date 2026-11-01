@@ -47,9 +47,9 @@ a node predicted from both sides settles on the AVERAGE of its neighbours, so a
 shared chain would interpolate between source and consumer instead of copying either.
 
 REQUIREMENTS ON THE LIBRARY (these helpers only set spec fields):
-  * NodeSpec fields `highway_from`, `skip_parents`, `skip_children`.
-  * config: `skip_parents` counts as a parent edge for level resolution, unknown-name
-    checks and `children()`. `X.skip_children` containing `Y` counts as X being a
+  * NodeSpec fields `highway_from_td`, `highway_from_bu`, `skip_parents`, `skip_children`.
+  * config: `skip_parents` counts as a parent edge for level resolution and unknown-name
+    checks, but NOT for `children()`. `X.skip_children` containing `Y` counts as X being a
     LEVEL-parent of Y, so bottom-up aux chains get aligned levels automatically.
   * model: skip edges NEVER feed `parents_curr` / `children_curr` (a td aux node is a
     copy of its source; as a regular child it would let the source's bottom-up path
@@ -229,7 +229,8 @@ def add_highways(
             `every` over this list (not over all specs) is what keeps aux nodes
             and clamped nodes from being counted.
         sources: Clamped node(s) whose error is broadcast to each checkpoint.
-            "label" means its top-down error; "img:bu" its bottom-up error.
+            "label" means its top-down error (written to `highway_from_td`);
+            "img:bu" its bottom-up error (`highway_from_bu`).
             May name a node that is not in `specs` (a partial network); the
             config validates it when the whole graph is assembled.
         every, offset: Checkpoint density, as in the paper's Table 2.
@@ -257,8 +258,10 @@ def add_highways(
     out = []
     for s in specs:
         if s.name in chosen:
-            merged = tuple(dict.fromkeys(s.highway_from + sources))       # order-preserving de-duplication
-            s = replace(s, highway_from=merged)
+            td = s.highway_from_td + tuple(n for n, path in parsed if path == "td")
+            bu = s.highway_from_bu + tuple(n for n, path in parsed if path == "bu")
+            s = replace(s, highway_from_td=tuple(dict.fromkeys(td)),         # order-preserving de-duplication
+                        highway_from_bu=tuple(dict.fromkeys(bu)))
         out.append(s)
     return tuple(out)
 
@@ -380,7 +383,8 @@ def add_skips(
                     link = {"skip_parents": (prev,)} if aux_wiring == "skip" else {"parents": (prev,)}
                     # bidirectional=False EXPLICITLY: left as None it would inherit a model-wide True and the node
                     # would settle on the average of its neighbours instead of copying its parent.
-                    aux = NodeSpec(name=name, kind=aux_kind, shape=src.shape, bidirectional=False, **link, **precision(k))
+                    aux = NodeSpec(name=name, kind=aux_kind, shape=src.shape, bidirectional=False,
+                                   options={"pathway": "td"}, **link, **precision(k))
                     cur[name] = aux
                     new_aux.append(aux)
                     prev = name

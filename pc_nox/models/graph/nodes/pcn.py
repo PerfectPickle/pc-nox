@@ -77,9 +77,9 @@ class PcnNode(NodeBase):
         if own_size <= 0:
             raise ValueError(f"own_size must be positive, got {own_size}")
         if bidirectional and (not child_size or child_size <= 0):
-            raise ValueError("bidirectional=True requires child_size (nonzero)")
+            raise ValueError("bidirectional=True requires a positive child_size")
         if skip_shape_td and (not parent_size or parent_size <= 0):
-            raise ValueError("bidirectional=True requires parent_size (nonzero)")
+            raise ValueError("skip_shape_td requires a positive parent_size (a top-down skip is added to the top-down prediction)")
 
         if skip_shape_bu and not bidirectional:
             raise ValueError("skip_shape_bu requires bidirectional=True")

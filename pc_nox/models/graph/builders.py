@@ -116,10 +116,14 @@ class BuildContext(NamedTuple):
         spec: The node's `NodeSpec`.
         parent_shape: Combined parent shape (per the kind's layout), or
             None if the node has no parents.
-        skip_parent_shape: Combined parent shape (per the kind's layout), or
-            None if the node has no parents.
+        skip_parents_shape: Combined shape of the top-down skip sources, or
+            None if there are none.
         child_shape: Combined child shape, or None unless the spec is
             `bidirectional`.
+        skip_children_shape: Combined shape of the bottom-up skip sources, or
+            None unless the spec is `bidirectional` and lists some.
+        activity_norm, activity_norm_inputs: Resolved activity-norm name and the
+            config's scope (see `nodes/activity_norm.py`).
         td_act_fn: Resolved top-down activation callable (spec override or model default).
         bu_act_fn: Resolved bottom-up activation callable (spec override or model default).
         input_size: The config's control-input width (0 = none).
@@ -302,16 +306,40 @@ def _build_pcn_conv(ctx: BuildContext) -> NodeBase:
 
 @register_node("aux", input_layout="spatial")
 def _build_aux(ctx: BuildContext) -> NodeBase:
+    """An identity node: a delayed copy of ONE neighbour, so a skip arrives in step with the main path.
+
+    option pathway="td" (default): a copy of a parent, predicted top-down. The source is listed in
+        `skip_parents` (recommended wiring) or, in the older "parents" wiring, in `parents`.
+        Must be bidirectional=False: a bottom-up path would pull its state toward its consumer.
+    option pathway="bu": a copy of a child, predicted bottom-up. The source is listed in
+        `skip_children`; the node has no parents and must be bidirectional=True.
+    """
     s, shape = ctx.spec, tuple(ctx.spec.shape)
-    _no_options(s)
+    opts = s.opts
+    unknown = set(opts) - {"pathway"}
+    _require(not unknown, s, f"takes no options other than 'pathway', got {sorted(unknown)}")
+    pathway = opts.get("pathway", "td")
+    _require(pathway in ("td", "bu"), s, f"pathway must be 'td' or 'bu', got {pathway!r}")
     _require(not s.clamped, s, "an aux node is an inferred state, so it must be clamped=False")
     _require(s.alpha is None, s, "an aux node has no memory, so alpha must be None")
-    _require(len(s.parents) == 1, s, f"an aux node copies exactly one parent, got {s.parents}")
-    _require(ctx.parent_shape == shape, s, f"parent shape {ctx.parent_shape} must equal the aux shape {shape} (identity map)")
-    if s.bidirectional:
-        # more than one child would be concatenated, so the equality check below also catches that
-        _require(ctx.child_shape == shape, s, f"a bidirectional aux node needs exactly one child of identical shape, got combined child shape {ctx.child_shape}")
-    return AuxNode(shape=shape, bidirectional=bool(s.bidirectional))
+    if pathway == "td":
+        _require(not s.skip_children, s, "a top-down aux node lists no skip_children")
+        _require(not s.bidirectional, s, "a top-down aux node is a plain copy of its source and must be "
+                 "bidirectional=False (set it explicitly: a model-wide bidirectional=True would otherwise apply)")
+        _require(len(s.parents) + len(s.skip_parents) == 1, s,
+                 f"a top-down aux node copies exactly one source, listed in skip_parents (or, in 'parents' wiring, "
+                 f"parents); got parents={s.parents}, skip_parents={s.skip_parents}")
+        via_skip = bool(s.skip_parents)
+        source_shape = ctx.skip_parents_shape if via_skip else ctx.parent_shape
+    else:
+        _require(not s.parents and not s.skip_parents, s, "a bottom-up aux node is predicted only from its skip child, "
+                 "so it lists no parents or skip_parents")
+        _require(bool(s.bidirectional), s, "a bottom-up aux node has a bottom-up path, so it must be bidirectional=True")
+        _require(len(s.skip_children) == 1, s, f"a bottom-up aux node copies exactly one skip child, got {s.skip_children}")
+        via_skip = False
+        source_shape = ctx.skip_children_shape
+    _require(source_shape == shape, s, f"source shape {source_shape} must equal the aux shape {shape} (identity map)")
+    return AuxNode(shape=shape, pathway=pathway, via_skip=via_skip)
 
 # --------------------------------------------------------------------------- #
 # Building

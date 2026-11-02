@@ -157,9 +157,10 @@ def make_activity_norms(
             the node has no such input (e.g. a root node has no "parents_curr").
             Fields that are None or outside `norm_inputs` get no entry.
     """
-    entry = resolve_activity_norm(activity_norm)
+    entry = resolve_activity_norm(activity_norm or "none")     # None means off, like "none"
     if entry is None:
         return {}
+    norm_inputs = norm_inputs or ()
     norms = {}
     for field, shape in sizes.items():
         if shape is None or field not in norm_inputs:

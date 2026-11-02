@@ -21,7 +21,7 @@ Modes (`SKIP_MODES`), selected with `make_skip_op(mode=...)`:
     ---------  -------------------  ---------------  ------------------------------------------------
     identity   none                 no               the default when shapes match; keeps the error path clean
     gain       learnable, per unit  no               starts at 1, so it begins as the identity
-    linear     learnable            yes              Linear (dense side) or strided 1x1 Conv2d (conv to conv)
+    linear     learnable            yes              Linear (dense side) or strided 1x1 Conv2d, or a transposed one to grow (conv to conv)
     pad        none                 yes              subsample H, W; zero-pad or truncate channels
     random     none (frozen)        yes              random projection regenerated from a seed each call
 
@@ -29,8 +29,11 @@ Modes (`SKIP_MODES`), selected with `make_skip_op(mode=...)`:
 The random matrix is regenerated from a static integer seed on every call (a constant under jit)
 instead of being stored, for that reason.
 
-Shapes are `(D,)` or `(C, H, W)`. Spatial size may only SHRINK, by an integer factor per axis (the H and W
-factors may differ): the skip source sits earlier in the network, where resolution is higher.
+Shapes are `(D,)` or `(C, H, W)`. Between two `(C, H, W)` shapes the spatial size must change by an integer factor
+per axis, in ONE direction (the H and W factors may differ). It SHRINKS for a top-down skip, whose source sits earlier
+in the network where resolution is higher, and GROWS for a bottom-up skip, whose source (the consumer) sits later and
+must be carried back up to the receiving node's finer grid. Shrinking subsamples (or uses a strided 1x1 conv);
+growing repeats pixels (or uses a transposed conv whose kernel equals its stride, so output pixels never overlap).
 """
 from math import prod
 from typing import Optional, Tuple
@@ -45,44 +48,48 @@ from .activity_norm import Gain
 SKIP_MODES = ("identity", "gain", "linear", "pad", "random")
 
 
-def _spatial_strides(skip_shape, own_shape):
-    """Integer (height, width) strides that take a skip source's spatial grid down to this node's.
+def _spatial_resample(skip_shape, own_shape):
+    """How a skip source's spatial grid maps onto this node's: `(kind, factor_h, factor_w)`.
 
-    Example: a skip of shape (64, 32, 32) feeding a node of shape (128, 16, 16) gives (2, 2); keeping every
-    second row and column of the skip lands exactly on the node's 16 x 16 grid. The strides are
-    returned separately because the two axes may shrink by different factors.
+    kind is "same" (nothing to do), "down" (the source is finer: keep every `factor`-th row and column) or "up"
+    (the source is coarser: repeat each pixel `factor` times). Example: a skip of shape (64, 32, 32) feeding a node
+    of shape (128, 16, 16) gives ("down", 2, 2); the reverse, a (128, 16, 16) source feeding a (64, 32, 32) node,
+    gives ("up", 2, 2). The two axes may use different factors, but must move in the same direction.
 
-    Both arguments must be `(C, H, W)`; the channel counts are ignored here (channels are handled by
-    the mode). Called once, at build time, so a bad shape fails with a clear message instead of
-    inside a traced function.
-
-    Args:
-        skip_shape: `(C, H, W)` of the skip source.
-        own_shape: `(C, H, W)` of the receiving node.
-
-    Returns:
-        `(stride_h, stride_w)`. `(1, 1)` means the spatial sizes already match.
+    Both arguments must be `(C, H, W)`; the channel counts are ignored here (channels are handled by the mode).
+    Called once, at build time, so a bad shape fails with a clear message instead of inside a traced function.
 
     Raises:
-        ValueError: if either spatial size of the skip is not an integer multiple of the node's, which
-            includes any attempt to upsample (the node's grid larger than the skip's).
+        ValueError: if H and W do not BOTH shrink or BOTH grow by integer factors.
     """
     (_, h_in, w_in), (_, h_out, w_out) = skip_shape, own_shape
-    if h_in % h_out or w_in % w_out:
-        raise ValueError(f"skip {skip_shape} -> {own_shape}: H, W must shrink by integer factors (no upsampling)")
-    return h_in // h_out, w_in // w_out
+    if (h_in, w_in) == (h_out, w_out):
+        return "same", 1, 1
+    if h_in >= h_out and w_in >= w_out and not (h_in % h_out or w_in % w_out):
+        return "down", h_in // h_out, w_in // w_out
+    if h_out >= h_in and w_out >= w_in and not (h_out % h_in or w_out % w_in):
+        return "up", h_out // h_in, w_out // w_in
+    raise ValueError(f"skip {skip_shape} -> {own_shape}: H and W must BOTH shrink, or BOTH grow, by integer factors")
+
+
+def _resample(x, kind, fh, fw):
+    """Apply `_spatial_resample`'s result to a `(C, H, W)` array (no parameters)."""
+    if kind == "down":
+        return x[:, ::fh, ::fw]
+    if kind == "up":
+        return jnp.repeat(jnp.repeat(x, fh, axis=1), fw, axis=2)          # nearest neighbour
+    return x
 
 
 class PadTruncateSkip(eqx.Module):
-    """No parameters. Conv: subsample H,W by integer strides, zero-pad or truncate channels (ResNet 'option A').
+    """No parameters. Conv: resample H,W by integer factors, zero-pad or truncate channels (ResNet 'option A').
     Dense or mixed: flatten, zero-pad or truncate, reshape."""
     in_shape: Tuple[int, ...] = eqx.field(static=True)
     own_shape: Tuple[int, ...] = eqx.field(static=True)
 
     def __call__(self, x):
         if len(self.in_shape) == 3 and len(self.own_shape) == 3:
-            sh, sw = _spatial_strides(self.in_shape, self.own_shape)
-            x = x[:, ::sh, ::sw]
+            x = _resample(x, *_spatial_resample(self.in_shape, self.own_shape))
             c_in, c_out = self.in_shape[0], self.own_shape[0]
             return jnp.pad(x, ((0, c_out - c_in), (0, 0), (0, 0))) if c_out > c_in else x[:c_out]
         flat, n = jnp.reshape(x, (-1,)), prod(self.own_shape)
@@ -93,7 +100,7 @@ class PadTruncateSkip(eqx.Module):
 class RandomProjectionSkip(eqx.Module):
     """Frozen random projection, never stored: regenerated from a static seed (so no leaf, no decay).
     Entries ~ N(0, 1/fan_in), which preserves RMS in expectation. Conv->conv uses a per-pixel
-    channel mix (a frozen 1x1 conv) after subsampling; a full dense matrix over (C,H,W) would be enormous."""
+    channel mix (a frozen 1x1 conv) after resampling; a full dense matrix over (C,H,W) would be enormous."""
     in_shape: Tuple[int, ...] = eqx.field(static=True)
     own_shape: Tuple[int, ...] = eqx.field(static=True)
     seed: int = eqx.field(static=True)
@@ -101,9 +108,9 @@ class RandomProjectionSkip(eqx.Module):
     def __call__(self, x):
         k = jr.PRNGKey(self.seed)
         if len(self.in_shape) == 3 and len(self.own_shape) == 3:
-            sh, sw = _spatial_strides(self.in_shape, self.own_shape)
+            x = _resample(x, *_spatial_resample(self.in_shape, self.own_shape))
             w = jr.normal(k, (self.own_shape[0], self.in_shape[0])) / jnp.sqrt(self.in_shape[0])
-            return jnp.einsum("oc,chw->ohw", w, x[:, ::sh, ::sw])
+            return jnp.einsum("oc,chw->ohw", w, x)
         n_in, n_out = prod(self.in_shape), prod(self.own_shape)
         w = jr.normal(k, (n_out, n_in)) / jnp.sqrt(n_in)
         return jnp.reshape(w @ jnp.reshape(x, (-1,)), self.own_shape)
@@ -131,9 +138,10 @@ def make_skip_op(
             "identity" -> no op (returns None). Shapes must match.
             "gain"     -> learnable per-unit (or per-channel, for `(C, H, W)`) scale, initialised at 1,
                           so the identity path is preserved at the start. Shapes must match.
-            "linear"   -> learnable projection: a `Linear` (any dense side, flattened) or a 1x1
-                          strided `Conv2d` (conv to conv, spatial size shrinking by an integer factor).
-            "pad"      -> no parameters: subsample H, W by integer strides, then zero-pad or truncate
+            "linear"   -> learnable projection: a `Linear` (any dense side, flattened); or, conv to conv, a 1x1
+                          strided `Conv2d` (spatial size shrinking by an integer factor) or a `ConvTranspose2d`
+                          with kernel = stride (spatial size growing by an integer factor).
+            "pad"      -> no parameters: subsample (or repeat) H, W by integer factors, then zero-pad or truncate
                           channels (the original ResNet "option A"); for dense or mixed shapes,
                           flatten and zero-pad or truncate. Truncating discards information.
             "random"   -> no learned parameters: a FROZEN random projection, regenerated from `seed`
@@ -147,7 +155,7 @@ def make_skip_op(
 
     Raises:
         ValueError: unknown mode; "identity" or "gain" with different shapes; or a conv-to-conv map
-            whose spatial size does not shrink by an integer factor (raised here, at build time,
+            whose H and W do not both shrink, or both grow, by integer factors (raised here, at build time,
             rather than during tracing).
     """
     skip_shape, own_shape = tuple(skip_shape), tuple(own_shape)
@@ -159,10 +167,10 @@ def make_skip_op(
     if mode in ("identity", "gain") and not same:
         raise ValueError(f"skip {skip_shape} -> {own_shape}: {mode!r} cannot change shape; use 'linear', 'pad' or 'random'")
 
-    # Conv-to-conv: validate once, at build time, and keep the (sh, sw) strides for the branches below.
-    # Raises unless H and W each shrink by an integer factor (no upsampling).
+    # Conv-to-conv: validate once, at build time, and keep the resampling for the "linear" branch below.
+    # Raises unless H and W each change by an integer factor, in the same direction.
     conv_to_conv = len(skip_shape) == 3 == len(own_shape)
-    strides = _spatial_strides(skip_shape, own_shape) if (conv_to_conv and mode in ("linear", "pad", "random")) else None
+    resample = _spatial_resample(skip_shape, own_shape) if (conv_to_conv and mode in ("linear", "pad", "random")) else None
 
     if mode == "identity": return None
     if mode == "gain":     return Gain(own_shape)
@@ -172,7 +180,10 @@ def make_skip_op(
     # mode == "linear"
     if not conv_to_conv:                                     # any dense side: flatten, Linear, reshape in apply_skip
         return eqx.nn.Linear(prod(skip_shape), prod(own_shape), use_bias=False, key=key)
-    return eqx.nn.Conv2d(skip_shape[0], own_shape[0], kernel_size=1, stride=strides, use_bias=False, key=key)
+    kind, fh, fw = resample
+    if kind == "up":                                         # a bottom-up skip: a coarse consumer back onto a fine grid
+        return eqx.nn.ConvTranspose2d(skip_shape[0], own_shape[0], kernel_size=(fh, fw), stride=(fh, fw), use_bias=False, key=key)
+    return eqx.nn.Conv2d(skip_shape[0], own_shape[0], kernel_size=1, stride=(fh, fw), use_bias=False, key=key)
 
 
 def apply_skip(op: Optional[eqx.Module], x: Array, own_shape: Tuple[int, ...]) -> Array:

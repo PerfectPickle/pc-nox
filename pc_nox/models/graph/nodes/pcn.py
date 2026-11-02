@@ -71,6 +71,9 @@ class PcnNode(NodeBase):
         activity_norm_inputs: Optional[Tuple[str, ...]] = (),   #  e.g. 'parents_curr'
         skip_shape_td: Optional[Tuple[int, ...]] = None,
         skip_shape_bu: Optional[Tuple[int, ...]] = None,
+        skip_mode_td: str = "auto",               # how the skip source is mapped onto this node (see nodes/skip.py)
+        skip_mode_bu: str = "auto",
+        skip_seed: int = 0,                       # only used by the frozen "random" skip mode
         *,
         key: PRNGKeyArray,
     ):

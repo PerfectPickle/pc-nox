@@ -43,7 +43,7 @@ from pc_nox.core.activations import ACT_FN_REGISTRY
 
 from .config import GraphModelConfig, NodeSpec
 from .nodes.base import NodeBase
-from .nodes.conv import PcnConvNode
+from .nodes.conv import PcnConvNode, CONV_OPTION_KEYS
 from .nodes.input import InputNode
 from .nodes.pcn import PcnNode
 from .nodes.aux import AuxNode
@@ -184,14 +184,27 @@ def _require(cond: bool, spec: NodeSpec, msg: str) -> None:
         raise ValueError(f"node {spec.name!r} (kind {spec.kind!r}): {msg}")
 
 
-def _no_options(spec: NodeSpec) -> None:
-    _require(not spec.options, spec, f"takes no options, got {dict(spec.options)}")
+# Options every skip-capable node accepts: the mode of its top-down / bottom-up skip op (see nodes/skip.py).
+SKIP_OPTION_KEYS = frozenset({"skip_td", "skip_bu"})
+
+
+def _no_options(spec: NodeSpec, allowed=()) -> None:
+    unknown = set(spec.opts) - set(allowed)
+    _require(not unknown, spec, f"takes no options other than {sorted(allowed) or 'none'}, got {sorted(unknown)}")
+
+
+def _skip_kwargs(ctx: BuildContext) -> dict:
+    """Constructor kwargs for the skip ops: the modes (spec options `skip_td` / `skip_bu`, default "auto") and a seed
+    for the frozen "random" mode, derived from the node NAME so a reloaded checkpoint regenerates the same matrix."""
+    o = ctx.spec.opts
+    return dict(skip_mode_td=o.get("skip_td", "auto"), skip_mode_bu=o.get("skip_bu", "auto"),
+                skip_seed=zlib.crc32(f"skip:{ctx.spec.name}".encode()) & 0x7FFFFFFF)
 
 
 @register_node("tpch_control", input_layout="flat")
 def _build_tpch_control(ctx: BuildContext) -> NodeBase:
     s = ctx.spec
-    _no_options(s)
+    _no_options(s, SKIP_OPTION_KEYS)
     _require(not s.parents, s, "a control node has no parents")
     _require(len(s.shape) == 1, s, f"shape must be 1-D, got {s.shape}")
     bi = bool(s.bidirectional)
@@ -206,13 +219,14 @@ def _build_tpch_control(ctx: BuildContext) -> NodeBase:
         activity_norm=ctx.activity_norm, activity_norm_inputs=ctx.activity_norm_inputs, key=ctx.key,
         skip_shape_td=ctx.skip_parents_shape,
         skip_shape_bu=ctx.skip_children_shape if bi else None,
+        **_skip_kwargs(ctx),
     )
 
 
 @register_node("tpch_hidden", input_layout="flat")
 def _build_tpch_hidden(ctx: BuildContext) -> NodeBase:
     s = ctx.spec
-    _no_options(s)
+    _no_options(s, SKIP_OPTION_KEYS)
     _require(bool(s.parents), s, "a hidden node needs at least one parent")
     _require(len(s.shape) == 1, s, f"shape must be 1-D, got {s.shape}")
     bi = bool(s.bidirectional)
@@ -228,13 +242,14 @@ def _build_tpch_hidden(ctx: BuildContext) -> NodeBase:
         activity_norm=ctx.activity_norm, activity_norm_inputs=ctx.activity_norm_inputs, key=ctx.key,
         skip_shape_td=ctx.skip_parents_shape,
         skip_shape_bu=ctx.skip_children_shape if bi else None,
+        **_skip_kwargs(ctx),
     )
 
 
 @register_node("tpch_obs", input_layout="flat")
 def _build_tpch_obs(ctx: BuildContext) -> NodeBase:
     s = ctx.spec
-    _no_options(s)
+    _no_options(s, {"skip_td"})
     _require(bool(s.parents), s, "an observation node needs at least one parent")
     _require(len(s.shape) == 1, s, f"shape must be 1-D, got {s.shape}")
     _require(s.alpha is None, s, "an observation node has no memory, so alpha must be None")
@@ -242,7 +257,8 @@ def _build_tpch_obs(ctx: BuildContext) -> NodeBase:
     return TpchObservationNode(
         obs_size=s.shape[0], parent_size=ctx.parent_shape[0], key=ctx.key,
         activity_norm=ctx.activity_norm, activity_norm_inputs=ctx.activity_norm_inputs, 
-        skip_shape_td=ctx.skip_parents_shape, 
+        skip_shape_td=ctx.skip_parents_shape,
+        skip_mode_td=_skip_kwargs(ctx)["skip_mode_td"], skip_seed=_skip_kwargs(ctx)["skip_seed"],
     )
 
 
@@ -269,8 +285,8 @@ def _build_pcn(ctx: BuildContext) -> NodeBase:
     s, bi = ctx.spec, bool(ctx.spec.bidirectional)
     _require(s.alpha is None, s, "a static PCN node has no memory, so alpha must be None")
     _require(len(s.shape) == 1, s, f"shape must be 1-D, got {s.shape}")
-    unknown = set(s.opts) - {"prior"}
-    _require(not unknown, s, f"takes no options other than 'prior', got {sorted(unknown)}")
+    unknown = set(s.opts) - {"prior"} - SKIP_OPTION_KEYS
+    _require(not unknown, s, f"takes no options other than 'prior' and {sorted(SKIP_OPTION_KEYS)}, got {sorted(unknown)}")
     return PcnNode(
         own_size=s.shape[0],
         parent_size=ctx.parent_shape[0] if ctx.parent_shape else None,
@@ -279,13 +295,14 @@ def _build_pcn(ctx: BuildContext) -> NodeBase:
         has_prior=bool(s.opts.get("prior", True)),
         activity_norm=ctx.activity_norm, activity_norm_inputs=ctx.activity_norm_inputs, 
         skip_shape_td=ctx.skip_parents_shape, skip_shape_bu=ctx.skip_children_shape,
-        key=ctx.key,
+        key=ctx.key, **_skip_kwargs(ctx),
     )
 
 def _conv_node(ctx: BuildContext, parent_shape) -> PcnConvNode:
     s = ctx.spec
-    #unknown = set(s.opts) - CONV_OPTION_KEYS          # keep the constant in conv.py and import it
-    #_require(not unknown, s, f"unknown conv options {sorted(unknown)}; allowed: {sorted(CONV_OPTION_KEYS)}")
+    unknown = set(s.opts) - CONV_OPTION_KEYS - SKIP_OPTION_KEYS
+    _require(not unknown, s, f"unknown conv options {sorted(unknown)}; allowed: {sorted(CONV_OPTION_KEYS | SKIP_OPTION_KEYS)}")
+    conv_opts = {k: v for k, v in s.opts.items() if k in CONV_OPTION_KEYS}
     bi = bool(s.bidirectional)
     return PcnConvNode(
         parent_shape=parent_shape, own_shape=s.shape,
@@ -294,7 +311,7 @@ def _conv_node(ctx: BuildContext, parent_shape) -> PcnConvNode:
         activity_norm=ctx.activity_norm, activity_norm_inputs=ctx.activity_norm_inputs, key=ctx.key,
         skip_shape_td=ctx.skip_parents_shape,
         skip_shape_bu=ctx.skip_children_shape if bi else None,
-        **dict(s.opts),
+        **conv_opts, **_skip_kwargs(ctx),
     )
 @register_node("pcn_conv", input_layout="spatial")
 def _build_pcn_conv(ctx: BuildContext) -> NodeBase:

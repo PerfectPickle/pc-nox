@@ -36,6 +36,12 @@ Conventions (see `NodeBase` / `NodeInputs`):
   update assumes a dense `outer(error, input)` weight gradient.
 * For a clamped image node, set `act_fn="identity"` on its `NodeSpec` so
   the readout is linear, as in the dense observation layer.
+* Outer skips (see `nodes/skip.py`): `skip_shape_td` / `skip_shape_bu` are the shapes of the combined skip
+  source on the top-down / bottom-up path. The skip is added AFTER the activation,
+  `pred = act(op(x)) + apply_skip(op_skip, skip_state, own_shape)`, mapped onto this node's `(C, H, W)` by
+  `make_skip_op`: an identity when the shapes match, otherwise (by default) a learned 1x1 conv that strides DOWN
+  for a top-down skip and a transposed conv that strides UP for a bottom-up one. A dense source is flattened and
+  projected by a `Linear`. `skip_mode_td` / `skip_mode_bu` pick another mode ("gain", "pad", "random", ...).
 """
 
 from math import prod
@@ -49,6 +55,7 @@ from jaxtyping import Array, PRNGKeyArray
 
 from .base import NodeBase, NodeInputs, NodePrediction, WeightEntry
 from .activity_norm import apply_affine, make_activity_norms
+from .skip import make_skip_op, apply_skip
 
 # Keys a NodeSpec.options dict may carry for this node (anything else is
 # rejected by `from_spec`, so typos fail loudly instead of being ignored).
@@ -141,6 +148,9 @@ class PcnConvNode(NodeBase):
         activity_norm_inputs: Optional[Tuple[str, ...]] = None,   #  e.g. 'parents_curr'
         skip_shape_td: Optional[Tuple[int, ...]] = None,
         skip_shape_bu: Optional[Tuple[int, ...]] = None,
+        skip_mode_td: str = "auto",               # how the skip source is mapped onto this node (see nodes/skip.py)
+        skip_mode_bu: str = "auto",
+        skip_seed: int = 0,                       # only used by the frozen "random" skip mode
         *,
         key: PRNGKeyArray,
     ):
@@ -158,6 +168,10 @@ class PcnConvNode(NodeBase):
             child_shape = tuple(child_shape)
             if len(child_shape) not in (1, 3):
                 raise ValueError(f"child_shape must be (D,) or (C, H, W), got {child_shape}")
+        if skip_shape_td is not None and parent_shape is None:
+            raise ValueError("skip_shape_td is added to the top-down prediction, but this node has no parent")
+        if skip_shape_bu is not None and not bidirectional:
+            raise ValueError("skip_shape_bu requires bidirectional=True")
 
         k_td = jr.fold_in(key, 0) 
         k_bu = jr.fold_in(key, 1)
@@ -228,9 +242,9 @@ class PcnConvNode(NodeBase):
                 _check_conv_output(self.op_bu, child_shape, own_shape, "bottom-up")
 
         self.has_skip_td = skip_shape_td is not None
-        self.op_skip_td = make_skip_op(skip_shape_td, own_shape, jr.fold_in(key, 2)) if self.has_skip_td else None
+        self.op_skip_td = make_skip_op(skip_shape_td, own_shape, jr.fold_in(key, 2), mode=skip_mode_td, seed=skip_seed) if self.has_skip_td else None
         self.has_skip_bu = skip_shape_bu is not None
-        self.op_skip_bu = make_skip_op(skip_shape_bu, own_shape, jr.fold_in(key, 3)) if self.has_skip_bu else None
+        self.op_skip_bu = make_skip_op(skip_shape_bu, own_shape, jr.fold_in(key, 3), mode=skip_mode_bu, seed=skip_seed + 1) if self.has_skip_bu else None
 
         # the norm exists exactly when its projection exists
         self.activity_norms = make_activity_norms(activity_norm, activity_norm_inputs, {
@@ -323,6 +337,6 @@ class PcnConvNode(NodeBase):
             for name, op in ops
         ]
         for name, op in (("op_skip_td", self.op_skip_td), ("op_skip_bu", self.op_skip_bu)):
-            if isinstance(op, eqx.nn.Linear):
-                entries.append(WeightEntry(f"{name}.weight", "ff", op.weight))
+            if isinstance(op, (eqx.nn.Linear, eqx.nn.Conv2d, eqx.nn.ConvTranspose2d)):    # Gain / pad / random: nothing to regularise
+                entries.append(WeightEntry(f"{name}.weight", "ff", jnp.reshape(op.weight, (op.weight.shape[0], -1))))
         return entries

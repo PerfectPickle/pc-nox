@@ -496,17 +496,110 @@ def make_tpch_specs(
     bu_skip_mode: str = "auto",
     aux_wiring: str = "skip",
 ) -> Tuple[NodeSpec, ...]:
-    """One-tail tPC-H network: core (control) -> h0 ... h{n-1} -> obs (clamped).
+    """Builds a one-tail tPC-H network: a control core, a chain of hidden nodes, and a clamped observation node.
 
-    Widths run from `min_width` at the core to `obs_dim` at the observation node
-    (see `layer_widths`). Names: "core", "h0".., "obs". Highways, if enabled,
-    broadcast the obs node's error to every `highway_every`-th hidden node. Skips
-    (`skip_span` set) run over the hidden chain; the tPC-H node classes must
-    implement them (see `add_skips`). `bidirectional` is applied to core and hidden
-    nodes only: the observation readout has no bottom-up path.
+    The network is a single chain of `num_hidden + 2` nodes:
 
-    This returns specs only. The control input's width, `input_size`, belongs to the
-    model-wide config: use `make_tpch_config` to set it.
+        core (tpch_control) -> h0 -> h1 -> ... -> h{n-1} (tpch_hidden) -> obs (tpch_obs, clamped)
+
+    Two optional features are layered on top of that chain: Error Highways (`highway_*`) and residual skip
+    connections (`skip_*`, `bu_skip_*`, `aux_wiring`).
+
+    Skip vocabulary. A skip block jumps over `skip_span` hops of the hidden chain. Its SOURCE is the earlier hidden
+    node and its CONSUMER the node `skip_span` steps later.
+      * A top-down (td) skip carries the source's state DOWN to the consumer, whose top-down prediction becomes
+        `f(...) + skip(source)`.
+      * A bottom-up (bu) skip is the mirror image: it carries the consumer's state back UP to the source, whose
+        bottom-up prediction becomes `g(...) + skip(consumer)`.
+      * Auxiliary ("aux") nodes are weightless identity copies placed along a skip, one per bypassed layer. They
+        delay the skip so that it reaches its destination in the same number of inference steps as the main path.
+
+    This function returns node specs only. Model-wide settings, such as the control input's width (`input_size`)
+    or the highway strength (`highway_alpha`), live on `GraphModelConfig`; use `make_tpch_config` to set them in
+    the same call.
+
+    Args:
+        obs_dim: Width of the observation node `obs`, the clamped leaf that holds the data.
+        num_hidden: Number of hidden nodes, `h0` ... `h{num_hidden-1}`. Must be at least 1.
+        min_width: Width of the control node `core`, and the smallest width a hidden node may have. Layer widths
+            run from this value at `core` to `obs_dim` at `obs`.
+        width_profile: Shape of the widths in between. "linear" (default) is a straight line; "hourglass" shrinks
+            the linear value smoothly to half in the middle; "barrel" grows it smoothly to double in the middle.
+            Interior widths are rounded and floored at `min_width`.
+        td_act_fn: Name of the activation (a key of `ACT_FN_REGISTRY`, e.g. "tanh") on the top-down prediction of
+            `core` and the hidden nodes. None inherits the model-wide default. Not applied to `obs`, which is a
+            linear readout.
+        bu_act_fn: Same, for the bottom-up prediction. Only used by bidirectional nodes.
+        bidirectional: Whether `core` and the hidden nodes also predict themselves from their children (the
+            bottom-up path). None (default) inherits the model-wide default, which a node uses only if it has
+            children. True or False forces it on every `core` and hidden node. Never applied to `obs`, which has
+            no bottom-up path.
+        alpha: Leak rate of the temporal (`core` and hidden) nodes. The top-down prediction becomes
+            `(1 - alpha) * own_previous_state + alpha * f(pre)`, so smaller values mean longer memory. None (or 0)
+            disables the leak. Never applied to `obs`, which has no memory.
+        obs_energy: Registry name of the energy that scores `obs` against the data: "pc" (squared error) or "ce"
+            (cross-entropy, treating the prediction as logits; for classification). None inherits the model-wide
+            default. If highways are used, `obs` must have a plain energy ("pc" or "ce"): the "meta" energies
+            cannot supply highway errors.
+        highway_every: Turns on Error Highways. Every `highway_every`-th hidden node (counting from
+            `highway_offset`) becomes a checkpoint that is sent `obs`'s top-down error directly at every inference
+            step, through a fixed random matrix, instead of waiting for it to travel back through the chain.
+            1 means every hidden node, 2 every other node. None (default) disables highways. This only marks the
+            checkpoints: their strength is `highway_alpha` on `GraphModelConfig`, which must be above 0 for the
+            highways to have any effect.
+        highway_offset: Index of the first checkpoint among the hidden nodes (0 is `h0`). With `highway_every=2`,
+            offset 0 gives h0, h2, h4, ... and offset 1 gives h1, h3, h5, ... Ignored unless `highway_every` is set.
+        skip_span: Turns on skips, and sets how many hops of the hidden chain each one jumps over (at least 2). A
+            span of 3 runs a skip from `h0` to `h3`, bypassing `h1` and `h2`. Skips use the hidden chain only, not
+            `core` or `obs`. None (default) disables skips, and then every other skip argument (`skip_every`,
+            `skip_via`, `bu_skip_via`, `skip_mode`, `bu_skip_mode`, `aux_wiring`) is ignored. In particular,
+            `bu_skip_via` has no effect without `skip_span`.
+        skip_every: Spacing between the starts of successive blocks. None (default) means `skip_span`, so blocks
+            follow each other and share their end nodes (span 3 gives h0->h3, h3->h6, ...). A smaller value
+            overlaps them (span 2 with every 1 gives h0->h2, h1->h3, ...).
+        skip_via: Kind of top-down skip. "aux" (default) routes it through `skip_span - 1` auxiliary nodes that
+            copy the source, named `{consumer}_aux{k}`, so it arrives in step with the main path. "direct" lets the
+            consumer read the source itself; the skip then arrives early, which makes it a useful baseline (and
+            `make_config` warns that it is unsynchronised). None turns top-down skips off, e.g. to use only
+            `bu_skip_via`.
+        bu_skip_via: Kind of bottom-up skip, with the same choices as `skip_via`; None (default) means no
+            bottom-up skips. "aux" routes it through `skip_span - 1` auxiliary nodes that copy the consumer, named
+            `{source}_bu_aux{m}`, so it too arrives in step with the main path. "direct" lets the source read the
+            consumer itself. Needs `skip_span`. It makes each block's source node bidirectional, so combining it
+            with `bidirectional=False` raises an error.
+        skip_mode: How the consumer maps the top-down skip signal onto its own width. "auto" (default) passes it
+            through unchanged if the widths match, and otherwise applies a learned linear projection. Other
+            choices: "linear" always learns a matrix; "gain" learns a per-unit scale starting at 1; "identity"
+            passes it through unchanged; "pad" zero-pads or truncates, with no parameters; "random" uses a frozen
+            random projection, with no trained parameters. "identity" and "gain" need the source and consumer to
+            have the same width (with the linear `width_profile`, only when `min_width == obs_dim`).
+        bu_skip_mode: The same choices, for the source's bottom-up skip.
+        aux_wiring: How top-down aux nodes are attached to their source. "skip" (default, recommended) uses
+            `skip_parents`, so an aux copy is not counted among its source's children. "parents" uses ordinary
+            `parents`; in a bidirectional network that feeds the source a copy of its own state through its
+            bottom-up path. Only affects `skip_via="aux"`: bottom-up aux nodes always use `skip_children`.
+
+    Returns:
+        A tuple of `NodeSpec`: `core`, `h0` ... `h{n-1}`, `obs`, followed by any aux nodes. Pass it to
+        `make_config` or `GraphModelConfig`.
+
+    Raises:
+        ValueError: If `num_hidden < 1`; if `width_profile`, `skip_via`, `bu_skip_via` or `aux_wiring` is not one of
+            its allowed values; if no skip block of `skip_span` fits in the hidden chain; if `skip_span` is set
+            while `skip_via` and `bu_skip_via` are both None; if bottom-up skips are combined with
+            `bidirectional=False`; or if "identity" or "gain" is requested for a block whose source and consumer
+            differ in width.
+
+    Example:
+        >>> specs = make_tpch_specs(
+        ...     obs_dim=64, num_hidden=8, min_width=8,
+        ...     highway_every=2,                  # h0, h2, h4, h6 receive obs's error
+        ...     skip_span=3, bu_skip_via="aux",   # skips h0->h3 and h3->h6, in both directions
+        ... )
+        >>> [s.name for s in specs]
+        ['core', 'h0', 'h1', 'h2', 'h3', 'h4', 'h5', 'h6', 'h7', 'obs',
+         'h3_aux1', 'h3_aux2', 'h6_aux1', 'h6_aux2',            # top-down aux chains (named by consumer)
+         'h0_bu_aux1', 'h0_bu_aux2', 'h3_bu_aux1', 'h3_bu_aux2']  # bottom-up aux chains (named by source)
     """
     if num_hidden < 1:
         raise ValueError("num_hidden must be >= 1")

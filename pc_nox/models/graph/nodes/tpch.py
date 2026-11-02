@@ -7,8 +7,19 @@
 All three expect FLAT (1-D) inputs, so they are registered with
 `input_layout="flat"` (see `builders.py`).
 
-All three support activity normalisation (handle affine aspect), skip connections.
-Control and Hidden support bottom up pathway (including skip), i.e. bidirectionality.
+All three support activity normalisation (the affine part; the model applies the statistic) and outer skip
+connections (see `nodes/skip.py`). Control and Hidden also support the bottom-up pathway, and so bottom-up skips.
+
+SKIPS. A skip is added to the prediction AFTER the activation and, for a leaky node, AFTER the leaky mix, so it keeps
+unit gain whatever `alpha` is:
+
+    td:  pred = (1 - alpha) * z_{t-1} + alpha * f(pre) + skip(skip_parents_curr)
+    bu:  pred = g(W_bu @ children)                     + skip(skip_children_curr)
+
+The skip source is read at the CURRENT time step (`skip_*_curr`), never from t-1, so a skip adds no recurrence. Skip
+sources arrive flattened (these nodes use the "flat" layout), so `skip_shape_*` is always 1-D. The control node is a
+root, so a top-down skip into it can only come from another root. The observation node has a top-down skip only (a
+skip into its linear readout; its pre-activation is the prediction, skip included).
 
 Eligibility traces: `supports_trace` is left False for now. The trace
 hooks arrive with the eligibility step (a `trace_inputs` method on the
@@ -63,6 +74,9 @@ class TpchControlNode(NodeBase):
         activity_norm_inputs: Tuple[str, ...] = ("control_input", "children_curr"),
         skip_shape_td: Optional[Tuple[int, ...]] = None,
         skip_shape_bu: Optional[Tuple[int, ...]] = None,
+        skip_mode_td: str = "auto",               # how the skip source is mapped onto this node (see nodes/skip.py)
+        skip_mode_bu: str = "auto",
+        skip_seed: int = 0,                       # only used by the frozen "random" skip mode
         *,
         key: PRNGKeyArray,
     ):
@@ -90,9 +104,9 @@ class TpchControlNode(NodeBase):
             self.op_bu = eqx.nn.Linear(child_size, own_size, use_bias=True, key=k_bu)
         
         self.has_skip_td = skip_shape_td is not None
-        self.op_skip_td = make_skip_op(skip_shape_td, (own_size,), jr.fold_in(key, 2)) if self.has_skip_td else None
+        self.op_skip_td = make_skip_op(skip_shape_td, (own_size,), jr.fold_in(key, 2), mode=skip_mode_td, seed=skip_seed) if self.has_skip_td else None
         self.has_skip_bu = skip_shape_bu is not None
-        self.op_skip_bu = make_skip_op(skip_shape_bu, (own_size,), jr.fold_in(key, 3)) if self.has_skip_bu else None
+        self.op_skip_bu = make_skip_op(skip_shape_bu, (own_size,), jr.fold_in(key, 3), mode=skip_mode_bu, seed=skip_seed + 1) if self.has_skip_bu else None
 
         # the norm exists exactly when its projection exists
         self.activity_norms = make_activity_norms(activity_norm, activity_norm_inputs, {
@@ -230,6 +244,9 @@ class TpchHiddenNode(NodeBase):
         activity_norm_inputs: Tuple[str, ...] = ("parents_curr", "children_curr"),
         skip_shape_td: Optional[Tuple[int, ...]] = None,
         skip_shape_bu: Optional[Tuple[int, ...]] = None,
+        skip_mode_td: str = "auto",               # how the skip source is mapped onto this node (see nodes/skip.py)
+        skip_mode_bu: str = "auto",
+        skip_seed: int = 0,                       # only used by the frozen "random" skip mode
         *,
         key: PRNGKeyArray,
     ):
@@ -257,9 +274,9 @@ class TpchHiddenNode(NodeBase):
             self.op_bu = eqx.nn.Linear(child_size, own_size, use_bias=True, key=k_bu)
         
         self.has_skip_td = skip_shape_td is not None
-        self.op_skip_td = make_skip_op(skip_shape_td, (own_size,), jr.fold_in(key, 2)) if self.has_skip_td else None
+        self.op_skip_td = make_skip_op(skip_shape_td, (own_size,), jr.fold_in(key, 2), mode=skip_mode_td, seed=skip_seed) if self.has_skip_td else None
         self.has_skip_bu = skip_shape_bu is not None
-        self.op_skip_bu = make_skip_op(skip_shape_bu, (own_size,), jr.fold_in(key, 3)) if self.has_skip_bu else None
+        self.op_skip_bu = make_skip_op(skip_shape_bu, (own_size,), jr.fold_in(key, 3), mode=skip_mode_bu, seed=skip_seed + 1) if self.has_skip_bu else None
 
         # the norm exists exactly when its projection exists
         self.activity_norms = make_activity_norms(activity_norm, activity_norm_inputs, {
@@ -358,38 +375,40 @@ class TpchHiddenNode(NodeBase):
 
 
 class TpchObservationNode(NodeBase):
-    """Leaf node: a pure linear readout `y_hat = C s_t` of its (combined)
+    """Leaf node: a linear readout `y_hat = C s_t (+ skip)` of its (combined)
     parent's CURRENT state. No memory, no nonlinearity. Normally `clamped`
     (its target is observed data), with its loss chosen by the spec's
     `energy` ("pc" for squared error, "ce" for cross-entropy on logits).
+
+    An optional top-down skip is added to the readout. Being linear, the node's
+    pre-activation IS its prediction, skip included.
     """
     activity_norms: Dict[str, eqx.Module]          # activity normalisation targets (e.g. 'parents_curr') and Modules
     op_parents_curr: eqx.nn.Linear
     op_skip_td: Optional[eqx.Module]
 
-    skip_shape_td: Optional[Tuple[int, ...]] = None
     has_skip_td: bool = eqx.field(static=True) # whether this node receives outer (i.e. external to act_fn) skip connection input in the top-down pathway
 
     def __init__(
-        self, 
-        obs_size: int, 
-        parent_size: int, 
-        activity_norm: str = None, 
-        activity_norm_inputs: Tuple[str, ...] = ("parents_curr"),
+        self,
+        obs_size: int,
+        parent_size: int,
+        activity_norm: str = "none",
+        activity_norm_inputs: Tuple[str, ...] = ("parents_curr",),
         skip_shape_td: Optional[Tuple[int, ...]] = None,
-        *, 
-        key: PRNGKeyArray):
+        skip_mode_td: str = "auto",
+        skip_seed: int = 0,
+        *,
+        key: PRNGKeyArray,
+    ):
         if parent_size <= 0:
-            raise ValueError(f"TpchHiddenNode requires positive, nonzero parent_size")
+            raise ValueError("TpchObservationNode requires a positive, nonzero parent_size")
         if obs_size <= 0:
             raise ValueError(f"obs_size must be positive, got {obs_size}")
-        self.op_parents_curr = eqx.nn.Linear(parent_size, obs_size, use_bias=False, key=key)
+        self.op_parents_curr = eqx.nn.Linear(parent_size, obs_size, use_bias=False, key=key)     # same key as before: weights stay comparable with TpchModel
         self.has_skip_td = skip_shape_td is not None
-        self.op_skip_td = make_skip_op(skip_shape_td, (own_size,), jr.fold_in(key, 2)) if self.has_skip_td else None
-        # the norm exists exactly when its projection exists
-        self.activity_norms = make_activity_norms(activity_norm, activity_norm_inputs, {
-            "parents_curr":  (parent_size,) if self.op_parents_curr is not None else None,
-        })
+        self.op_skip_td = make_skip_op(skip_shape_td, (obs_size,), jr.fold_in(key, 2), mode=skip_mode_td, seed=skip_seed) if self.has_skip_td else None
+        self.activity_norms = make_activity_norms(activity_norm, activity_norm_inputs, {"parents_curr": (parent_size,)})
 
     @property
     def state_shape(self) -> Tuple[int, ...]:
@@ -397,29 +416,31 @@ class TpchObservationNode(NodeBase):
 
     @property
     def prediction_keys(self) -> Tuple[str, ...]:
-        keys = ("td",) if (self.op_parents_curr is not None) else ()
-        return keys
+        return ("td",)
 
     @property
     def provides_pre_activations(self) -> bool:
         return True
 
     @property
-    def normed_inputs(self): 
+    def normed_inputs(self):
         return tuple(self.activity_norms)
 
+    @property
+    def needs_skip_parents_curr(self) -> bool:
+        return self.has_skip_td
+
     def predict(self, inp: NodeInputs) -> NodePrediction:
-        """y_hat_t = C @ z_t  (no activation function -- pure linear readout)"""
+        """y_hat_t = C @ z_t (+ skip)  (no activation function -- pure linear readout)"""
         self.check_inputs(inp)
         x = apply_affine(self.activity_norms, "parents_curr", inp.parents_curr)
-
         y_hat = self.op_parents_curr(x)
         if self.has_skip_td:
-            y_hat += apply_skip(self.op_skip_td, inp.skip_parents_curr, self.state_shape)
+            y_hat = y_hat + apply_skip(self.op_skip_td, inp.skip_parents_curr, self.state_shape)
         return NodePrediction({"td": y_hat}, {"td": y_hat})   # linear: pre-activation == prediction
 
     def weight_entries(self) -> List[WeightEntry]:
         entries = [WeightEntry("op_parents_curr.weight", "ff", self.op_parents_curr.weight)]
         if isinstance(self.op_skip_td, eqx.nn.Linear):
-            entries.append(WeightEntry(f"op_skip_td.weight", "ff", self.op_skip_td.weight))
+            entries.append(WeightEntry("op_skip_td.weight", "ff", self.op_skip_td.weight))
         return entries

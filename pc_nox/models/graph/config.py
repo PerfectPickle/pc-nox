@@ -38,6 +38,8 @@ the built nodes live in `validation.py`.
 from dataclasses import dataclass, replace
 from typing import Any, Dict, List, Mapping, Optional, Tuple
 
+from pc_nox.core.eligibility import AlphaSpec, canonicalise_alpha, is_vector_alpha
+
 _SCOPES = ("all", "rec", "ff")
 _ACTIVITY_REG_TYPES = ("l1", "l2")
 _TRACE_MODES = ("readout", "accumulate")
@@ -84,7 +86,10 @@ class NodeSpec:
             `observation[name]`) rather than inferred.
         bidirectional: Whether the node also has a bottom-up path from its
             children.
-        alpha: tPC-E leak rate; None = non-leaky.
+        alpha: tPC-E leak rate: `None` (non-leaky), a scalar float in `(0, 1]`,
+            or a fixed per-unit tuple/sequence of floats in `(0, 1]` of length
+            `shape[0]` (1-D dense temporal nodes only; requires
+            `GraphModelConfig.trace_mode="accumulate"`).
         energy, td_act_fn, bu_act_fn, weight_decay, orthogonal_penalty, activity_decay:
             Per-node overrides; None = inherit the model-wide default.
         options: Node-specific constructor options (kernel size, stride,
@@ -138,7 +143,7 @@ class NodeSpec:
     weight_decay: Optional[float] = None
     orthogonal_penalty: Optional[float] = None
     activity_decay: Optional[float] = None
-    alpha: Optional[float] = None
+    alpha: Optional[AlphaSpec] = None
 
     def __post_init__(self):
         # --- coerce JSON-round-tripped / convenient forms to canonical ones so the spec stays hashable
@@ -183,8 +188,23 @@ class NodeSpec:
             errs.append(f"duplicate skip_children {self.skip_children}")
         if self.skip_children and self.bidirectional is False:
             errs.append("skip_children feed the bottom-up path, so bidirectional must not be False")
-        if self.alpha is not None and not (0.0 < self.alpha <= 1.0):
-            errs.append(f"alpha must be in (0, 1], got {self.alpha}")
+        if self.alpha is not None:
+            if is_vector_alpha(self.alpha):
+                if len(self.shape) != 1:
+                    errs.append(f"per-unit alpha requires a 1-D shape, got {self.shape}")
+                else:
+                    expected_size = self.shape[0] if (isinstance(self.shape[0], int) and self.shape[0] > 0) else None
+                    try:
+                        object.__setattr__(
+                            self, "alpha", canonicalise_alpha(self.alpha, expected_size=expected_size)
+                        )
+                    except ValueError as e:
+                        errs.append(str(e))
+            else:
+                try:
+                    object.__setattr__(self, "alpha", canonicalise_alpha(self.alpha))
+                except ValueError as e:
+                    errs.append(str(e))
         if self.alpha is not None and self.clamped:
             errs.append("a clamped node cannot be leaky (alpha)")
         for f in ("weight_decay", "orthogonal_penalty", "activity_decay"):
@@ -393,6 +413,15 @@ class GraphModelConfig:
         #  The registry lives in nodes/norm.py and custom norms may be registered after
         #  the config is created, so that check happens at build time instead, like
         #  `resolve_act_fn` does for activation names.)
+
+        # Per-unit vector alpha requires matrix-shaped traces ("accumulate" mode), since each
+        # output unit has its own decay rate alpha_i.
+        vec_alpha_nodes = [s.name for s in specs if is_vector_alpha(s.alpha)]
+        if vec_alpha_nodes and self.trace_mode != "accumulate":
+            errs.append(
+                f"per-unit vector alpha on node(s) {vec_alpha_nodes} requires "
+                f"trace_mode='accumulate' (matrix-shaped traces), got trace_mode={self.trace_mode!r}"
+            )
 
         # --- graph structure
         if not specs:

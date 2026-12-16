@@ -10,12 +10,14 @@ pulling in the layer/model classes too.
 from dataclasses import dataclass
 from typing import Optional, Tuple
 
+from pc_nox.core.eligibility import AlphaSpec, canonicalise_alpha, is_vector_alpha
+
 
 # frozen to ensure hashable for JAX compilation
 @dataclass(frozen=True)
 class TpchConfig:
     control_layer_size: int  # Control layer width
-    hidden_sizes: Tuple[int]  # Ordered from top (just below control) to bottom (just above obs). Tuple is hashable, unlike List
+    hidden_sizes: Tuple[int, ...]  # Ordered from top (just below control) to bottom (just above obs). Tuple is hashable, unlike List
     obs_size: int  # Observation / sensory layer width
     input_size: int = 0  # Control input (optional)
     act_fn: str = "tanh"  # Activation function name, used as lookup key in ACT_FN_REGISTRY
@@ -26,10 +28,49 @@ class TpchConfig:
     orthogonal_scope: str = "rec"  # Which weights orthogonal_penalty applies to: 'rec' (default, only weights guaranteed square), 'all', or 'ff'
     activity_decay: float = 0.0  # Coefficient for L1/L2 penalty on current states/activities (0 = disabled)
     activity_reg_type: str = "l1"  # Norm used by activity_decay ('l1' | 'l2')
-    control_alpha: Optional[float] = None  # tPC-E leak rate for the control layer (see TpchControlLayer); None = disabled
-    hidden_alphas: Optional[Tuple[Optional[float], ...]] = None  # tPC-E leak rate per hidden layer (same order as hidden_sizes); None = disabled for all, or per-entry None disables that one layer only
+    control_alpha: Optional[AlphaSpec] = None  # tPC-E leak rate for the control layer (scalar float or per-unit tuple of length control_layer_size); None = disabled
+    hidden_alphas: Optional[Tuple[Optional[AlphaSpec], ...]] = None  # tPC-E leak rate per hidden layer (scalar float, per-unit tuple, or None per entry, same order as hidden_sizes); None = disabled for all
     observation_groups: Optional[Tuple[Tuple[str, int, str], ...]] = None  # (name, size, loss) per node group for a heterogeneous observation layer (see TpchHeterogeneousObservationLayer); None = plain homogeneous TpchObservationLayer (default, unchanged)
-    trace_mode: str = "readout"  # Which convention places f' in the eligibility-trace weight update, for leaky layers. 'readout' (default): f' applied fresh at read-out time, uniformly over the trace's whole history (vector-shaped trace, cheaper). 'accumulate': each step's own f' baked into the trace's own accumulation (matrix-shaped trace, matching the weight's shape -- more memory, arguably more faithful to a literal extension of the source paper's derivation). Identical results at alpha=1 regardless of mode; NOT equivalent for alpha<1 spanning several steps. See eligibility.py and tPC-HE.md section 8.
+    trace_mode: str = "readout"  # Which convention places f' in the eligibility-trace weight update, for leaky layers. 'readout' (default, scalar alpha only): vector-shaped trace. 'accumulate' (required for per-unit vector alpha): matrix-shaped trace with each step's own f' baked into accumulation.
+
+    def __post_init__(self):
+        # Coerce JSON-loaded lists back to hashable tuples
+        hidden_sizes = tuple(self.hidden_sizes)
+        object.__setattr__(self, "hidden_sizes", hidden_sizes)
+
+        if self.observation_groups is not None:
+            object.__setattr__(
+                self, "observation_groups", tuple(tuple(g) for g in self.observation_groups)
+            )
+
+        if self.trace_mode not in ("readout", "accumulate"):
+            raise ValueError(f"trace_mode must be 'readout' or 'accumulate', got {self.trace_mode!r}")
+
+        ctrl_alpha = canonicalise_alpha(self.control_alpha, expected_size=self.control_layer_size)
+        object.__setattr__(self, "control_alpha", ctrl_alpha)
+
+        if self.hidden_alphas is not None:
+            if len(self.hidden_alphas) != len(hidden_sizes):
+                raise ValueError(
+                    f"hidden_alphas must have one entry per hidden layer: "
+                    f"got {len(self.hidden_alphas)} for {len(hidden_sizes)} hidden layers"
+                )
+            h_alphas = tuple(
+                canonicalise_alpha(a, expected_size=size)
+                for a, size in zip(self.hidden_alphas, hidden_sizes)
+            )
+            object.__setattr__(self, "hidden_alphas", h_alphas)
+        else:
+            h_alphas = None
+
+        has_vector_alpha = is_vector_alpha(ctrl_alpha) or (
+            h_alphas is not None and any(is_vector_alpha(a) for a in h_alphas)
+        )
+        if has_vector_alpha and self.trace_mode != "accumulate":
+            raise ValueError(
+                "per-unit vector alpha requires trace_mode='accumulate' "
+                f"(matrix-shaped traces), got trace_mode={self.trace_mode!r}"
+            )
 
 
 def scopes_overlap(scope_a: str, scope_b: str) -> bool:

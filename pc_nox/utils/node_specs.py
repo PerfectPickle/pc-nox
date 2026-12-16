@@ -72,6 +72,7 @@ import warnings
 from dataclasses import replace
 from typing import Callable, Iterable, List, NamedTuple, Optional, Sequence, Tuple, Union
 
+from pc_nox.core.eligibility import is_vector_alpha, log_spaced_alphas
 from pc_nox.models.graph.config import GraphModelConfig, NodeSpec
 
 Shape = Union[int, Tuple[int, ...]]
@@ -210,6 +211,55 @@ def replace_specs(specs: Sequence[NodeSpec], where: Selector, **changes) -> Tupl
         if new_opts is not None:
             kw["options"] = {**s.opts, **dict(new_opts)}
         out.append(replace(s, **kw))                    # re-runs NodeSpec validation
+    return tuple(out)
+
+
+def set_log_spaced_alphas(
+    specs: Sequence[NodeSpec],
+    where: Selector,
+    alpha_min: Optional[float] = None,
+    alpha_max: float = 1.0,
+    *,
+    max_delay: Optional[float] = None,
+) -> Tuple[NodeSpec, ...]:
+    """Assign each selected node a fixed, log-spaced per-unit `alpha` vector.
+
+    Stage 1 hierarchical-separation transform: give top temporal node(s) (e.g.
+    `"core"` or `["core", "h0"]`) a fixed per-unit leak vector spanning
+    `[alpha_min, alpha_max]` (or `[1 / max_delay, alpha_max]`) while leaving
+    all other nodes (such as lower hidden feature extractors) untouched.
+
+    Args:
+        specs: Sequence of `NodeSpec`s.
+        where: Node selector (name, iterable of names, or predicate on `NodeSpec`),
+            same convention as `replace_specs`.
+        alpha_min: Minimum (slowest) leak rate; defaults to `0.05` if `max_delay`
+            is also None. Mutually exclusive with `max_delay`.
+        alpha_max: Maximum (fastest) leak rate, default `1.0`.
+        max_delay: Optional target delay horizon $T_{\\max} \\ge 1$, setting
+            `alpha_min = 1.0 / max_delay`.
+
+    Returns:
+        Updated tuple of `NodeSpec`s with fixed per-unit `alpha` tuples on the
+        selected nodes.
+
+    Raises:
+        KeyError: If `where` names a node not in `specs`.
+        ValueError: If any selected node is clamped, has non-1-D shape, or if
+            bounds are invalid.
+    """
+    chosen = _select(specs, where)
+    out = []
+    for s in specs:
+        if s.name not in chosen:
+            out.append(s)
+            continue
+        if s.clamped:
+            raise ValueError(f"cannot set log-spaced alpha on clamped node {s.name!r}")
+        if len(s.shape) != 1:
+            raise ValueError(f"per-unit log-spaced alpha requires 1-D shape on node {s.name!r}, got {s.shape}")
+        vec = log_spaced_alphas(s.shape[0], alpha_min=alpha_min, alpha_max=alpha_max, max_delay=max_delay)
+        out.append(replace(s, alpha=vec))
     return tuple(out)
 
 
@@ -546,6 +596,26 @@ def _apply_features(specs, skip_names, highway_names, highway_source, highway_ev
     return specs
 
 
+def _resolve_layer_alpha(
+    spec_val,
+    width: int,
+    *,
+    alpha_min: Optional[float],
+    alpha_max: float,
+    max_delay: Optional[float],
+):
+    """Resolve one layer's alpha specification (None, float, sequence, or 'log_spaced')."""
+    if spec_val is None:
+        return None
+    if isinstance(spec_val, str):
+        if spec_val == "log_spaced":
+            return log_spaced_alphas(width, alpha_min=alpha_min, alpha_max=alpha_max, max_delay=max_delay)
+        raise ValueError(
+            f"unknown alpha spec {spec_val!r}; expected None, a float, a sequence of floats, or 'log_spaced'"
+        )
+    return spec_val
+
+
 def make_tpch_specs(
     obs_dim: int,
     num_hidden: int,
@@ -554,7 +624,7 @@ def make_tpch_specs(
     td_act_fn: Optional[str] = None,
     bu_act_fn: Optional[str] = None,
     bidirectional: Optional[bool] = None,
-    alpha: Optional[float] = None,
+    alpha: Optional[Union[float, str]] = None,
     obs_energy: Optional[str] = None,
     highway_every: Optional[int] = None,
     highway_offset: int = 0,
@@ -567,6 +637,13 @@ def make_tpch_specs(
     aux_wiring: str = "skip",
     skip_placement: str = "outer",
     bu_skip_placement: str = "outer",
+    *,
+    control_alpha: Optional[Union[float, Sequence[float], str]] = None,
+    hidden_alphas: Optional[Sequence[Optional[Union[float, Sequence[float], str]]]] = None,
+    leaky_top_layers: Optional[int] = None,
+    alpha_min: Optional[float] = None,
+    alpha_max: float = 1.0,
+    max_delay: Optional[float] = None,
 ) -> Tuple[NodeSpec, ...]:
     """Builds a one-tail tPC-H network: a control core, a chain of hidden nodes, and a clamped observation node.
 
@@ -609,9 +686,34 @@ def make_tpch_specs(
             bottom-up path). None (default) inherits the model-wide default, which a node uses only if it has
             children. True or False forces it on every `core` and hidden node. Never applied to `obs`, which has
             no bottom-up path.
-        alpha: Leak rate of the temporal (`core` and hidden) nodes. The top-down prediction becomes
-            `(1 - alpha) * own_previous_state + alpha * f(pre)`, so smaller values mean longer memory. None (or 0)
-            disables the leak. Never applied to `obs`, which has no memory.
+        alpha: Uniform leak rate applied to `core` and every hidden node (unless
+            `leaky_top_layers` is set). May be `None` (non-leaky), a scalar float
+            in `(0, 1]`, or `"log_spaced"` (assigns each node a fixed per-unit
+            log-spaced vector via `log_spaced_alphas`). Never applied to `obs`,
+            which has no memory. Mutually exclusive with `control_alpha` /
+            `hidden_alphas`.
+        control_alpha: Explicit leak rate for `core` alone (`None`, scalar float,
+            per-unit sequence of length `min_width`, or `"log_spaced"`). Keyword-only;
+            mutually exclusive with `alpha` and `leaky_top_layers`.
+        hidden_alphas: Per-hidden-layer leak rates (length `num_hidden`, ordered
+            `h0` ... `h{num_hidden-1}`). Each entry may be `None` (fast, non-leaky),
+            scalar float, per-unit sequence, or `"log_spaced"`. Keyword-only;
+            mutually exclusive with `alpha` and `leaky_top_layers`.
+        leaky_top_layers: Stage 1 hierarchical-separation shorthand: number of
+            layers from the top of the hierarchy (`core`, then `h0`, `h1`, ...)
+            that are leaky, leaving all lower hidden layers fast (`alpha=None`).
+            For example, `leaky_top_layers=1` makes only `core` leaky;
+            `leaky_top_layers=2` makes `core` and `h0` leaky. When `alpha=None`
+            (default), the leaky top layers receive fixed per-unit `"log_spaced"`
+            alphas spanning `[alpha_min, alpha_max]` (or `[1 / max_delay, alpha_max]`);
+            pass a scalar `alpha=` to use a uniform scalar leak on those top layers
+            instead. Keyword-only; mutually exclusive with `control_alpha` /
+            `hidden_alphas`.
+        alpha_min: Minimum (slowest) leak rate for `"log_spaced"` layers; defaults
+            to `0.05` when `max_delay` is None. Mutually exclusive with `max_delay`.
+        alpha_max: Maximum (fastest) leak rate for `"log_spaced"` layers (default `1.0`).
+        max_delay: Target delay horizon $T_{\\max} \\ge 1$ for `"log_spaced"` layers,
+            setting `alpha_min = 1.0 / max_delay`. Mutually exclusive with `alpha_min`.
         obs_energy: Registry name of the energy that scores `obs` against the data: "pc" (squared error) or "ce"
             (cross-entropy, treating the prediction as logits; for classification). None inherits the model-wide
             default. If highways are used, `obs` must have a plain energy ("pc" or "ce"): the "meta" energies
@@ -686,10 +788,52 @@ def make_tpch_specs(
     """
     if num_hidden < 1:
         raise ValueError("num_hidden must be >= 1")
+    if leaky_top_layers is not None and (control_alpha is not None or hidden_alphas is not None):
+        raise ValueError("cannot combine leaky_top_layers with control_alpha or hidden_alphas")
+    if alpha is not None and (control_alpha is not None or hidden_alphas is not None):
+        raise ValueError("cannot combine uniform alpha with control_alpha or hidden_alphas")
+
     widths = layer_widths(min_width, obs_dim, num_hidden + 2, width_profile, min_width=min_width)
-    shared = dict(td_act_fn=td_act_fn, bu_act_fn=bu_act_fn, bidirectional=bidirectional, alpha=alpha)
-    core = make_chain("tpch_control", widths[:1], "core", **shared)
-    hidden = make_chain("tpch_hidden", widths[1:-1], "h", parent=core.last, **shared)
+    temporal_widths = widths[:-1]  # core followed by h0..h{num_hidden-1}
+
+    if leaky_top_layers is not None:
+        if isinstance(leaky_top_layers, bool) or not isinstance(leaky_top_layers, int):
+            raise ValueError(f"leaky_top_layers must be an int, got {leaky_top_layers!r}")
+        if not (0 <= leaky_top_layers <= len(temporal_widths)):
+            raise ValueError(
+                f"leaky_top_layers must be in [0, {len(temporal_widths)}], got {leaky_top_layers}"
+            )
+        top_spec = "log_spaced" if alpha is None else alpha
+        raw_alphas = [top_spec if i < leaky_top_layers else None for i in range(len(temporal_widths))]
+    elif control_alpha is not None or hidden_alphas is not None:
+        if hidden_alphas is not None:
+            h_list = list(hidden_alphas)
+            if len(h_list) != num_hidden:
+                raise ValueError(
+                    f"hidden_alphas must have one entry per hidden layer: got {len(h_list)} for {num_hidden} hidden layers"
+                )
+        else:
+            h_list = [None] * num_hidden
+        raw_alphas = [control_alpha] + h_list
+    else:
+        raw_alphas = [alpha] * len(temporal_widths)
+
+    resolved_alphas = [
+        _resolve_layer_alpha(a, w, alpha_min=alpha_min, alpha_max=alpha_max, max_delay=max_delay)
+        for a, w in zip(raw_alphas, temporal_widths)
+    ]
+
+    shared = dict(td_act_fn=td_act_fn, bu_act_fn=bu_act_fn, bidirectional=bidirectional)
+    core = make_chain("tpch_control", widths[:1], "core", alpha=resolved_alphas[0], **shared)
+    hidden_specs = []
+    parent_name = core.last
+    hidden_names = ["h"] if num_hidden == 1 else [f"h{i}" for i in range(num_hidden)]
+    for name, w, h_alpha in zip(hidden_names, widths[1:-1], resolved_alphas[1:]):
+        hidden_specs.append(
+            NodeSpec(name=name, kind="tpch_hidden", shape=w, parents=(parent_name,), alpha=h_alpha, **shared)
+        )
+        parent_name = name
+    hidden = Chain(tuple(hidden_specs))
     obs = make_chain("tpch_obs", widths[-1:], "obs", parent=hidden.last, clamped=True, energy=obs_energy)
     skip_kwargs = dict(every=skip_every, via=skip_via, bu_via=bu_skip_via, mode=skip_mode, bu_mode=bu_skip_mode,
                        aux_wiring=aux_wiring, placement=skip_placement, bu_placement=bu_skip_placement)
@@ -1068,10 +1212,16 @@ def make_tpch_config(*, input_size: int = 0, config_kwargs: Optional[dict] = Non
     `input_size` is the width of the external control input x_t that drives the core
     node (0 = none). Other model-wide settings go in `config_kwargs`
     (e.g. config_kwargs={"bidirectional": True, "highway_alpha": 0.1}).
+    When any node uses a per-unit vector `alpha` (e.g. via `leaky_top_layers=1`
+    or `control_alpha="log_spaced"`) and `trace_mode` is not explicitly set in
+    `config_kwargs`, `trace_mode` defaults to `"accumulate"` automatically.
     Spec arguments must be passed by keyword: make_tpch_config(obs_dim=128, num_hidden=8, input_size=3).
     """
-    return make_config(make_tpch_specs(**spec_kwargs), warn_unsynced=warn_unsynced,
-                       input_size=input_size, **(config_kwargs or {}))
+    specs = make_tpch_specs(**spec_kwargs)
+    cfg_kw = dict(config_kwargs or {})
+    if "trace_mode" not in cfg_kw and any(is_vector_alpha(s.alpha) for s in specs):
+        cfg_kw["trace_mode"] = "accumulate"
+    return make_config(specs, warn_unsynced=warn_unsynced, input_size=input_size, **cfg_kw)
 
 
 def make_pcn_classifier_config(*, config_kwargs: Optional[dict] = None, warn_unsynced: bool = True,

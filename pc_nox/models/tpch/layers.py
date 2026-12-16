@@ -15,6 +15,8 @@ import jax.numpy as jnp
 import jax.random as jr
 from jaxtyping import Array, PRNGKeyArray
 
+from pc_nox.core.eligibility import AlphaLike, AlphaSpec, canonicalise_alpha, leaky_predict
+
 
 class TpchControlLayer(eqx.Module):
     """Top layer of a tPC-H network ("s" in the paper).
@@ -52,14 +54,14 @@ class TpchControlLayer(eqx.Module):
     # static=True excludes this variable from the pytree, i.e. it's python metadata, not a leaf, and will be ignored during JAX autodifferentiation
     has_input: bool = eqx.field(static=True)
     act_fn: Callable = eqx.field(static=True)
-    alpha: Optional[float] = eqx.field(static=True, default=None)  # tPC-E leak rate; None = disabled
+    alpha: Optional[AlphaSpec] = eqx.field(static=True, default=None)  # tPC-E leak rate (scalar or per-unit tuple); None = disabled
 
     def __init__(
         self,
         state_size: int,  # nodes / width dimension
         input_size: Optional[int] = 0,
         act_fn: Callable = jnp.tanh,
-        alpha: Optional[float] = None,
+        alpha: Optional[AlphaLike] = None,
         *,
         key: PRNGKeyArray,
     ):
@@ -67,7 +69,7 @@ class TpchControlLayer(eqx.Module):
         # use_bias=False to match the paper exactly (eq. 19 has no bias terms)
         self.op_rec = eqx.nn.Linear(state_size, state_size, use_bias=False, key=key_rec)
         self.act_fn = act_fn
-        self.alpha = alpha
+        self.alpha = canonicalise_alpha(alpha, expected_size=state_size)
         self.has_input = (input_size > 0)
         if self.has_input:  # create input 'control' weights if there is any input dim
             self.op_in = eqx.nn.Linear(input_size, state_size, use_bias=False, key=key_in)
@@ -89,7 +91,7 @@ class TpchControlLayer(eqx.Module):
         instantaneous = self.act_fn(self.pre_activation(state_prev, control_input))
         if self.alpha is None:
             return instantaneous
-        return (1.0 - self.alpha) * state_prev + self.alpha * instantaneous
+        return leaky_predict(state_prev, instantaneous, self.alpha)
 
 
 class TpchHiddenLayer(eqx.Module):
@@ -124,14 +126,14 @@ class TpchHiddenLayer(eqx.Module):
     op_parents_prev: eqx.nn.Linear
     op_parents_curr: eqx.nn.Linear
     act_fn: Callable = eqx.field(static=True)
-    alpha: Optional[float] = eqx.field(static=True, default=None)  # tPC-E leak rate; None = disabled
+    alpha: Optional[AlphaSpec] = eqx.field(static=True, default=None)  # tPC-E leak rate (scalar or per-unit tuple); None = disabled
 
     def __init__(
         self,
         state_size: int,
         parent_size: int,
         act_fn: Callable = jnp.tanh,
-        alpha: Optional[float] = None,
+        alpha: Optional[AlphaLike] = None,
         *,
         key: PRNGKeyArray,
     ):
@@ -140,7 +142,7 @@ class TpchHiddenLayer(eqx.Module):
         self.op_parents_prev = eqx.nn.Linear(parent_size, state_size, use_bias=False, key=key_parent_prev)
         self.op_parents_curr = eqx.nn.Linear(parent_size, state_size, use_bias=False, key=key_parent_curr)
         self.act_fn = act_fn
-        self.alpha = alpha
+        self.alpha = canonicalise_alpha(alpha, expected_size=state_size)
 
     def pre_activation(self, state_prev: Array, parent_prev: Array, parent_curr: Array) -> Array:
         """P @ z_{t-1} + Q @ s_{t-1} + R @ s_t -- see
@@ -157,7 +159,7 @@ class TpchHiddenLayer(eqx.Module):
         instantaneous = self.act_fn(self.pre_activation(state_prev, parent_prev, parent_curr))
         if self.alpha is None:
             return instantaneous
-        return (1.0 - self.alpha) * state_prev + self.alpha * instantaneous
+        return leaky_predict(state_prev, instantaneous, self.alpha)
 
 
 class TpchObservationLayer(eqx.Module):

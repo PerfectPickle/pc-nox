@@ -1,4 +1,4 @@
-"""graph/nodes/tpch.py
+r"""graph/nodes/tpch.py
 
 `NodeBase` versions of Tpch layers. Keeps the weight names (`op_rec`,
 `op_parents_prev`, ...) identical to TpchModel so weights can be copied between a
@@ -21,20 +21,23 @@ sources arrive flattened (these nodes use the "flat" layout), so `skip_shape_*` 
 root, so a top-down skip into it can only come from another root. The observation node has a top-down skip only (a
 skip into its linear readout; its pre-activation is the prediction, skip included).
 
-Eligibility traces: `supports_trace` is left False for now. The trace
-hooks arrive with the eligibility step (a `trace_inputs` method on the
-recurrent nodes), at which point control/hidden nodes with `alpha` set
-report True.
+Eligibility traces: `TpchControlNode` and `TpchHiddenNode` with `alpha` set
+(either a scalar float or a fixed per-unit tuple $\boldsymbol{\alpha}$) report
+`supports_trace = True` and implement `trace_param_shapes`, `trace_inputs`,
+and `td_pre_activation` so `GraphModel` can run tPC-E eligibility-traced
+learning in both `"readout"` (scalar `alpha`) and `"accumulate"` (scalar or
+per-unit vector `alpha`) modes.
 """
 
-from typing import List, Tuple, Callable, Optional, Tuple, Dict
+from typing import List, Tuple, Callable, Optional, Dict
 from jaxtyping import Array, PRNGKeyArray
 import jax
 import jax.numpy as jnp
 import jax.random as jr
 import equinox as eqx
 
-from .base import NodeBase, NodeInputs, NodePrediction, WeightEntry
+from pc_nox.core.eligibility import AlphaLike, AlphaSpec, canonicalise_alpha, leaky_predict
+from .base import NodeBase, NodeInputs, NodePrediction, TraceEntry, WeightEntry
 from .activity_norm import apply_affine, make_activity_norms
 from .skip import make_skip_op, apply_skip
 
@@ -59,7 +62,7 @@ class TpchControlNode(NodeBase):
     bidirectional: bool = eqx.field(static=True)
     has_skip_td: bool = eqx.field(static=True) # whether this node receives outer (i.e. external to act_fn) skip connection input in the top-down pathway
     has_skip_bu: bool = eqx.field(static=True) # same for bu pathway
-    alpha: Optional[float] = eqx.field(static=True, default=None)  # tPC-E leak rate; None = disabled
+    alpha: Optional[AlphaSpec] = eqx.field(static=True, default=None)  # tPC-E leak rate (scalar or per-unit tuple); None = disabled
 
     def __init__(
         self,
@@ -69,7 +72,7 @@ class TpchControlNode(NodeBase):
         td_act_fn: Callable = jnp.tanh,
         bu_act_fn: Callable = jnp.tanh,
         bidirectional: bool = False,
-        alpha: Optional[float] = None,
+        alpha: Optional[AlphaLike] = None,
         activity_norm: Optional[str] = None,      # None | "rms": normalise incoming activities 
         activity_norm_inputs: Tuple[str, ...] = ("control_input", "children_curr"),
         skip_shape_td: Optional[Tuple[int, ...]] = None,
@@ -92,7 +95,7 @@ class TpchControlNode(NodeBase):
         self.bidirectional = bidirectional
         self.td_act_fn = td_act_fn
         self.bu_act_fn = bu_act_fn
-        self.alpha = alpha
+        self.alpha = canonicalise_alpha(alpha, expected_size=own_size)
         self.has_input = (input_size > 0)
 
         self.op_rec = eqx.nn.Linear(own_size, own_size, use_bias=False, key=k_rec)
@@ -161,12 +164,41 @@ class TpchControlNode(NodeBase):
     def needs_skip_children_curr(self): 
         return self.has_skip_bu
 
+    @property
+    def supports_trace(self) -> bool:
+        return self.alpha is not None
+
+    def trace_param_shapes(self) -> List[Tuple[str, Tuple[int, ...], bool]]:
+        specs: List[Tuple[str, Tuple[int, ...], bool]] = [
+            ("op_rec.weight", self.op_rec.weight.shape, False),
+        ]
+        if self.has_input:
+            specs.append(("op_in.weight", self.op_in.weight.shape, False))
+            if self.op_in.bias is not None:
+                specs.append(("op_in.bias", self.op_in.bias.shape, True))
+        return specs
+
+    def trace_inputs(self, inp: NodeInputs) -> List[TraceEntry]:
+        self.check_inputs(inp)
+        entries = [
+            TraceEntry("op_rec.weight", apply_affine(self.activity_norms, "own_prev", inp.own_prev), is_bias=False),
+        ]
+        if self.has_input:
+            entries.append(TraceEntry("op_in.weight", inp.control_input, is_bias=False))
+            if self.op_in.bias is not None:
+                entries.append(TraceEntry("op_in.bias", None, is_bias=True))
+        return entries
+
+    def td_pre_activation(self, inp: NodeInputs) -> Array:
+        self.check_inputs(inp)
+        return self.pre_activation(inp.own_prev, inp.control_input)
+
     # top down only
     def pre_activation(self, own_prev: Array, control_input: Optional[Array] = None) -> Array:
         """A @ s_{t-1} + B @ x_t, i.e. the argument to `act_fn` -- exposed
         separately from `predict` so `f'(pre)` can be computed (via
-        `..eligibility.elementwise_deriv`) for the traced weight-update
-        rule; see `TpchModel.param_grad_traced`.
+        `pc_nox.core.eligibility.elementwise_deriv`) for the traced weight-update
+        rule; see `GraphModel.param_grad_traced`.
         """
         pre_acts_td = self.op_rec(apply_affine(self.activity_norms, "own_prev", own_prev))
         if self.has_input and control_input is not None:
@@ -182,10 +214,10 @@ class TpchControlNode(NodeBase):
         if pre_td is not None:
             pre_activations["td"] = pre_td
             instantaneous_td = self.td_act_fn(pre_td)
-            if self.alpha is None or self.alpha == 0:
+            if self.alpha is None:
                 pred_td = instantaneous_td
             else:
-                pred_td = (1.0 - self.alpha) * inp.own_prev + self.alpha * instantaneous_td
+                pred_td = leaky_predict(inp.own_prev, instantaneous_td, self.alpha)
             if self.has_skip_td:
                 pred_td += apply_skip(self.op_skip_td, apply_affine(self.activity_norms, "skip_parents_curr", inp.skip_parents_curr), self.state_shape)
             predictions["td"] = pred_td
@@ -231,7 +263,7 @@ class TpchHiddenNode(NodeBase):
     bidirectional: bool = eqx.field(static=True)
     has_skip_td: bool = eqx.field(static=True) # whether this node receives outer (i.e. external to act_fn) skip connection input in the top-down pathway
     has_skip_bu: bool = eqx.field(static=True) # same for bu pathway
-    alpha: Optional[float] = eqx.field(static=True, default=None)  # tPC-E leak rate; None = disabled
+    alpha: Optional[AlphaSpec] = eqx.field(static=True, default=None)  # tPC-E leak rate (scalar or per-unit tuple); None = disabled
     
     def __init__(
         self,
@@ -241,7 +273,7 @@ class TpchHiddenNode(NodeBase):
         td_act_fn: Callable = jnp.tanh,
         bu_act_fn: Callable = jnp.tanh,
         bidirectional: bool = False,
-        alpha: Optional[float] = None,
+        alpha: Optional[AlphaLike] = None,
         activity_norm: Optional[str] = "none",      # "none" | "rms": normalise incoming activities
         activity_norm_inputs: Tuple[str, ...] = ("parents_curr", "children_curr"),
         skip_shape_td: Optional[Tuple[int, ...]] = None,
@@ -266,7 +298,7 @@ class TpchHiddenNode(NodeBase):
         self.bidirectional = bidirectional
         self.td_act_fn = td_act_fn
         self.bu_act_fn = bu_act_fn
-        self.alpha = alpha
+        self.alpha = canonicalise_alpha(alpha, expected_size=own_size)
 
         self.op_rec = eqx.nn.Linear(own_size, own_size, use_bias=False, key=k_rec)
         self.op_parents_prev = eqx.nn.Linear(parent_size, own_size, use_bias=False, key=k_parent_prev)
@@ -331,6 +363,35 @@ class TpchHiddenNode(NodeBase):
     def needs_skip_children_curr(self): 
         return self.has_skip_bu
 
+    @property
+    def supports_trace(self) -> bool:
+        return self.alpha is not None
+
+    def trace_param_shapes(self) -> List[Tuple[str, Tuple[int, ...], bool]]:
+        specs: List[Tuple[str, Tuple[int, ...], bool]] = [
+            ("op_rec.weight", self.op_rec.weight.shape, False),
+            ("op_parents_prev.weight", self.op_parents_prev.weight.shape, False),
+            ("op_parents_curr.weight", self.op_parents_curr.weight.shape, False),
+        ]
+        if self.op_parents_curr.bias is not None:
+            specs.append(("op_parents_curr.bias", self.op_parents_curr.bias.shape, True))
+        return specs
+
+    def trace_inputs(self, inp: NodeInputs) -> List[TraceEntry]:
+        self.check_inputs(inp)
+        entries = [
+            TraceEntry("op_rec.weight", apply_affine(self.activity_norms, "own_prev", inp.own_prev), is_bias=False),
+            TraceEntry("op_parents_prev.weight", apply_affine(self.activity_norms, "parents_prev", inp.parents_prev), is_bias=False),
+            TraceEntry("op_parents_curr.weight", apply_affine(self.activity_norms, "parents_curr", inp.parents_curr), is_bias=False),
+        ]
+        if self.op_parents_curr.bias is not None:
+            entries.append(TraceEntry("op_parents_curr.bias", None, is_bias=True))
+        return entries
+
+    def td_pre_activation(self, inp: NodeInputs) -> Array:
+        self.check_inputs(inp)
+        return self.pre_activation(inp.own_prev, inp.parents_prev, inp.parents_curr)
+
     # top down only
     def pre_activation(self, own_prev: Array, parents_prev: Array, parents_curr: Array) -> Array:
         """P @ z_{t-1} + Q @ s_{t-1} + R @ s_t -- see
@@ -347,10 +408,10 @@ class TpchHiddenNode(NodeBase):
         if pre_td is not None:
             pre_activations["td"] = pre_td
             instantaneous_td = self.td_act_fn(pre_td)
-            if self.alpha is None or self.alpha == 0:
+            if self.alpha is None:
                 pred_td = instantaneous_td
             else:
-                pred_td = (1.0 - self.alpha) * inp.own_prev + self.alpha * instantaneous_td
+                pred_td = leaky_predict(inp.own_prev, instantaneous_td, self.alpha)
             if self.has_skip_td:
                 pred_td += apply_skip(self.op_skip_td, apply_affine(self.activity_norms, "skip_parents_curr", inp.skip_parents_curr), self.state_shape)
             predictions["td"] = pred_td

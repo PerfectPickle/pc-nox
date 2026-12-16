@@ -43,10 +43,10 @@ Extension points (each is one place, on purpose):
                               per settle and `_node_energies` hands it to them
   * weight normalisation   -> `weight_norm.py`, switched on by the config's
                               `weight_norm`; runs via `postprocess_params`
-  * eligibility traces     -> not implemented yet; they need a
-                              `trace_inputs` hook on recurrent nodes and a
-                              loop over `supports_trace` nodes in a
-                              `param_grad_traced` (see `TpchModel`'s)
+  * eligibility traces     -> `zero_eligibility_state`, `update_eligibility_state`,
+                              and `param_grad_traced` iterate over nodes with
+                              `supports_trace == True` (both `"readout"` and
+                              `"accumulate"` modes, scalar or per-unit vector `alpha`)
   * post-update transforms -> override `postprocess_params` (inherited
                               no-op from `ModelBase`)
 """
@@ -64,7 +64,7 @@ import jax.random as jr
 import optax
 from jaxtyping import Array, PRNGKeyArray, PyTree
 
-from pc_nox.core import penalties
+from pc_nox.core import eligibility, penalties
 from pc_nox.core.model_base import ModelBase
 from pc_nox.engine import ode_settling
 
@@ -77,6 +77,14 @@ from .validation import validate_pairings
 from .weight_norm import normalise_weights, tag_in_scope
 
 States = Dict[str, Array]
+EligibilityTraces = Dict[str, Dict[str, Array]]
+
+
+def _get_attr_path(obj, path: str):
+    """Resolve a dotted attribute path such as `'op_rec.weight'` on `obj`."""
+    for part in path.split("."):
+        obj = getattr(obj, part)
+    return obj
 
 
 # --------------------------------------------------------------------------- #
@@ -795,6 +803,267 @@ class GraphModel(eqx.Module, ModelBase):
         """Optax-driven weight update; `opt_state` is carried by the caller."""
         updates, opt_state = optim.update(grads, opt_state, self)
         return eqx.apply_updates(self, updates).postprocess_params(), opt_state
+
+    # ------------------------------------------------------------------ #
+    # Eligibility traces (tPC-E)
+    # ------------------------------------------------------------------ #
+
+    def _validate_traceable(self) -> None:
+        r"""Verify that this graph's config and nodes are valid for tPC-E
+        eligibility-traced learning.
+
+        Checks:
+          * Every leaky (`supports_trace`) node uses squared-error `"pc"`
+            energy, so $-\partial E_{\text{td}}/\partial \hat{z}_t =
+            w_{\text{td}}(z_t - \hat{z}_t)$.
+          * No node uses a frozen-context energy (`init_frozen is not None`,
+            such as `"meta"` / `"meta_ce"`), which is incompatible with
+            live-settled eligibility-trace weight updates.
+          * Per-unit vector `alpha` uses `trace_mode="accumulate"`.
+
+        Raises:
+            ValueError: If any incompatibility is found.
+        """
+        errs: List[str] = []
+        for spec in self.config.node_specs:
+            node = self.nodes[spec.name]
+            energy_name = self.config.get(spec, "energy")
+            strategy = ENERGY_REGISTRY[energy_name]
+            if strategy.init_frozen is not None:
+                errs.append(
+                    f"node {spec.name!r} uses energy {energy_name!r} (requires a frozen context), "
+                    "which is incompatible with eligibility-traced training"
+                )
+            if node.supports_trace:
+                if energy_name != "pc":
+                    errs.append(
+                        f"leaky node {spec.name!r} uses energy {energy_name!r}, but eligibility "
+                        "traces require squared-error 'pc' energy on leaky nodes"
+                    )
+                if eligibility.is_vector_alpha(spec.alpha) and self.config.trace_mode != "accumulate":
+                    errs.append(
+                        f"leaky node {spec.name!r} has per-unit vector alpha, which requires "
+                        f"trace_mode='accumulate', got {self.config.trace_mode!r}"
+                    )
+        if errs:
+            raise ValueError("graph is incompatible with eligibility traces:\n  - " + "\n  - ".join(errs))
+
+    def _check_eligibility_state(self, eligibility_state: EligibilityTraces) -> None:
+        """Validate static dict keys of `eligibility_state` against traceable nodes."""
+        expected_nodes = {spec.name for spec in self.config.node_specs if self.nodes[spec.name].supports_trace}
+        got_nodes = set(eligibility_state.keys())
+        if got_nodes != expected_nodes:
+            raise ValueError(
+                f"eligibility_state keys {sorted(got_nodes)} do not match traceable nodes "
+                f"{sorted(expected_nodes)}; build one with model.zero_eligibility_state()"
+            )
+        for name in expected_nodes:
+            expected_params = {p for p, _, _ in self.nodes[name].trace_param_shapes()}
+            got_params = set(eligibility_state[name].keys())
+            if got_params != expected_params:
+                raise ValueError(
+                    f"eligibility_state[{name!r}] keys {sorted(got_params)} do not match "
+                    f"traced parameters {sorted(expected_params)}"
+                )
+
+    def zero_eligibility_state(self, control_input_example: Optional[Array] = None) -> EligibilityTraces:
+        """Build a zero-initialised eligibility trace dict for every leaky
+        (`supports_trace`) node in this graph.
+
+        Trace shapes depend on `self.config.trace_mode`:
+          * `"accumulate"`: matrix-shaped `(out_dim, in_dim)` for weights and
+            `(out_dim,)` for biases (supports both scalar and per-unit vector `alpha`).
+          * `"readout"`: vector-shaped `(in_dim,)` for weights and scalar `()`
+            for biases (scalar `alpha` only).
+
+        Non-leaky nodes are omitted; if no node is leaky, returns `{}`.
+
+        Args:
+            control_input_example: Optional example control input array (accepted
+                for API parity with `TpchModel`; validated against `config.input_size`
+                if provided, not required since `GraphModel` already knows weight shapes).
+
+        Returns:
+            `{node_name: {param_path: zeros}}` for every traceable node.
+        """
+        self._validate_traceable()
+        if control_input_example is not None and self.config.input_size > 0:
+            if control_input_example.shape != (self.config.input_size,):
+                raise ValueError(
+                    f"control_input_example shape {control_input_example.shape} != ({self.config.input_size},)"
+                )
+
+        accumulate = self.config.trace_mode == "accumulate"
+        traces: EligibilityTraces = {}
+        for spec in self.config.node_specs:
+            node = self.nodes[spec.name]
+            if not node.supports_trace:
+                continue
+            node_traces: Dict[str, Array] = {}
+            for param_name, shape, is_bias in node.trace_param_shapes():
+                if accumulate:
+                    node_traces[param_name] = jnp.zeros(shape)
+                elif is_bias:
+                    node_traces[param_name] = jnp.asarray(0.0)
+                else:
+                    node_traces[param_name] = jnp.zeros((shape[1],))
+            traces[spec.name] = node_traces
+        return traces
+
+    def update_eligibility_state(
+        self,
+        eligibility_state: EligibilityTraces,
+        states_prev: States,
+        states_curr: States,
+        control_input: Optional[Array] = None,
+        observation: Optional[Mapping[str, Array]] = None,
+    ) -> EligibilityTraces:
+        """Advance every traceable node's eligibility traces by one time step.
+
+        Call AFTER settling the current frame so `states_curr` holds the settled
+        states needed for `op_parents_curr` traces.
+
+        Args:
+            eligibility_state: Previous step's trace dict (from
+                `zero_eligibility_state` or the previous `update_eligibility_state`).
+            states_prev: Unclamped node states at $t-1$.
+            states_curr: Settled unclamped node states at $t$.
+            control_input: Optional external control input $x_t$.
+            observation: Optional clamped observations at $t$ (threaded by
+                `graph/runners.py`; optional for compatibility with
+                `runners_temporal.py`).
+
+        Returns:
+            Updated `EligibilityTraces` pytree with the same structure and shapes.
+        """
+        self._validate_traceable()
+        self._check_eligibility_state(eligibility_state)
+        _check_observation(self.config, observation)
+
+        accumulate = self.config.trace_mode == "accumulate"
+        curr = {**states_curr, **(observation or {})}
+        updated: EligibilityTraces = {}
+
+        for spec in self.config.node_specs:
+            node = self.nodes[spec.name]
+            if not node.supports_trace:
+                continue
+            inp = self._inputs(spec, node, states_prev, curr, control_input, zero_fill="children")
+            prev_node_traces = eligibility_state[spec.name]
+            new_node_traces: Dict[str, Array] = {}
+
+            if accumulate:
+                pre_td = node.td_pre_activation(inp)
+                deriv = eligibility.elementwise_deriv(node.td_act_fn, pre_td)
+                for entry in node.trace_inputs(inp):
+                    prev_tr = prev_node_traces[entry.name]
+                    if entry.is_bias:
+                        new_node_traces[entry.name] = eligibility.bias_trace_update(prev_tr, deriv, node.alpha)
+                    else:
+                        new_node_traces[entry.name] = eligibility.matrix_trace_update(
+                            prev_tr, deriv, entry.input, node.alpha
+                        )
+            else:
+                for entry in node.trace_inputs(inp):
+                    prev_tr = prev_node_traces[entry.name]
+                    if entry.is_bias:
+                        new_node_traces[entry.name] = eligibility.trace_update(
+                            prev_tr, jnp.asarray(1.0, dtype=prev_tr.dtype), node.alpha
+                        )
+                    else:
+                        new_node_traces[entry.name] = eligibility.trace_update(
+                            prev_tr, entry.input, node.alpha
+                        )
+
+            updated[spec.name] = new_node_traces
+        return updated
+
+    def param_grad_traced(
+        self,
+        eligibility_state: EligibilityTraces,
+        states_prev: States,
+        states_curr: States,
+        observation: Optional[Mapping[str, Array]],
+        control_input: Optional[Array] = None,
+    ) -> PyTree:
+        r"""Weight gradient using eligibility traces for every leaky (`supports_trace`)
+        node's top-down parameters, in the same descent sign convention as `param_grad`.
+
+        Every non-leaky parameter -- including non-leaky hidden/observation/static
+        nodes, bottom-up weights (`op_bu`), and outer skip ops (`op_skip_*`) --
+        keeps its exact `param_grad` correlation gradient unmodified. Weight
+        regularisation gradients (`weight_decay`, `orthogonal_penalty`) are added
+        exact via autodiff on top for all nodes.
+
+        Reduces to `param_grad` identically when no node is leaky, and (in both
+        `"readout"` and `"accumulate"` modes, including for per-unit vector
+        $\alpha_i = 1$) when every leaky unit has $\alpha = 1$.
+
+        Args:
+            eligibility_state: Current step's updated eligibility traces (after
+                `update_eligibility_state` on this frame's settled states).
+            states_prev: Unclamped node states at $t-1$.
+            states_curr: Settled unclamped node states at $t$.
+            observation: Clamped observations at $t$.
+            control_input: Optional external control input $x_t$.
+
+        Returns:
+            Gradient pytree matching `self` (same structure as `param_grad`).
+        """
+        self._validate_traceable()
+        self._check_eligibility_state(eligibility_state)
+
+        accumulate = self.config.trace_mode == "accumulate"
+
+        # 1. Exact regularisation-only gradient (depends only on weights).
+        reg_grad = eqx.filter_grad(lambda m: jnp.sum(m._weight_reg_by_node()))(self)
+
+        # 2. Exact instantaneous correlation gradient for every parameter (with
+        # weight regularisation zeroed out so it isn't double-counted).
+        correlation_grad = eqx.filter_grad(
+            lambda m: m.energy_fn(
+                states_prev, states_curr, observation, control_input,
+                weight_reg_total=jnp.asarray(0.0),
+            )
+        )(self)
+
+        predictions, _ = self.predict(states_prev, states_curr, control_input, observation)
+
+        where_fns = []
+        replacements = []
+
+        for spec in self.config.node_specs:
+            node = self.nodes[spec.name]
+            if not node.supports_trace:
+                continue
+
+            td_prec = self.config.get(spec, "td_precision")
+            pred_td = predictions[spec.name].predictions["td"]
+            eps = td_prec * (states_curr[spec.name] - pred_td)
+
+            if accumulate:
+                grad_factor = eps
+                weight_grad_fn = eligibility.traced_weight_grad_from_matrix
+            else:
+                pre_td = predictions[spec.name].pre_activations["td"]
+                grad_factor = eligibility.elementwise_deriv(node.td_act_fn, pre_td) * eps
+                weight_grad_fn = eligibility.traced_weight_grad
+
+            node_traces = eligibility_state[spec.name]
+            for param_name, _, is_bias in node.trace_param_shapes():
+                trace = node_traces[param_name]
+                if is_bias:
+                    traced_g = -eligibility.traced_bias_grad(grad_factor, trace)
+                else:
+                    traced_g = -weight_grad_fn(grad_factor, trace)
+                where_fns.append(lambda g, n=spec.name, p=param_name: _get_attr_path(g.nodes[n], p))
+                replacements.append(traced_g)
+
+        if where_fns:
+            combined_where = lambda g: tuple(fn(g) for fn in where_fns)
+            correlation_grad = eqx.tree_at(combined_where, correlation_grad, replace=tuple(replacements))
+
+        return jax.tree_util.tree_map(lambda a, b: a + b, correlation_grad, reg_grad)
 
     def postprocess_params(self) -> "GraphModel":
         """Hook run after every optimiser update (see `ModelBase`).

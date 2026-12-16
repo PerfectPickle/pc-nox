@@ -17,13 +17,13 @@ A tPC-H hierarchy chains three node roles (available both in standalone `TpchMod
 
 At every time step $t$, states are initialised by a top-down sweep (`init_activities`), settled by minimising free energy (via `settle_scan` or continuous-time `settle_diffrax`), updated locally (`param_grad`), and carried forward as `states_prev` for step $t+1$.
 
-### Leaky Integration (`alpha`)
+### Leaky Integration (`alpha`) & Eligibility Traces (tPC-E)
 
-Setting `alpha` $\in (0, 1]$ on temporal nodes blends the instantaneous prediction with the node's previous state:
+Setting `alpha` on temporal nodes (`tpch_control`, `tpch_hidden`) blends the instantaneous prediction with the node's previous state:
 
-$$\hat{z}_t = (1 - \alpha)\, z_{t-1} + \alpha\, \phi(\text{pre}_t)$$
+$$\hat{z}_t = (1 - \boldsymbol{\alpha}) \odot z_{t-1} + \boldsymbol{\alpha} \odot \phi(\text{pre}_t)$$
 
-giving states persistent memory across longer timescales. In `TpchModel`, leaky layers pair with `EligibilityState` and `param_grad_traced` (see [tPC-H + tPC-E](experimental_fusions/tpch_tpce.md)).
+where $\boldsymbol{\alpha}$ may be either a uniform scalar in $(0, 1]$ or a fixed per-unit vector tuple (e.g. `log_spaced_alphas(width, max_delay=20)` spanning $[1/T_{\max}, 1.0]$ with zero new trainable parameters). Both `GraphModel` and `TpchModel` pair leaky nodes with `zero_eligibility_state`, `update_eligibility_state`, `param_grad_traced`, and traced scan runners (`pc_nox.models.graph.runners.make_train_step_traced` / `make_train_run_traced`, and `runners_temporal.make_train_step_traced` / `make_train_run_traced`). See [tPC-H + tPC-E](experimental_fusions/tpch_tpce.md) for `"readout"` vs `"accumulate"` trace modes and Stage 1 hierarchical separation (`make_tpch_config(..., leaky_top_layers=1, max_delay=20)`).
 
 ---
 

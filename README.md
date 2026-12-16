@@ -19,7 +19,8 @@ A level-ordered, named graph of predictive-coding nodes supporting multi-tail br
 - **Activity Normalisation (RMSNorm)** ([docs/depth_scaling.md](docs/depth_scaling.md)): Model-side statistic reduction (`"joint"` or `"per_source"`) paired with node-owned learnable `Gain` modules, configurable per input field and per node.
 - **Skip Connections & Auxiliary Skip Neurons ([Qi et al., 2025](docs/depth_scaling.md))** ([docs/depth_scaling.md](docs/depth_scaling.md)): Outer and inner residual skips across all node types (`"auto"`, `"identity"`, `"gain"`, `"linear"`, `"pad"`, `"random"` modes, including odd spatial strides) with dedicated top-down and bottom-up `AuxNode` delay chains for synchronised error arrival.
 - **Meta-PCN ([Ha et al., ICLR 2026](https://openreview.net/forum?id=kE5jJUHl9i))** ([docs/meta_pcn.md](docs/meta_pcn.md)): Meta-prediction-error energies (`"meta"`, `"meta_ce"`) with frozen linearisation contexts and variance-based weight normalisation (`weight_norm="variance"`).
-- **Spec Builders & Grouped Optimisers**: Composable builders (`layer_widths`, `make_chain`, `add_skips`, `add_highways`, `plan_conv_stack`, `make_tpch_config`, `make_pcn_classifier_config`, `make_conv_classifier_config`) and per-node/per-kind learning-rate scaling (`grouped_optimiser`).
+- **Temporal Predictive Coding & Eligibility Traces — tPC-H + tPC-E ([Ng-Kee-Kwong et al., 2026](https://www.biorxiv.org/content/10.64898/2026.07.09.737423v1))** ([docs/experimental_fusions/tpch_tpce.md](docs/experimental_fusions/tpch_tpce.md)): Full `GraphModel` eligibility traces (`"readout"` and `"accumulate"` modes, batched/temporal traced runners `make_train_step_traced` / `make_train_run_traced`), plus Stage 1 hierarchical separation (`alpha=None` on lower hidden layers) and fixed log-spaced per-unit $\boldsymbol{\alpha}$ vectors (`log_spaced_alphas`, `set_log_spaced_alphas`, `make_tpch_config(..., leaky_top_layers=...)`).
+- **Spec Builders & Grouped Optimisers**: Composable builders (`layer_widths`, `make_chain`, `set_log_spaced_alphas`, `add_skips`, `add_highways`, `plan_conv_stack`, `make_tpch_config`, `make_pcn_classifier_config`, `make_conv_classifier_config`) and per-node/per-kind learning-rate scaling (`grouped_optimiser`).
 - **Delayed Multi-Horizon Forecasting** ([docs/temporal_pc.md](docs/temporal_pc.md)): Open-loop $h$-step rollout forecast training (`future_runners.py`) blended with local PC settling.
 
 ### Standalone Legacy / Reference Models
@@ -40,7 +41,7 @@ A level-ordered, named graph of predictive-coding nodes supporting multi-tail br
 
 ## Planned Extensions
 
-1. More sophisticated eligibility traces and long-horizon temporal credit assignment in `GraphModel`.
+1. Further eligibility trace extensions (e.g. gated/adaptive multi-timescale mechanisms building on Stage 1 fixed log-spaced per-unit traces).
 2. Action and policy solutions (action nodes, task-augmented free energy, multi-horizon free energy prediction).
 3. Associative memory addons for static and temporal (sub-)networks.
 4. Explicit uncertainty representations.

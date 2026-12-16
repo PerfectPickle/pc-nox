@@ -11,6 +11,7 @@ imports the type.
 
 from typing import List, Mapping
 
+from pc_nox.core.eligibility import is_vector_alpha
 from .energies import EnergyStrategy
 
 
@@ -43,6 +44,15 @@ def validate_pairings(
             errors.append(
                 f"{where}: spec.bidirectional={spec.bidirectional} disagrees with "
                 f"the node's prediction paths {sorted(keys)}"
+            )
+        if spec.alpha is not None and not node.supports_trace:
+            errors.append(
+                f"{where}: alpha is set but this node type does not support leaky integration / eligibility traces"
+            )
+        if is_vector_alpha(spec.alpha) and config.trace_mode != "accumulate":
+            errors.append(
+                f"{where}: per-unit vector alpha requires config.trace_mode='accumulate', "
+                f"got {config.trace_mode!r}"
             )
 
          # --- activity normalisation ---------------------------------

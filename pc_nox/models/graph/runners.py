@@ -46,7 +46,7 @@ import jax.numpy as jnp
 import optax
 from jaxtyping import Array, PyTree
 
-from .model import GraphModel
+from .model import EligibilityTraces, GraphModel
 
 
 # --------------------------------------------------------------------------- #
@@ -59,6 +59,16 @@ def zero_states(model_or_config, batch_size: Optional[int] = None) -> PyTree:
     `states_prev` for a sequence."""
     config = getattr(model_or_config, "config", model_or_config)
     zeros = GraphModel.zero_activities(config)
+    if batch_size is None:
+        return zeros
+    return jax.tree_util.tree_map(lambda z: jnp.zeros((batch_size,) + z.shape, z.dtype), zeros)
+
+
+def zero_eligibility(model: GraphModel, batch_size: Optional[int] = None) -> EligibilityTraces:
+    """All-zero `eligibility_state` for a `GraphModel`: unbatched if
+    `batch_size` is None, else with a leading batch axis. The usual initial
+    trace state for a batched or unbatched traced sequence."""
+    zeros = model.zero_eligibility_state()
     if batch_size is None:
         return zeros
     return jax.tree_util.tree_map(lambda z: jnp.zeros((batch_size,) + z.shape, z.dtype), zeros)
@@ -226,5 +236,157 @@ def make_train_run(param_optim: optax.GradientTransformation, activity_optim: op
         (model, param_opt_state, states_curr), logs = jax.lax.scan(
             step, (model, param_opt_state, states_prev), xs=(observations, control_inputs), length=run_length)
         return (model, param_opt_state, states_curr, *logs)
+
+    return train_run
+
+
+# --------------------------------------------------------------------------- #
+# Eligibility-traced training (tPC-E): batch axis + optional time axis
+# --------------------------------------------------------------------------- #
+
+def _frame_traced(model, activity_optim, n_infer_steps, return_layerwise, init_direction=None, before_init_dir=None):
+    """Per-example eligibility-traced frame: init -> settle -> update traces ->
+    traced weight gradient."""
+    if before_init_dir is None:
+        before_init_dir = init_direction
+
+    def per_example(states_prev, eligibility_state, observation, control_input):
+        states_curr_init = model.init_activities(states_prev, control_input, observation, before_init_dir)
+        _, y_hat_before = model.predict(states_prev, states_curr_init, control_input, observation)
+        energy_before = model.energy_fn(states_prev, states_curr_init, observation, control_input)
+
+        states_settle_init = model.init_activities(states_prev, control_input, observation, init_direction)
+        settle_result = model.settle_scan(
+            activity_optim, states_prev, observation, control_input,
+            n_steps=n_infer_steps, return_layerwise=return_layerwise, init_direction=init_direction,
+            states_init=states_settle_init,
+        )
+        states_curr, energy_trace = settle_result if return_layerwise else (settle_result, None)
+
+        _, y_hat_after = model.predict(states_prev, states_curr, control_input, observation)
+        energy_after = model.energy_fn(states_prev, states_curr, observation, control_input)
+
+        # Update traces AFTER settling so op_parents_curr sees this frame's settled parent state.
+        eligibility_next = model.update_eligibility_state(
+            eligibility_state, states_prev, states_curr, control_input, observation
+        )
+        grads = model.param_grad_traced(eligibility_next, states_prev, states_curr, observation, control_input)
+        return grads, eligibility_next, states_curr, y_hat_before, y_hat_after, energy_before, energy_after, energy_trace
+
+    return per_example
+
+
+def _train_batch_traced(model, param_optim, activity_optim, n_infer_steps, param_opt_state,
+                        eligibility_state, observation, states_prev, control_input, return_layerwise,
+                        init_direction=None, before_init_dir=None):
+    frame = _frame_traced(
+        model, activity_optim, n_infer_steps, return_layerwise,
+        init_direction=init_direction, before_init_dir=before_init_dir,
+    )
+    grads_batch, eligibility_next, *outputs = jax.vmap(frame)(
+        states_prev, eligibility_state, observation, control_input
+    )
+
+    grads = jax.tree_util.tree_map(lambda g: jnp.mean(g, axis=0), grads_batch)
+    updates, param_opt_state = param_optim.update(grads, param_opt_state, model)
+    model = eqx.apply_updates(model, updates)
+    model = model.postprocess_params()
+    return (model, param_opt_state, eligibility_next, *outputs)
+
+
+def make_train_step_traced(
+    param_optim: optax.GradientTransformation,
+    activity_optim: optax.GradientTransformation,
+    n_infer_steps: int,
+):
+    """Eligibility-traced analogue of `make_train_step`.
+
+    Each example in the batch carries its own `states_prev` and
+    `eligibility_state` (leading axis `B`); traced gradients are averaged over
+    the batch for one optax parameter update.
+
+    Returns `train_step(model, param_opt_state, eligibility_state, observation, *,
+    states_prev=None, control_input=None, return_layerwise=False,
+    init_direction=None, before_init_dir=None)` ->
+    `(model, param_opt_state, eligibility_state, states_curr, y_hat_before,
+    y_hat_after, energy_before, energy_after, energy_trace)`.
+    """
+    @eqx.filter_jit
+    def train_step(
+        model,
+        param_opt_state,
+        eligibility_state: EligibilityTraces,
+        observation: Mapping[str, Array],
+        *,
+        states_prev=None,
+        control_input=None,
+        return_layerwise: bool = False,
+        init_direction: Optional[str] = None,
+        before_init_dir: Optional[str] = None,
+    ):
+        return _train_batch_traced(
+            model, param_optim, activity_optim, n_infer_steps, param_opt_state,
+            eligibility_state, observation, states_prev, control_input, return_layerwise,
+            init_direction, before_init_dir,
+        )
+
+    return train_step
+
+
+def make_train_run_traced(
+    param_optim: optax.GradientTransformation,
+    activity_optim: optax.GradientTransformation,
+    n_infer_steps: int,
+    run_length: int,
+):
+    """Eligibility-traced analogue of `make_train_run`: `run_length` consecutive
+    batched frames fused into one `lax.scan`, carrying both `states_prev` and
+    `eligibility_state` across time.
+
+    Returns `train_run(model, param_opt_state, observations, *,
+    states_prev=None, eligibility_state=None, control_inputs=None,
+    return_layerwise=False, init_direction=None, before_init_dir=None)` ->
+    `(model, param_opt_state, eligibility_state, states_curr, y_hat_before,
+    y_hat_after, energies_before, energies_after, energy_traces)`.
+
+    Both `states_prev=None` and `eligibility_state=None` default to zeros sized
+    for the batch dimension of `observations`.
+    """
+    @eqx.filter_jit
+    def train_run(
+        model,
+        param_opt_state,
+        observations: Mapping[str, Array],
+        *,
+        states_prev=None,
+        eligibility_state: Optional[EligibilityTraces] = None,
+        control_inputs=None,
+        return_layerwise: bool = False,
+        init_direction: Optional[str] = None,
+        before_init_dir: Optional[str] = None,
+    ):
+        batch_size = _leading_size(observations, axis=1)
+        if states_prev is None:
+            states_prev = zero_states(model, batch_size)
+        if eligibility_state is None:
+            eligibility_state = zero_eligibility(model, batch_size)
+
+        def step(carry, xs_t):
+            model, param_opt_state, elig_state, states_prev = carry
+            obs_t, ci_t = xs_t
+            model, param_opt_state, elig_next, states_curr, *logs = _train_batch_traced(
+                model, param_optim, activity_optim, n_infer_steps, param_opt_state,
+                elig_state, obs_t, states_prev, ci_t, return_layerwise,
+                init_direction, before_init_dir,
+            )
+            return (model, param_opt_state, elig_next, states_curr), tuple(logs)
+
+        (model, param_opt_state, elig_final, states_curr), logs = jax.lax.scan(
+            step,
+            (model, param_opt_state, eligibility_state, states_prev),
+            xs=(observations, control_inputs),
+            length=run_length,
+        )
+        return (model, param_opt_state, elig_final, states_curr, *logs)
 
     return train_run

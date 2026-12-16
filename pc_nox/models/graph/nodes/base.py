@@ -111,6 +111,24 @@ class WeightEntry(NamedTuple):
     matrix: Array
 
 
+class TraceEntry(NamedTuple):
+    """One weight or bias parameter eligible for tPC-E tracing on a leaky node.
+
+    Attributes:
+        name: Dotted attribute path on the node (e.g. `"op_rec.weight"`,
+            `"op_in.bias"`), used as the key in this node's trace dict and
+            to locate the corresponding leaf in a gradient pytree.
+        input: The 1-D activity vector multiplying this weight at the current
+            time step (already through any activity norm statistic + affine
+            gain), or `None` for a bias term (whose implicit input is `1`).
+        is_bias: True for a 1-D bias vector (shape `(own_size,)`), False for
+            a 2-D weight matrix (shape `(own_size, input_size)`).
+    """
+    name: str
+    input: Optional[Array]
+    is_bias: bool = False
+
+
 class NodeBase(eqx.Module):
     """Abstract interface for a node in a `GraphModel`.
 
@@ -235,12 +253,31 @@ class NodeBase(eqx.Module):
     @property
     def supports_trace(self) -> bool:
         """Whether this node supports tPC-E eligibility traces. Dense
-        recurrent nodes can; conv nodes cannot (the `outer(error, input)`
-        weight gradient is only valid for dense weights). A traceable node
-        additionally implements the trace-input hook defined alongside the
-        trace machinery; the model checks this flag before calling it.
+        recurrent nodes with `alpha` set return True; static and conv nodes
+        return False. A traceable node implements `trace_param_shapes`,
+        `trace_inputs`, and `td_pre_activation`; `GraphModel` checks this
+        flag before calling them.
         """
         return False
+
+    def trace_param_shapes(self) -> List[Tuple[str, Tuple[int, ...], bool]]:
+        """Return `(param_path, shape, is_bias)` for every parameter traced
+        on this node. Only called when `supports_trace` is True.
+        """
+        raise NotImplementedError(f"{type(self).__name__} does not implement trace_param_shapes")
+
+    def trace_inputs(self, inp: NodeInputs) -> List[TraceEntry]:
+        """Return one `TraceEntry` per traced parameter for this step's
+        `NodeInputs`. Only called when `supports_trace` is True.
+        """
+        raise NotImplementedError(f"{type(self).__name__} does not implement trace_inputs")
+
+    def td_pre_activation(self, inp: NodeInputs) -> Array:
+        """Top-down pre-activation $h_t$ feeding `td_act_fn`, used to compute
+        $f'(h_t)$ during accumulate-mode trace updates. Only called when
+        `supports_trace` is True.
+        """
+        raise NotImplementedError(f"{type(self).__name__} does not implement td_pre_activation")
 
     @property
     def needs_skip_parents_curr(self) -> bool:

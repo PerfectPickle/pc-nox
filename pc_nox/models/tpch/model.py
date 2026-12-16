@@ -167,8 +167,8 @@ class TpchModel(eqx.Module, ModelBase):
         orthogonal_scope: str = "rec",
         activity_decay: float = 0.0,
         activity_reg_type: str = "l1",
-        control_alpha: Optional[float] = None,  # tPC-E leak rate for the control layer; None = disabled (default, unchanged behaviour)
-        hidden_alphas: Optional[Sequence[Optional[float]]] = None,  # tPC-E leak rate per hidden layer, same order/length as hidden_sizes; None (default) disables leaky integration for every hidden layer
+        control_alpha: Optional[eligibility.AlphaLike] = None,  # tPC-E leak rate for the control layer (scalar or per-unit sequence); None = disabled (default, unchanged behaviour)
+        hidden_alphas: Optional[Sequence[Optional[eligibility.AlphaLike]]] = None,  # tPC-E leak rate per hidden layer, same order/length as hidden_sizes; None (default) disables leaky integration for every hidden layer
         trace_mode: str = "readout",  # 'readout' (default) or 'accumulate' -- see TpchConfig.trace_mode docstring
         observation_layer: Optional[eqx.Module] = None,  # pre-built layer for full flexibility beyond what observation_groups (below) can express; must implement predict/energy/weights. KNOWN LIMITATION: from_config cannot reconstruct an observation_layer passed this way -- checkpointing a model built with this argument will not round-trip. Prefer observation_groups when it fits (it round-trips correctly).
         observation_groups=None,  # Sequence[Tuple[name: str, size: int, loss: 'mse'|'ce']] -- builds a TpchHeterogeneousObservationLayer with these groups (sizes must sum to obs_size) and, unlike observation_layer=, is stored in config and reconstructed correctly by from_config/load_checkpoint. Mutually exclusive with observation_layer=.
@@ -243,12 +243,12 @@ class TpchModel(eqx.Module, ModelBase):
 
         self.control_layer = TpchControlLayer(
             state_size=control_layer_size, input_size=input_size, act_fn=act_fn_callable,
-            alpha=control_alpha, key=key_control
+            alpha=self.config.control_alpha, key=key_control
         )
 
         hidden_layers = []
         parent_size = control_layer_size  # the first hidden layer's parent is the control layer
-        alphas = hidden_alphas if hidden_alphas is not None else [None] * len(hidden_sizes)
+        alphas = self.config.hidden_alphas if self.config.hidden_alphas is not None else [None] * len(hidden_sizes)
         for size, hkey, halpha in zip(hidden_sizes, hidden_keys, alphas):
             hidden_layers.append(
                 TpchHiddenLayer(state_size=size, parent_size=parent_size, act_fn=act_fn_callable, alpha=halpha, key=hkey)

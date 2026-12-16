@@ -23,6 +23,7 @@ import jax
 import jax.numpy as jnp
 from jaxtyping import Array
 
+from pc_nox.core.eligibility import alpha_as_array
 from .nodes.base import NodeBase, NodePrediction
 
 
@@ -209,7 +210,8 @@ def meta_init_frozen(node: NodeBase, prediction: NodePrediction, learning: bool 
         dphi = jax.jvp(act, (h,), (jnp.ones_like(h),))[1]
         # A leaky td path predicts (1-alpha)*s_prev + alpha*phi(h), so its derivative is alpha*phi'(h).
         alpha = getattr(node, "alpha", None) if path == "td" else None
-        frozen[path] = MetaFrozen(c, (alpha if alpha else 1.0) * dphi)
+        scale = alpha_as_array(alpha, dphi.dtype) if alpha is not None else 1.0
+        frozen[path] = MetaFrozen(c, scale * dphi)
     return frozen
 
 

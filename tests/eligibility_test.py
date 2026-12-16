@@ -1064,3 +1064,141 @@ def test_make_train_run_traced_return_layerwise_true_gives_correctly_shaped_trac
     *_, energy_traces = train_run(fx_leaky_model, param_opt_state, elig0, sp, ys, return_layerwise=True)
     assert energy_traces.shape == (run_length, n_infer_steps, len(EL_HIDDEN_SIZES) + 2)
     assert jnp.all(jnp.isfinite(energy_traces))
+
+
+# =============================================================================
+# Part 10: Stage 1 per-unit log-spaced alpha vectors & bias trace primitives
+# =============================================================================
+
+def test_log_spaced_alphas_bounds_spacing_and_validation():
+    alphas = elig.log_spaced_alphas(5, alpha_min=0.05, alpha_max=1.0)
+    assert isinstance(alphas, tuple) and len(alphas) == 5
+    assert alphas[0] == pytest.approx(0.05) and alphas[-1] == pytest.approx(1.0)
+    # Ratios between consecutive entries are constant (geometric spacing)
+    ratios = [alphas[i + 1] / alphas[i] for i in range(4)]
+    assert all(r == pytest.approx(ratios[0], rel=1e-6) for r in ratios)
+
+    # max_delay sets alpha_min = 1 / max_delay
+    by_delay = elig.log_spaced_alphas(6, max_delay=20)
+    assert by_delay == elig.log_spaced_alphas(6, alpha_min=0.05, alpha_max=1.0)
+    assert elig.log_spaced_alphas(1, max_delay=10) == (0.1,)
+
+    with pytest.raises(ValueError, match="size"):
+        elig.log_spaced_alphas(0)
+    with pytest.raises(ValueError, match="at most one"):
+        elig.log_spaced_alphas(4, alpha_min=0.1, max_delay=10)
+    with pytest.raises(ValueError, match="max_delay"):
+        elig.log_spaced_alphas(4, max_delay=0.5)
+    with pytest.raises(ValueError, match="alpha_min"):
+        elig.log_spaced_alphas(4, alpha_min=0.8, alpha_max=0.5)
+    with pytest.raises(ValueError, match="alpha_min"):
+        elig.log_spaced_alphas(4, alpha_min=0.0, alpha_max=1.0)
+    with pytest.raises(ValueError, match="alpha_max"):
+        elig.log_spaced_alphas(4, alpha_min=0.1, alpha_max=1.5)
+
+
+def test_canonicalise_alpha_handles_scalars_vectors_and_rejects_bad_inputs():
+    assert elig.canonicalise_alpha(None) is None
+    assert elig.canonicalise_alpha(0.5) == 0.5
+    assert elig.canonicalise_alpha([0.1, 0.5, 1.0], expected_size=3) == (0.1, 0.5, 1.0)
+    assert elig.canonicalise_alpha(jnp.array([0.2, 0.8]), expected_size=2) == pytest.approx((0.2, 0.8))
+    assert not elig.is_vector_alpha(0.5)
+    assert elig.is_vector_alpha((0.1, 0.5))
+
+    with pytest.raises(ValueError, match="length"):
+        elig.canonicalise_alpha((0.1, 0.5), expected_size=3)
+    with pytest.raises(ValueError, match="1-D"):
+        elig.canonicalise_alpha(jnp.ones((2, 2)))
+    with pytest.raises(ValueError, match="alpha must be in"):
+        elig.canonicalise_alpha((0.1, 0.0, 0.5))
+    with pytest.raises(ValueError, match="alpha must be in"):
+        elig.canonicalise_alpha(True)
+
+
+def test_per_unit_alpha_leaky_predict_and_matrix_and_bias_trace_updates():
+    alpha = (0.05, 0.5, 1.0)
+    s_prev = jnp.array([2.0, -1.0, 3.0])
+    inst = jnp.array([0.0, 1.0, -2.0])
+    pred = elig.leaky_predict(s_prev, inst, alpha)
+    expected = (1.0 - jnp.array(alpha)) * s_prev + jnp.array(alpha) * inst
+    assert_allclose(pred, expected, "per-unit leaky_predict")
+    assert float(pred[2]) == pytest.approx(-2.0)  # fast unit alpha=1 uses instantaneous only
+
+    # trace_update (readout mode) rejects vector alpha
+    with pytest.raises(ValueError, match="accumulate"):
+        elig.trace_update(jnp.zeros(4), jnp.ones(4), alpha)
+
+    # matrix_trace_update decays each row at its own alpha_i
+    e_mat = elig.zero_matrix_trace_like(3, 4)
+    e_bias = jnp.zeros(3)
+    deriv0 = jnp.array([0.8, 0.6, 0.9])
+    inp0 = jnp.array([1.0, -2.0, 0.5, 3.0])
+    e_mat = elig.matrix_trace_update(e_mat, deriv0, inp0, alpha)
+    e_bias = elig.bias_trace_update(e_bias, deriv0, alpha)
+
+    # Next step with zero input: fast unit (row 2, alpha=1) clears to 0; slow unit (row 0, alpha=0.05) keeps 95%
+    deriv1 = jnp.array([0.7, 0.5, 0.4])
+    inp1 = jnp.zeros(4)
+    e_mat2 = elig.matrix_trace_update(e_mat, deriv1, inp1, alpha)
+    e_bias2 = elig.bias_trace_update(e_bias, deriv1, alpha)
+
+    assert_allclose(e_mat2[2], jnp.zeros(4), "fast unit clears trace immediately")
+    assert_allclose(e_mat2[0], 0.95 * e_mat[0], "slow unit keeps 1 - alpha_0 of previous trace")
+    assert_allclose(e_mat2[1], 0.50 * e_mat[1], "mid unit keeps 1 - alpha_1 of previous trace")
+    expected_bias2 = (1.0 - jnp.array(alpha)) * e_bias + jnp.array(alpha) * deriv1
+    assert_allclose(e_bias2, expected_bias2, "per-unit bias_trace_update")
+
+    err = jnp.array([1.5, -2.0, 0.5])
+    assert_allclose(elig.traced_bias_grad(err, e_bias2), err * e_bias2, "traced_bias_grad")
+
+
+def test_tpch_model_stage1_per_unit_alpha_hierarchical_separation_and_checkpoint(tmp_path):
+    """TpchModel with per-unit log-spaced control_alpha, fast non-leaky hidden
+    layer (alpha=None), and trace_mode='accumulate': zero new trainable params,
+    enforces accumulate mode, exact hand-derived grad, and round-trips cleanly."""
+    ctrl_alphas = elig.log_spaced_alphas(EL_CONTROL_SIZE, max_delay=20)
+
+    # Reject readout mode with vector alpha
+    with pytest.raises(ValueError, match="accumulate"):
+        TpchModel(
+            EL_CONTROL_SIZE, EL_HIDDEN_SIZES, EL_OBS_SIZE, key=jr.key(0),
+            input_size=EL_INPUT_SIZE, control_alpha=ctrl_alphas, trace_mode="readout",
+        )
+
+    m_stage1 = TpchModel(
+        EL_CONTROL_SIZE, EL_HIDDEN_SIZES, EL_OBS_SIZE, key=jr.key(10),
+        input_size=EL_INPUT_SIZE, control_alpha=ctrl_alphas, hidden_alphas=(None,),
+        trace_mode="accumulate",
+    )
+    m_plain = TpchModel(
+        EL_CONTROL_SIZE, EL_HIDDEN_SIZES, EL_OBS_SIZE, key=jr.key(10),
+        input_size=EL_INPUT_SIZE,
+    )
+    # Zero new trainable parameters
+    assert sum(l.size for l in _leaves(m_stage1)) == sum(l.size for l in _leaves(m_plain))
+
+    # Vector of all 1s collapses identically to param_grad
+    m_ones = TpchModel(
+        EL_CONTROL_SIZE, EL_HIDDEN_SIZES, EL_OBS_SIZE, key=jr.key(10),
+        input_size=EL_INPUT_SIZE, control_alpha=(1.0,) * EL_CONTROL_SIZE, hidden_alphas=(None,),
+        trace_mode="accumulate",
+    )
+    sp = [jr.normal(jr.key(11), (EL_CONTROL_SIZE,)), jr.normal(jr.key(12), (EL_HIDDEN_SIZES[0],))]
+    ci = jr.normal(jr.key(13), (EL_INPUT_SIZE,))
+    y = jr.normal(jr.key(14), (EL_OBS_SIZE,))
+    sc = m_ones.settle(sp, y, ci, n_steps=3)
+    e1 = m_ones.update_eligibility_state(m_ones.zero_eligibility_state(ci), sp, sc, ci)
+    for a, b in zip(_leaves(m_ones.param_grad_traced(e1, sp, sc, y, ci)), _leaves(m_plain.param_grad(sp, sc, y, ci))):
+        assert_allclose(a, b, "vector alpha=(1,...,1) collapses to param_grad", atol=1e-5, rtol=1e-5)
+
+    # Checkpoint round-trip preserves tuple alpha, hash, and weights
+    ckpt = m_stage1.save_checkpoint(path=tmp_path / "tpch_stage1")
+    loaded = TpchModel.load_checkpoint(ckpt)
+    assert loaded.model.config == m_stage1.config
+    assert hash(loaded.model.config) == hash(m_stage1.config)
+    assert loaded.model.control_layer.alpha == ctrl_alphas
+    assert loaded.model.hidden_layers[0].alpha is None
+
+    # settle_diffrax works without new nonlinearities
+    sc_diff = m_stage1.settle_diffrax(sp, y, ci, max_t1=2.0, steady_state_tol=None)
+    assert all(jnp.all(jnp.isfinite(a)) for a in sc_diff)

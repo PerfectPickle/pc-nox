@@ -17,8 +17,8 @@
 | :--- | :--- | :--- | :---: | :---: | :--- |
 | `"pcn"` | `PcnNode` | `"flat"` | Static | Yes | Dense linear + bias; parentless mode uses learned `prior`. |
 | `"pcn_conv"` | `PcnConvNode` | `"spatial"` | Static | Yes | Direction-aware `Conv2d` (down/same) or `ConvTranspose2d` (up); supports dense parent/child boundaries. |
-| `"tpch_control"` | `TpchControlNode` | `"flat"` | Recurrent (+ `alpha`) | Yes | Root temporal node driven by own $t-1$ state and optional `control_input`. |
-| `"tpch_hidden"` | `TpchHiddenNode` | `"flat"` | Recurrent (+ `alpha`) | Yes | Temporal node reading own $t-1$, parents' $t-1$, and parents' current state. |
+| `"tpch_control"` | `TpchControlNode` | `"flat"` | Recurrent (+ scalar/vector `alpha`) | Yes | Root temporal node driven by own $t-1$ state and optional `control_input`; supports tPC-E eligibility traces. |
+| `"tpch_hidden"` | `TpchHiddenNode` | `"flat"` | Recurrent (+ scalar/vector `alpha`) | Yes | Temporal node reading own $t-1$, parents' $t-1$, and parents' current state; supports tPC-E eligibility traces. |
 | `"tpch_obs"` | `TpchObservationNode` | `"flat"` | Static | No | Linear readout $C z_t$ (plus optional outer skip). |
 | `"input"` | `InputNode` / `Pcn*` | `"spatial"` | Static | Optional | Weightless clamped data root when unidirectional; builds a bottom-up-only dense/conv node when `bidirectional=True`. |
 | `"aux"` | `AuxNode` | `"spatial"` | Static | `"bu"` only | Weightless identity buffer (`pathway="td"` or `"bu"`) for synchronised skips. |
@@ -71,7 +71,7 @@ train_run = make_train_run(param_opt, optax.sgd(0.1), n_infer_steps=15, run_leng
 
 ### 2. Using the Spec Builders (`pc_nox.utils.node_specs`)
 
-`node_specs.py` provides composable helpers (`layer_widths`, `make_chain`, `replace_specs`, `add_highways`, `add_skips`, `plan_conv_stack`) and full presets (`make_tpch_config`, `make_pcn_classifier_config`, `make_conv_classifier_config`):
+`node_specs.py` provides composable helpers (`layer_widths`, `make_chain`, `replace_specs`, `set_log_spaced_alphas`, `add_highways`, `add_skips`, `plan_conv_stack`) and full presets (`make_tpch_config` including Stage 1 `leaky_top_layers`/`max_delay`, `make_pcn_classifier_config`, `make_conv_classifier_config`):
 
 ```python
 from pc_nox.utils.node_specs import make_conv_classifier_config

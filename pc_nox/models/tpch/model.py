@@ -337,42 +337,42 @@ class TpchModel(eqx.Module, ModelBase):
     # =========================================================================
 
     def _rec_weights(self) -> List[Array]:
-        """The recurrent, self-to-self weights: control_layer.W_rec and every
-        hidden layer's W_rec. These are the only weights guaranteed to be
+        """The recurrent, self-to-self weights: control_layer.op_rec and every
+        hidden layer's op_rec. These are the only weights guaranteed to be
         square (state_size x state_size), which makes them the natural
         default target for the orthogonality/spectral penalty below.
         """
-        weights = [self.control_layer.W_rec.weight]
-        weights += [layer.W_rec.weight for layer in self.hidden_layers]
+        weights = [self.control_layer.op_rec.weight]
+        weights += [layer.op_rec.weight for layer in self.hidden_layers]
         return weights
 
     # feedforward weights only
     def _ff_weights(self) -> List[Array]:
-        """Every weight EXCEPT the recurrent ones: W_in (if present), each
-        hidden layer's W_parent_prev/W_parent_curr, and the observation
-        layer's W_parent. Useful when you want weight_decay to leave the
+        """Every weight EXCEPT the recurrent ones: op_in (if present), each
+        hidden layer's op_parents_prev/op_parents_curr, and the observation
+        layer's op_parents_curr. Useful when you want weight_decay to leave the
         recurrent weights alone entirely -- e.g. so it can't fight an
-        orthogonal_penalty also targeting W_rec regardless of how the two
+        orthogonal_penalty also targeting op_rec regardless of how the two
         coefficients are tuned.
         """
         weights = []
         if self.control_layer.has_input:
-            weights.append(self.control_layer.W_in.weight)
+            weights.append(self.control_layer.op_in.weight)
         for layer in self.hidden_layers:
-            weights += [layer.W_parent_prev.weight, layer.W_parent_curr.weight]
+            weights += [layer.op_parents_prev.weight, layer.op_parents_curr.weight]
         weights += self.observation_layer.weights()
         return weights
 
     def _all_weights(self) -> List[Array]:
         """Every weight matrix in the model (recurrent + feedforward/emission)."""
-        weights = [self.control_layer.W_rec.weight]
+        weights = [self.control_layer.op_rec.weight]
         if self.control_layer.has_input:
-            weights.append(self.control_layer.W_in.weight)
+            weights.append(self.control_layer.op_in.weight)
         for layer in self.hidden_layers:
             weights += [
-                layer.W_rec.weight,
-                layer.W_parent_prev.weight,
-                layer.W_parent_curr.weight,
+                layer.op_rec.weight,
+                layer.op_parents_prev.weight,
+                layer.op_parents_curr.weight,
             ]
         weights += self.observation_layer.weights()
         return weights
@@ -435,14 +435,14 @@ class TpchModel(eqx.Module, ModelBase):
         rec/ff" can't drift from `_rec_weights`/`_ff_weights`/`_all_weights`
         (which remain independent and untouched -- this doesn't replace them).
         """
-        entries = [(0, True, self.control_layer.W_rec.weight)]
+        entries = [(0, True, self.control_layer.op_rec.weight)]
         if self.control_layer.has_input:
-            entries.append((0, False, self.control_layer.W_in.weight))
+            entries.append((0, False, self.control_layer.op_in.weight))
         for i, layer in enumerate(self.hidden_layers, start=1):
             entries += [
-                (i, True, layer.W_rec.weight),
-                (i, False, layer.W_parent_prev.weight),
-                (i, False, layer.W_parent_curr.weight),
+                (i, True, layer.op_rec.weight),
+                (i, False, layer.op_parents_prev.weight),
+                (i, False, layer.op_parents_curr.weight),
             ]
         obs_layer_idx = len(self.hidden_layers) + 1
         entries += [(obs_layer_idx, False, W) for W in self.observation_layer.weights()]
@@ -917,12 +917,12 @@ class TpchModel(eqx.Module, ModelBase):
         e_A = None
         e_B = None
         if self.control_layer.alpha is not None:
-            own_size = self.control_layer.W_rec.weight.shape[0]
+            own_size = self.control_layer.op_rec.weight.shape[0]
             e_A = eligibility.zero_matrix_trace_like(own_size, own_size) if accumulate else jnp.zeros(own_size)
             if self.control_layer.has_input:
                 if control_input_example is None:
                     raise ValueError(
-                        "control layer is leaky and has an input pathway (W_in) -- "
+                        "control layer is leaky and has an input pathway (op_in) -- "
                         "pass control_input_example= to size its trace"
                     )
                 e_B = (
@@ -935,8 +935,8 @@ class TpchModel(eqx.Module, ModelBase):
             if layer.alpha is None:
                 e_hidden.append((None, None, None))
             else:
-                own_size = layer.W_rec.weight.shape[0]
-                parent_size = layer.W_parent_prev.weight.shape[1]
+                own_size = layer.op_rec.weight.shape[0]
+                parent_size = layer.op_parents_prev.weight.shape[1]
                 if accumulate:
                     e_hidden.append((
                         eligibility.zero_matrix_trace_like(own_size, own_size),
@@ -1092,10 +1092,10 @@ class TpchModel(eqx.Module, ModelBase):
                 grad_factor_s = eligibility.elementwise_deriv(self.control_layer.act_fn, pre_s) * errors[0]
                 grad_fn = eligibility.traced_weight_grad
 
-            where_fns.append(lambda g: g.control_layer.W_rec.weight)
+            where_fns.append(lambda g: g.control_layer.op_rec.weight)
             replacements.append(-grad_fn(grad_factor_s, eligibility_state.e_A))
             if self.control_layer.has_input and eligibility_state.e_B is not None:
-                where_fns.append(lambda g: g.control_layer.W_in.weight)
+                where_fns.append(lambda g: g.control_layer.op_in.weight)
                 replacements.append(-grad_fn(grad_factor_s, eligibility_state.e_B))
 
         for i, layer in enumerate(self.hidden_layers):
@@ -1114,11 +1114,11 @@ class TpchModel(eqx.Module, ModelBase):
                 grad_factor_l = eligibility.elementwise_deriv(layer.act_fn, pre_l) * errors[i + 1]
                 grad_fn = eligibility.traced_weight_grad
 
-            where_fns.append(lambda g, i=i: g.hidden_layers[i].W_rec.weight)
+            where_fns.append(lambda g, i=i: g.hidden_layers[i].op_rec.weight)
             replacements.append(-grad_fn(grad_factor_l, e_P))
-            where_fns.append(lambda g, i=i: g.hidden_layers[i].W_parent_prev.weight)
+            where_fns.append(lambda g, i=i: g.hidden_layers[i].op_parents_prev.weight)
             replacements.append(-grad_fn(grad_factor_l, e_Q))
-            where_fns.append(lambda g, i=i: g.hidden_layers[i].W_parent_curr.weight)
+            where_fns.append(lambda g, i=i: g.hidden_layers[i].op_parents_curr.weight)
             replacements.append(-grad_fn(grad_factor_l, e_R))
 
         if where_fns:

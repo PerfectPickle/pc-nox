@@ -33,8 +33,8 @@ def static_two_tail():
     return GraphModelConfig(node_specs=(
         NodeSpec("core", "pcn", 6),
         NodeSpec("feat", "pcn", 5, parents=("core",)),
-        NodeSpec("data", "pcn", 4, parents=("feat",), clamped=True, act_fn="identity"),
-        NodeSpec("label", "pcn", 3, parents=("core",), clamped=True, act_fn="identity", energy="ce"),
+        NodeSpec("data", "pcn", 4, parents=("feat",), clamped=True, td_act_fn="identity"),
+        NodeSpec("label", "pcn", 3, parents=("core",), clamped=True, td_act_fn="identity", energy="ce"),
     ))
 
 
@@ -48,7 +48,7 @@ def mixed_config():
     return GraphModelConfig(node_specs=(
         NodeSpec("core", "tpch_control", 6, alpha=0.5),
         NodeSpec("h", "pcn", 5, parents=("core",)),
-        NodeSpec("y", "pcn", 3, parents=("h",), clamped=True, act_fn="identity"),
+        NodeSpec("y", "pcn", 3, parents=("h",), clamped=True, td_act_fn="identity"),
     ))
 
 

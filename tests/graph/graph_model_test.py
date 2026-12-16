@@ -73,29 +73,36 @@ def weight_paths(graph_or_grads, tpch_or_grads):
     """(graph weight, tpch weight) pairs, works for models and gradient pytrees."""
     g, t = graph_or_grads.nodes, tpch_or_grads
     pairs = [
-        (g["core"].layer.W_rec.weight, t.control_layer.W_rec.weight),
-        (g["core"].layer.W_in.weight, t.control_layer.W_in.weight),
-        (g["y"].layer.W_parent.weight, t.observation_layer.W_parent.weight),
+        (g["core"].op_rec.weight, t.control_layer.op_rec.weight),
+        (g["core"].op_in.weight, t.control_layer.op_in.weight),
+        (g["y"].op_parents_curr.weight, t.observation_layer.op_parents_curr.weight),
     ]
     for name, layer in zip(("h1", "h2"), t.hidden_layers):
-        gl = g[name].layer
-        pairs += [(gl.W_rec.weight, layer.W_rec.weight),
-                  (gl.W_parent_prev.weight, layer.W_parent_prev.weight),
-                  (gl.W_parent_curr.weight, layer.W_parent_curr.weight)]
+        gn = g[name]
+        pairs += [(gn.op_rec.weight, layer.op_rec.weight),
+                  (gn.op_parents_prev.weight, layer.op_parents_prev.weight),
+                  (gn.op_parents_curr.weight, layer.op_parents_curr.weight)]
     return pairs
 
 
 def copy_weights(graph, tpch):
     getters = [
-        lambda m: m.nodes["core"].layer.W_rec.weight, lambda m: m.nodes["core"].layer.W_in.weight,
-        lambda m: m.nodes["y"].layer.W_parent.weight,
-        lambda m: m.nodes["h1"].layer.W_rec.weight, lambda m: m.nodes["h1"].layer.W_parent_prev.weight,
-        lambda m: m.nodes["h1"].layer.W_parent_curr.weight,
-        lambda m: m.nodes["h2"].layer.W_rec.weight, lambda m: m.nodes["h2"].layer.W_parent_prev.weight,
-        lambda m: m.nodes["h2"].layer.W_parent_curr.weight,
+        lambda m: m.nodes["core"].op_rec.weight, lambda m: m.nodes["core"].op_in.weight,
+        lambda m: m.nodes["y"].op_parents_curr.weight,
+        lambda m: m.nodes["h1"].op_rec.weight, lambda m: m.nodes["h1"].op_parents_prev.weight,
+        lambda m: m.nodes["h1"].op_parents_curr.weight,
+        lambda m: m.nodes["h2"].op_rec.weight, lambda m: m.nodes["h2"].op_parents_prev.weight,
+        lambda m: m.nodes["h2"].op_parents_curr.weight,
     ]
     for get, (_, src) in zip(getters, weight_paths(graph, tpch)):
         graph = eqx.tree_at(get, graph, src)
+    # TpchControlNode.op_in and TpchHiddenNode.op_parents_curr carry biases (unlike biasless TpchModel); zero them for equivalence
+    for get_bias in (
+        lambda m: m.nodes["core"].op_in.bias,
+        lambda m: m.nodes["h1"].op_parents_curr.bias,
+        lambda m: m.nodes["h2"].op_parents_curr.bias,
+    ):
+        graph = eqx.tree_at(get_bias, graph, jnp.zeros_like(get_bias(graph)))
     return graph
 
 
@@ -272,7 +279,7 @@ def test_multi_parent_node_sees_concatenated_parents_in_config_order():
         inp = model._inputs(spec, model.nodes["fuse"], {k: jnp.zeros_like(v) for k, v in curr.items()}, curr, None)
         expected = jnp.concatenate([curr[p] for p in expected_order])
         assert jnp.array_equal(inp.parents_curr, expected)
-        assert model.nodes["fuse"].layer.W_parent_curr.weight.shape == (7, 11)
+        assert model.nodes["fuse"].op_parents_curr.weight.shape == (7, 11)
 
 
 def test_multi_parent_error_reaches_both_parents():
@@ -294,7 +301,7 @@ def conv_config():
         NodeSpec("core", "tpch_control", 16),
         NodeSpec("feat", "pcn_conv", (2, 4, 4), parents=("core",), bidirectional=True,
                  options={"bu_kernel_size": 4, "bu_stride": 2, "bu_padding": 1}),
-        NodeSpec("img", "pcn_conv", (1, 8, 8), parents=("feat",), clamped=True, act_fn="identity",
+        NodeSpec("img", "pcn_conv", (1, 8, 8), parents=("feat",), clamped=True, td_act_fn="identity",
                  options={"td_output_padding": 1}),
         NodeSpec("vec", "tpch_hidden", 8, parents=("core",)),
         NodeSpec("vec_obs", "tpch_obs", 3, parents=("vec",), clamped=True),
@@ -344,7 +351,7 @@ def test_bottom_up_path_adds_a_second_energy_term():
 def test_precision_scales_a_nodes_energy():
     base_cfg = tails_config()
     scaled_cfg = GraphModelConfig(node_specs=tuple(
-        s if s.name != "b_obs" else NodeSpec("b_obs", "tpch_obs", 3, parents=("b",), clamped=True, precision=4.0)
+        s if s.name != "b_obs" else NodeSpec("b_obs", "tpch_obs", 3, parents=("b",), clamped=True, td_precision=4.0)
         for s in base_cfg.node_specs))
     m1, prev, curr, y = tails_setup(base_cfg)
     m2 = GraphModel(scaled_cfg, key=KEY)
@@ -482,7 +489,7 @@ def test_builder_errors_name_the_node():
 
 
 def test_unknown_act_fn_is_reported():
-    cfg = GraphModelConfig(node_specs=(NodeSpec("core", "tpch_control", 4, act_fn="nope"),))
+    cfg = GraphModelConfig(node_specs=(NodeSpec("core", "tpch_control", 4, td_act_fn="nope"),))
     with pytest.raises(KeyError, match="ACT_FN_REGISTRY"):
         GraphModel(cfg, key=KEY)
 

@@ -269,7 +269,9 @@ def _build_input(ctx: BuildContext) -> NodeBase:
     _require(s.clamped, s, "an input node is data, so it must be clamped=True")
     _require(s.alpha is None, s, "an input node has no memory, so alpha must be None")
     if not s.bidirectional:
-        _no_options(s)                                   # the plain, weightless data node
+        # The plain, weightless data node. Conv options (the bottom-up `bu_*` ones) are accepted but unused, so a spec
+        # can size this node's bottom-up op without knowing whether the model will be bidirectional.
+        _no_options(s, CONV_OPTION_KEYS)
         return InputNode(s.shape)
     # A bidirectional input is a data root that is PREDICTED from its children (the paper's generative term on x1):
     # a bottom-up-only conv or dense node, chosen by the declared shape.
@@ -277,7 +279,12 @@ def _build_input(ctx: BuildContext) -> NodeBase:
     if len(s.shape) == 3:
         return _conv_node(ctx, None)
     _require(len(s.shape) == 1, s, f"shape must be (D,) or (C, H, W), got {s.shape}")
-    return PcnNode(s.shape[0], None, ctx.child_shape[0], ctx.td_act_fn, ctx.bu_act_fn, True, False, key=ctx.key)
+    _no_options(s, SKIP_OPTION_KEYS)
+    return PcnNode(
+        s.shape[0], None, ctx.child_shape[0], ctx.td_act_fn, ctx.bu_act_fn, True, False,
+        activity_norm=ctx.activity_norm, activity_norm_inputs=ctx.activity_norm_inputs,
+        skip_shape_bu=ctx.skip_children_shape, key=ctx.key, **_skip_kwargs(ctx),
+    )
 
 
 @register_node("pcn", input_layout="flat")

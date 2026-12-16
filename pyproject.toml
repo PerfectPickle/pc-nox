@@ -1,7 +1,7 @@
 [project]
 name = "pc-nox"
-version = "0.1.1"
-description = "Easy to use Equinox / JAX implementations of cutting edge predictive coding variants like tPC-H and Meta-PCN, with experimental fusions to come."
+version = "0.2.0"
+description = "Equinox / JAX implementations of deep, bidirectional, and temporal Predictive Coding architectures built around a unified GraphModel (tPC-H, bPC, HEP, Meta-PCN, Auxiliary Skip Neurons)."
 readme = "README.md"
 requires-python = ">=3.12,<3.13"
 license = "MIT"
@@ -10,9 +10,12 @@ authors = [
 ]
 keywords = [
     "jax",
+    "equinox",
     "predictive-coding",
     "neural-networks",
     "temporal-predictive-coding",
+    "bidirectional-predictive-coding",
+    "highway-error-propagation",
     "deep-learning",
     "local-learning",
     "inference-learning",

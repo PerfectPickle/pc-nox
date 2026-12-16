@@ -198,9 +198,9 @@ class GraphModel(eqx.Module, ModelBase):
         norm = resolve_activity_norm(self.config.get(spec, "activity_norm"))
         mode = self.config.activity_norm_mode
 
-        def gather(field, arrays):
+        def gather(field, arrays, field_mode=None):
             stat = norm.stat if (norm is not None and field in node.normed_inputs) else None
-            return combine_normed(arrays, layout, stat, mode)
+            return combine_normed(arrays, layout, stat, field_mode or mode)
 
         def cur(p):   # same rule parents_curr already uses
             if p in curr: 
@@ -237,7 +237,8 @@ class GraphModel(eqx.Module, ModelBase):
         # Skip inputs are gathered from the spec's own lists, never from `config.children()`, so a skip
         # edge can not leak into `parents_curr` / `children_curr`.
         if node.needs_skip_parents_curr:
-            fields["skip_parents_curr"] = combine([cur(p) for p in spec.skip_parents], layout)
+            # outer-skip inputs are always normalised per source (see config._NORM_INPUTS)
+            fields["skip_parents_curr"] = gather("skip_parents_curr", [cur(p) for p in spec.skip_parents], "per_source")
         if node.needs_skip_children_curr:
             def kid(c):    # a child-side neighbour: the same rules as the `children_curr` loop above
                 if c in curr:
@@ -245,7 +246,7 @@ class GraphModel(eqx.Module, ModelBase):
                 if zero_fill == "children" or self.config.spec(c).clamped:
                     return jnp.zeros(self.config.spec(c).shape)
                 raise KeyError(f"node {spec.name!r} needs the current state of skip child {c!r}, which was not provided")
-            fields["skip_children_curr"] = combine([kid(c) for c in spec.skip_children], layout)
+            fields["skip_children_curr"] = gather("skip_children_curr", [kid(c) for c in spec.skip_children], "per_source")
         return NodeInputs(**fields)
 
     # ------------------------------------------------------------------ #
@@ -390,17 +391,23 @@ class GraphModel(eqx.Module, ModelBase):
         energies = []
 
         # --- Highway Error Propagation: output errors of the observed SOURCE nodes ---
-        # Only nodes that some checkpoint lists in `highway_from` are sources. This keeps
-        # non-HEP graphs untouched and avoids calling energies that need a frozen context.
+        # Only nodes that some checkpoint lists in `highway_from` are sources, and when
+        # `highway_alpha == 0` the highway is switched off completely (static check so
+        # alpha=0 is bit-for-bit identical to a vanilla PC graph, even under Adam).
         # each element of highway_sources is a src tuple of the form: ("node_name", "pathway")
-        highway_sources = sorted({src for s in self.config.node_specs for src in s.highway_sources})
-        source_errors = {
-            (src_name, path): self._highway_source_error(
-                self.config.spec(src_name), obs[src_name], predictions[src_name],
-                {"td": self.config.get(self.config.spec(src_name), "td_precision"),
-                "bu": self.config.get(self.config.spec(src_name), "bu_precision")}, path)
-            for src_name, path in highway_sources if src_name in obs and path in predictions[src_name].predictions
-        }
+        use_hep = self.config.highway_alpha > 0.0
+        obs_map = obs or {}
+        if use_hep:
+            highway_sources = sorted({src for s in self.config.node_specs for src in s.highway_sources})
+            source_errors = {
+                (src_name, path): self._highway_source_error(
+                    self.config.spec(src_name), obs_map[src_name], predictions[src_name],
+                    {"td": self.config.get(self.config.spec(src_name), "td_precision"),
+                    "bu": self.config.get(self.config.spec(src_name), "bu_precision")}, path)
+                for src_name, path in highway_sources if src_name in obs_map and path in predictions[src_name].predictions
+            }
+        else:
+            source_errors = {}
 
         for spec in self.config.node_specs:
             if spec.clamped and spec.name not in curr:        # unobserved (missing modality): no energy term
@@ -421,22 +428,21 @@ class GraphModel(eqx.Module, ModelBase):
             #    per node in the loop: this node's highway term, a SCALAR.
             #    Implements  z_i^T  V_{L->i}  sg(eps_L), summed over this node's sources.
             # ---------------------------------------------------------------------------
-            hw = jnp.asarray(0.0)
-            if spec.name in states_curr:                      # only inferred nodes have a state to nudge
+            node_e = strategy.fn(curr[spec.name], predictions[spec.name], node_frozen, weights)
+            if use_hep and spec.name in states_curr:          # only inferred nodes have a state to nudge
+                hw = jnp.asarray(0.0)
                 z = states_curr[spec.name].ravel()
                 for src, path in spec.highway_sources:
-                    if (src, path) in source_errors:                  # observed => has an error
+                    if (src, path) in source_errors:          # observed => has an error
                         # V @ err : matrix-vector product, shape (n_node,). This is the
                         #           "nudge direction" delivered to the node in one hop.
                         # vdot(z, .) : dot product of the state with that nudge -> a scalar.
                         # Taking jax.grad of this scalar w.r.t. z gives exactly  V @ err, so
                         # each inference step moves z by (alpha * V @ eps), i.e. Eq. 8.
                         hw = hw + jnp.vdot(z, highway_matrices[(spec.name, src, path)] @ source_errors[(src, path)].ravel())
+                node_e = node_e + self.config.highway_alpha * hw
 
-            energies.append(
-                strategy.fn(curr[spec.name], predictions[spec.name], node_frozen, weights)
-                + self.config.highway_alpha * hw
-                )
+            energies.append(node_e)
         return energies
 
 
@@ -643,7 +649,7 @@ class GraphModel(eqx.Module, ModelBase):
         energy = lambda s: self.energy_fn(
             states_prev, s, observation, control_input, weight_reg_total=weight_reg_total, frozen=frozen, highway_matrices=highway_matrices)
         layerwise = lambda s: self.energy_fn(
-            states_prev, s, observation, control_input, return_layerwise=True, frozen=frozen)
+            states_prev, s, observation, control_input, return_layerwise=True, frozen=frozen, highway_matrices=highway_matrices)
         return energy, layerwise
 
     def make_activity_step(

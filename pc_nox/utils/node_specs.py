@@ -46,6 +46,11 @@ Each pathway gets its OWN aux chain: a td aux node is a delayed copy of the sour
 a node predicted from both sides settles on the AVERAGE of its neighbours, so a
 shared chain would interpolate between source and consumer instead of copying either.
 
+PLACEMENT. An "outer" skip (the default) is added AFTER the receiver's activation, through `skip_parents` /
+`skip_children`. An "inner" skip joins the receiver's ordinary inputs instead: the source (or last aux node) becomes a
+regular parent, concatenated with the main parent and passed through the receiver's own weights and activation. A regular
+edge is two-way, so the same edge also makes the consumer a regular child of the source in a bidirectional model.
+
 REQUIREMENTS ON THE LIBRARY (these helpers only set spec fields):
   * NodeSpec fields `highway_from_td`, `highway_from_bu`, `skip_parents`, `skip_children`.
   * config: `skip_parents` counts as a parent edge for level resolution and unknown-name
@@ -75,6 +80,8 @@ Selector = Union[str, Iterable[str], Callable[[NodeSpec], bool]]
 WIDTH_PROFILES = ("linear", "hourglass", "barrel")
 SKIP_VIA = ("aux", "direct")
 AUX_WIRING = ("skip", "parents")
+PLACEMENTS = ("outer", "inner")
+_SPATIAL_KINDS = ("pcn_conv",)      # node kinds that join several inputs along channels, so they need a shared H x W
 _RESERVED = ("name", "kind", "shape", "parents")
 
 
@@ -271,6 +278,16 @@ def _fresh(cur: dict, name: str) -> None:
         raise ValueError(f"node name {name!r} is already in use")
 
 
+def _check_concat(kind: str, new_shape, existing_shape, what: str) -> None:
+    """A convolutional node joins several inputs along channels, so they must share their H x W grid."""
+    if kind not in _SPATIAL_KINDS:
+        return
+    a, b = tuple(new_shape), tuple(existing_shape)
+    if len(a) != len(b) or (len(a) == 3 and a[1:] != b[1:]):
+        raise ValueError(f"{what}: {a} can not be joined with {b} at a convolutional node (inputs are concatenated along "
+                         "channels and need the same H x W); use the 'outer' placement for a skip that crosses a stride")
+
+
 def add_skips(
     specs: Sequence[NodeSpec],
     names: Sequence[str],
@@ -284,8 +301,10 @@ def add_skips(
     aux_wiring: str = "skip",
     match_precision: bool = True,
     start: int = 0,
+    placement: str = "outer",
+    bu_placement: str = "outer",
 ) -> Tuple[NodeSpec, ...]:
-    """Add residual skip blocks along the main path `names` (outside-activation skips).
+    """Add residual skip blocks along the main path `names`.
 
     A block starts at `names[i]` (the SOURCE) and ends at `names[i + span]` (the
     CONSUMER), bypassing `span - 1` layers. Blocks start at i = start, start+every, ...
@@ -298,24 +317,38 @@ def add_skips(
                      source -> aux1 -> ... -> aux_{span-1} -> consumer
                  Each has the SOURCE's width and runs alongside the main node it
                  parallels, so the skip signal and the main signal reach the
-                 consumer in the same number of steps. The consumer lists the last
-                 one in `skip_parents`. Names: f"{consumer}_aux{k}".
-        "direct" the consumer lists the source itself in `skip_parents`. The signal
-                 arrives early (the failure the aux scheme fixes): a baseline.
+                 consumer in the same number of steps. Names: f"{consumer}_aux{k}".
+        "direct" the consumer reads the source itself. The signal arrives early
+                 (the failure the aux scheme fixes): a baseline.
     BOTTOM-UP skip (`bu_via`; None disables it): the mirror image.
         "aux"    `span - 1` nodes with the CONSUMER's width, each predicted only
                  from its `skip_children` entry: source <- bu_aux1 <- ... <- consumer.
-                 Names: f"{source}_bu_aux{m}". The source lists the first in
-                 `skip_children` (and is made bidirectional).
-        "direct" the source lists the consumer itself in `skip_children`.
+                 Names: f"{source}_bu_aux{m}". The source is made bidirectional.
+        "direct" the source reads the consumer itself.
+
+    PLACEMENT (where the skip enters the receiving node; `placement` for the top-down skip, `bu_placement` for the
+    bottom-up one):
+        "outer"  (default) added AFTER the receiver's activation, through `skip_parents` / `skip_children`:
+                 `pred = f(W x) + skip(source)`. The skip op (`mode`) maps the source onto the receiver's width.
+        "inner"  the skip joins the receiver's ORDINARY inputs: the source (or last aux node) becomes a regular
+                 parent, concatenated with the main parent and passed through the receiver's own weights and
+                 activation: `pred = f(W [x; source])`. There is no separate skip op, so `mode` must stay "auto".
+                 A regular edge is two-way: the consumer is then also a regular CHILD of the source, so in a
+                 bidirectional model the source reads the consumer inside its bottom-up activation. That bottom-up
+                 half therefore comes with the top-down one and cannot be requested alone: `bu_placement="inner"`
+                 (direct only) adds the same edge, and so also gives the consumer a top-down input from the source.
+                 `bu_via="aux"` with an inner bottom-up skip is rejected: a regular-edge chain of bottom-up copies
+                 would hand the consumer a copy of its OWN state through its top-down input.
+                 For convolutional receivers the joined inputs must share their H x W, so an inner skip can not
+                 cross a stride (use "outer", whose skip op resamples).
 
     Args:
-        mode, bu_mode: The receiving node's skip-op mode ("auto" = node default;
+        mode, bu_mode: The receiving node's skip-op mode for OUTER skips ("auto" = node default;
             otherwise written to options as {"skip_td": mode} on the consumer /
             {"skip_bu": bu_mode} on the source). "identity" / "gain" need source
             and consumer to have the same shape.
         aux_kind: The registered node kind used for aux nodes.
-        aux_wiring: How td aux nodes are linked. "skip" (recommended) uses
+        aux_wiring: How top-down aux nodes are linked to their source. "skip" (recommended) uses
             `skip_parents`, so the aux copy never appears in its source's
             `children_curr`. "parents" uses ordinary `parents`, which needs no
             library change but, in a bidirectional graph, feeds the source a copy of
@@ -326,6 +359,7 @@ def add_skips(
             is by POSITION on the path you pass, not by level: with several nodes on
             one level, pass each branch separately.
         start: Index in `names` of the first block's source.
+        placement, bu_placement: "outer" or "inner", see PLACEMENT.
 
     Returns the specs with consumers/sources modified and the aux nodes appended.
     """
@@ -339,6 +373,17 @@ def add_skips(
         raise ValueError("nothing to add: via and bu_via are both None")
     if aux_wiring not in AUX_WIRING:
         raise ValueError(f"aux_wiring must be one of {AUX_WIRING}, got {aux_wiring!r}")
+    for label, v in (("placement", placement), ("bu_placement", bu_placement)):
+        if v not in PLACEMENTS:
+            raise ValueError(f"{label} must be one of {PLACEMENTS}, got {v!r}")
+    if bu_via == "aux" and bu_placement == "inner":
+        raise ValueError("bu_via='aux' with bu_placement='inner' is not available: a regular-edge chain of bottom-up copies "
+                         "would hand the consumer a copy of its OWN state through its top-down input. Use bu_placement='outer' "
+                         "(an aux chain through skip_children) or bu_via='direct'.")
+    if via is not None and placement == "inner" and mode != "auto":
+        raise ValueError("`mode` sets the skip op of an OUTER skip; an inner skip goes through the consumer's own weights")
+    if bu_via is not None and bu_placement == "inner" and bu_mode != "auto":
+        raise ValueError("`bu_mode` sets the skip op of an OUTER skip; an inner skip goes through the source's own weights")
     if span < 2:
         raise ValueError(f"span must be >= 2 (a skip over zero layers is meaningless), got {span}")
     if every < 1 or start < 0:
@@ -360,8 +405,8 @@ def add_skips(
     for i, j in blocks:
         src, con = cur[chain[i]], cur[chain[j]]
         same_shape = tuple(src.shape) == tuple(con.shape)
-        for active, m, label in ((via, mode, "mode"), (bu_via, bu_mode, "bu_mode")):
-            if active and m in ("identity", "gain") and not same_shape:
+        for active, m, label, p in ((via, mode, "mode", placement), (bu_via, bu_mode, "bu_mode", bu_placement)):
+            if active and p == "outer" and m in ("identity", "gain") and not same_shape:
                 raise ValueError(f"skip {src.name!r}{src.shape} <-> {con.name!r}{con.shape}: {label}={m!r} cannot change "
                                  "shape; use 'auto', 'linear', 'pad' or 'random'")
 
@@ -373,6 +418,8 @@ def add_skips(
 
         # ---- top-down skip: source -> consumer
         if via is not None:
+            if placement == "inner":
+                _check_concat(con.kind, src.shape, cur[chain[j - 1]].shape, f"inner skip {src.name!r} -> {con.name!r}")
             if via == "direct":
                 skip_src = src.name
             else:
@@ -381,44 +428,58 @@ def add_skips(
                     name = f"{con.name}_aux{k}"
                     _fresh(cur, name)
                     link = {"skip_parents": (prev,)} if aux_wiring == "skip" else {"parents": (prev,)}
-                    # bidirectional=False EXPLICITLY: left as None it would inherit a model-wide True and the node
-                    # would settle on the average of its neighbours instead of copying its parent.
+                    # bidirectional=False EXPLICITLY: left as None it would inherit a model-wide True (in "parents" wiring the
+                    # node has an ordinary child) and settle on the average of its neighbours instead of copying its parent.
                     aux = NodeSpec(name=name, kind=aux_kind, shape=src.shape, bidirectional=False,
                                    options={"pathway": "td"}, **link, **precision(k))
                     cur[name] = aux
                     new_aux.append(aux)
                     prev = name
                 skip_src = prev
-            changes = {"skip_parents": con.skip_parents + (skip_src,)}
-            if mode != "auto":
-                changes["options"] = {**con.opts, "skip_td": mode}
+            if placement == "outer":
+                changes = {"skip_parents": con.skip_parents + (skip_src,)}
+                if mode != "auto":
+                    changes["options"] = {**con.opts, "skip_td": mode}
+            else:
+                changes = {"parents": con.parents + (skip_src,)}
             cur[con.name] = replace(con, **changes)
 
         # ---- bottom-up skip: consumer -> source
         if bu_via is not None:
             if cur[src.name].bidirectional is False:
                 raise ValueError(f"{src.name!r} has bidirectional=False but a bottom-up skip needs its bottom-up path")
-            if bu_via == "direct":
-                skip_child = con.name
+            if bu_placement == "inner":
+                # direct only (aux was rejected above). The consumer lists the source as a regular parent, which is also what
+                # makes the consumer a regular child of the source.
+                s_now, c_now = cur[src.name], cur[con.name]
+                _check_concat(c_now.kind, src.shape, cur[chain[j - 1]].shape,
+                              f"inner bottom-up skip {con.name!r} -> {src.name!r} (makes {src.name!r} a parent of {con.name!r})")
+                _check_concat(s_now.kind, con.shape, cur[chain[i + 1]].shape, f"inner bottom-up skip {con.name!r} -> {src.name!r}")
+                if src.name not in c_now.parents:
+                    cur[con.name] = replace(c_now, parents=c_now.parents + (src.name,))
+                cur[src.name] = replace(s_now, bidirectional=True)
             else:
-                bu_names = [f"{src.name}_bu_aux{m}" for m in range(1, span)]
-                for m, name in enumerate(bu_names, start=1):
-                    _fresh(cur, name)
-                    nxt = bu_names[m] if m < span - 1 else con.name       # predicted from the next one down, the last from the consumer
-                    aux = NodeSpec(name=name, kind=aux_kind, shape=con.shape, bidirectional=True,
-                                   skip_children=(nxt,), options={"pathway": "bu"}, **precision(m))
-                    cur[name] = aux
-                    new_aux.append(aux)
-                skip_child = bu_names[0]
-            s_now = cur[src.name]
-            changes = {"skip_children": s_now.skip_children + (skip_child,), "bidirectional": True}
-            if bu_mode != "auto":
-                changes["options"] = {**s_now.opts, "skip_bu": bu_mode}
-            cur[src.name] = replace(s_now, **changes)
+                if bu_via == "direct":
+                    skip_child = con.name
+                else:
+                    bu_names = [f"{src.name}_bu_aux{m}" for m in range(1, span)]
+                    for m, name in enumerate(bu_names, start=1):
+                        _fresh(cur, name)
+                        nxt = bu_names[m] if m < span - 1 else con.name       # predicted from the next one down, the last from the consumer
+                        aux = NodeSpec(name=name, kind=aux_kind, shape=con.shape, bidirectional=True,
+                                       skip_children=(nxt,), options={"pathway": "bu"}, **precision(m))
+                        cur[name] = aux
+                        new_aux.append(aux)
+                    skip_child = bu_names[0]
+                s_now = cur[src.name]
+                changes = {"skip_children": s_now.skip_children + (skip_child,), "bidirectional": True}
+                if bu_mode != "auto":
+                    changes["options"] = {**s_now.opts, "skip_bu": bu_mode}
+                cur[src.name] = replace(s_now, **changes)
     return tuple(cur[s.name] for s in specs) + tuple(new_aux)
 
 
-def check_skip_sync(config: GraphModelConfig) -> List[str]:
+def check_skip_sync(config: GraphModelConfig, include_parents: bool = False) -> List[str]:
     """Report skips that are not time-synchronised, as a list of messages (empty = fine).
 
     The condition is LEVEL equality: a skip's far end must sit at the same level as
@@ -428,6 +489,11 @@ def check_skip_sync(config: GraphModelConfig) -> List[str]:
       bottom-up: each of a node's `skip_children` vs its ordinary children.
     Aux chains built by `add_skips` satisfy it by construction. `via="direct"` skips
     do not, by design, and will be reported. Aux nodes themselves are not checked.
+
+    Args:
+        config: A built `GraphModelConfig` (levels resolved).
+        include_parents: Also report any node whose ORDINARY parents sit at different levels. That is what an
+            "inner" direct skip looks like, but so is an intentional two-branch merge, so it is off by default.
     """
     problems = []
     regular_children = {s.name: [x.name for x in config.node_specs if s.name in x.parents] for s in config.node_specs}
@@ -439,6 +505,8 @@ def check_skip_sync(config: GraphModelConfig) -> List[str]:
                 if main != [level]:
                     problems.append(f"node {s.name!r}: top-down skip source {src!r} is at level {level} but its parents are "
                                     f"at {main}; the two signals will not arrive together")
+            if include_parents and len(main) > 1:
+                problems.append(f"node {s.name!r}: its parents are at levels {main}, so their signals do not arrive together")
         if regular_children[s.name]:
             main = sorted({config.spec(c).level for c in regular_children[s.name]})
             for src in s.skip_children:
@@ -468,11 +536,13 @@ def make_config(specs: Sequence[NodeSpec], *, warn_unsynced: bool = True, **conf
 # 4. Presets
 # --------------------------------------------------------------------------- #
 
-def _apply_features(specs, names, highway_source, highway_every, highway_offset, skip_span, skip_kwargs):
+def _apply_features(specs, skip_names, highway_names, highway_source, highway_every, highway_offset, skip_span, skip_kwargs):
+    """Layer the optional skips and highways onto a preset's specs. Skips run over `skip_names`, highway checkpoints are
+    drawn from `highway_names`; both are lists of node names in chain order."""
     if skip_span:
-        specs = add_skips(specs, names, span=skip_span, **skip_kwargs)
+        specs = add_skips(specs, skip_names, span=skip_span, **skip_kwargs)
     if highway_every:
-        specs = add_highways(specs, names, sources=highway_source, every=highway_every, offset=highway_offset)
+        specs = add_highways(specs, highway_names, sources=highway_source, every=highway_every, offset=highway_offset)
     return specs
 
 
@@ -495,6 +565,8 @@ def make_tpch_specs(
     skip_mode: str = "auto",
     bu_skip_mode: str = "auto",
     aux_wiring: str = "skip",
+    skip_placement: str = "outer",
+    bu_skip_placement: str = "outer",
 ) -> Tuple[NodeSpec, ...]:
     """Builds a one-tail tPC-H network: a control core, a chain of hidden nodes, and a clamped observation node.
 
@@ -513,6 +585,9 @@ def make_tpch_specs(
         bottom-up prediction becomes `g(...) + skip(consumer)`.
       * Auxiliary ("aux") nodes are weightless identity copies placed along a skip, one per bypassed layer. They
         delay the skip so that it reaches its destination in the same number of inference steps as the main path.
+      * Placement is where a skip enters its receiver. "Outer" adds it after the activation (the lines above). "Inner"
+        feeds it into the receiver's ordinary inputs, so it is concatenated with the main parent and goes through the
+        receiver's weights and activation: `f(W [parent; source])`.
 
     This function returns node specs only. Model-wide settings, such as the control input's width (`input_size`)
     or the highway strength (`highway_alpha`), live on `GraphModelConfig`; use `make_tpch_config` to set them in
@@ -552,8 +627,8 @@ def make_tpch_specs(
         skip_span: Turns on skips, and sets how many hops of the hidden chain each one jumps over (at least 2). A
             span of 3 runs a skip from `h0` to `h3`, bypassing `h1` and `h2`. Skips use the hidden chain only, not
             `core` or `obs`. None (default) disables skips, and then every other skip argument (`skip_every`,
-            `skip_via`, `bu_skip_via`, `skip_mode`, `bu_skip_mode`, `aux_wiring`) is ignored. In particular,
-            `bu_skip_via` has no effect without `skip_span`.
+            `skip_via`, `bu_skip_via`, `skip_mode`, `bu_skip_mode`, `aux_wiring`, `skip_placement`,
+            `bu_skip_placement`) is ignored. In particular, `bu_skip_via` has no effect without `skip_span`.
         skip_every: Spacing between the starts of successive blocks. None (default) means `skip_span`, so blocks
             follow each other and share their end nodes (span 3 gives h0->h3, h3->h6, ...). A smaller value
             overlaps them (span 2 with every 1 gives h0->h2, h1->h3, ...).
@@ -567,28 +642,36 @@ def make_tpch_specs(
             `{source}_bu_aux{m}`, so it too arrives in step with the main path. "direct" lets the source read the
             consumer itself. Needs `skip_span`. It makes each block's source node bidirectional, so combining it
             with `bidirectional=False` raises an error.
-        skip_mode: How the consumer maps the top-down skip signal onto its own width. "auto" (default) passes it
+        skip_mode: How the consumer maps an OUTER top-down skip onto its own width. "auto" (default) passes it
             through unchanged if the widths match, and otherwise applies a learned linear projection. Other
             choices: "linear" always learns a matrix; "gain" learns a per-unit scale starting at 1; "identity"
             passes it through unchanged; "pad" zero-pads or truncates, with no parameters; "random" uses a frozen
             random projection, with no trained parameters. "identity" and "gain" need the source and consumer to
-            have the same width (with the linear `width_profile`, only when `min_width == obs_dim`).
-        bu_skip_mode: The same choices, for the source's bottom-up skip.
+            have the same width (with the linear `width_profile`, only when `min_width == obs_dim`). Must stay
+            "auto" for an inner skip, which has no skip op.
+        bu_skip_mode: The same choices, for the source's outer bottom-up skip.
         aux_wiring: How top-down aux nodes are attached to their source. "skip" (default, recommended) uses
             `skip_parents`, so an aux copy is not counted among its source's children. "parents" uses ordinary
             `parents`; in a bidirectional network that feeds the source a copy of its own state through its
             bottom-up path. Only affects `skip_via="aux"`: bottom-up aux nodes always use `skip_children`.
+        skip_placement: "outer" (default) or "inner": where the top-down skip enters the consumer, see the skip
+            vocabulary above. An inner skip makes the source (or last aux node) a regular parent of the consumer.
+            Because a regular edge is two-way, in a bidirectional network the consumer then also becomes a regular
+            child of the source.
+        bu_skip_placement: "outer" (default) or "inner" for the bottom-up skip. "inner" works with
+            `bu_skip_via="direct"` only, and it adds that same two-way edge, so the consumer also receives the
+            source as a regular parent (a top-down input). "inner" with `bu_skip_via="aux"` raises an error.
 
     Returns:
         A tuple of `NodeSpec`: `core`, `h0` ... `h{n-1}`, `obs`, followed by any aux nodes. Pass it to
         `make_config` or `GraphModelConfig`.
 
     Raises:
-        ValueError: If `num_hidden < 1`; if `width_profile`, `skip_via`, `bu_skip_via` or `aux_wiring` is not one of
-            its allowed values; if no skip block of `skip_span` fits in the hidden chain; if `skip_span` is set
-            while `skip_via` and `bu_skip_via` are both None; if bottom-up skips are combined with
-            `bidirectional=False`; or if "identity" or "gain" is requested for a block whose source and consumer
-            differ in width.
+        ValueError: If `num_hidden < 1`; if `width_profile`, `skip_via`, `bu_skip_via`, `aux_wiring` or a placement
+            is not one of its allowed values; if no skip block of `skip_span` fits in the hidden chain; if
+            `skip_span` is set while `skip_via` and `bu_skip_via` are both None; if bottom-up skips are combined
+            with `bidirectional=False`; if "identity" or "gain" is requested for an outer skip whose source and
+            consumer differ in width; or if a skip mode is set for an inner skip.
 
     Example:
         >>> specs = make_tpch_specs(
@@ -598,8 +681,8 @@ def make_tpch_specs(
         ... )
         >>> [s.name for s in specs]
         ['core', 'h0', 'h1', 'h2', 'h3', 'h4', 'h5', 'h6', 'h7', 'obs',
-         'h3_aux1', 'h3_aux2', 'h6_aux1', 'h6_aux2',            # top-down aux chains (named by consumer)
-         'h0_bu_aux1', 'h0_bu_aux2', 'h3_bu_aux1', 'h3_bu_aux2']  # bottom-up aux chains (named by source)
+         'h3_aux1', 'h3_aux2', 'h0_bu_aux1', 'h0_bu_aux2',      # block h0->h3: top-down chain (named by consumer), then bottom-up (by source)
+         'h6_aux1', 'h6_aux2', 'h3_bu_aux1', 'h3_bu_aux2']      # block h3->h6
     """
     if num_hidden < 1:
         raise ValueError("num_hidden must be >= 1")
@@ -608,8 +691,9 @@ def make_tpch_specs(
     core = make_chain("tpch_control", widths[:1], "core", **shared)
     hidden = make_chain("tpch_hidden", widths[1:-1], "h", parent=core.last, **shared)
     obs = make_chain("tpch_obs", widths[-1:], "obs", parent=hidden.last, clamped=True, energy=obs_energy)
-    skip_kwargs = dict(every=skip_every, via=skip_via, bu_via=bu_skip_via, mode=skip_mode, bu_mode=bu_skip_mode, aux_wiring=aux_wiring)
-    return _apply_features(core.specs + hidden.specs + obs.specs, hidden.names, obs.last,
+    skip_kwargs = dict(every=skip_every, via=skip_via, bu_via=bu_skip_via, mode=skip_mode, bu_mode=bu_skip_mode,
+                       aux_wiring=aux_wiring, placement=skip_placement, bu_placement=bu_skip_placement)
+    return _apply_features(core.specs + hidden.specs + obs.specs, hidden.names, hidden.names, obs.last,
                            highway_every, highway_offset, skip_span, skip_kwargs)
 
 
@@ -629,14 +713,101 @@ def make_pcn_classifier_specs(
     skip_mode: str = "auto",
     bu_skip_mode: str = "auto",
     aux_wiring: str = "skip",
+    skip_placement: str = "outer",
+    bu_skip_placement: str = "outer",
 ) -> Tuple[NodeSpec, ...]:
-    """Supervised static-PCN classifier: x (clamped data) -> h0 ... -> y (clamped label, CE).
+    """Builds a supervised dense PCN classifier: clamped data, a chain of dense hidden nodes, a clamped label.
 
-    The setting of the HEP and aux-neuron papers. Names: "x", "h0".., "y" (plus
-    aux nodes, see `add_skips`). `skip_span=None` disables skips, `highway_every=None`
-    disables highways. Skips run over the hidden chain only. The output node uses
-    td_act_fn="identity" (a linear readout feeding the CE loss); make sure
-    "identity" is in your ACT_FN_REGISTRY.
+    The network is a single chain:
+
+        x (input, clamped) -> h0 -> h1 -> ... -> h{n-1} (pcn) -> y (pcn, clamped, cross-entropy)
+
+    This is the setting of the Error Highways and auxiliary-neuron papers. Two optional features are layered on top:
+    Error Highways (`highway_*`) and residual skip connections (`skip_*`, `bu_skip_*`, `aux_wiring`).
+
+    Skip vocabulary. A skip block jumps over `skip_span` hops of the hidden chain. Its SOURCE is the earlier hidden
+    node and its CONSUMER the node `skip_span` steps later.
+      * A top-down (td) skip carries the source's state DOWN to the consumer, whose top-down prediction becomes
+        `f(...) + skip(source)`.
+      * A bottom-up (bu) skip is the mirror image: it carries the consumer's state back UP to the source, whose
+        bottom-up prediction becomes `g(...) + skip(consumer)`.
+      * Auxiliary ("aux") nodes are weightless identity copies placed along a skip, one per bypassed layer. They
+        delay the skip so that it reaches its destination in the same number of inference steps as the main path.
+      * Placement is where a skip enters its receiver. "Outer" adds it after the activation (the lines above). "Inner"
+        feeds it into the receiver's ordinary inputs, so it is concatenated with the main parent and goes through the
+        receiver's weights and activation: `f(W [parent; source])`.
+
+    The label node `y` is a linear readout (`td_act_fn="identity"`; make sure "identity" is in your
+    `ACT_FN_REGISTRY`) feeding a cross-entropy loss. In a bidirectional model, `x` becomes a data root that is
+    predicted from `h0`: the generative direction.
+
+    This function returns node specs only. Use `make_pcn_classifier_config` to also set model-wide settings, such as
+    the highway strength `highway_alpha`.
+
+    Args:
+        in_dim: Width of the (flattened) input `x`.
+        num_classes: Width of the label node `y` (a one-hot target).
+        hidden_widths: Width of each hidden node, from `h0` (next to the input) to the last one. Its length is the
+            number of hidden nodes and must be at least 1. For a tapering stack, build it with `layer_widths`.
+        td_act_fn: Name of the activation (a key of `ACT_FN_REGISTRY`, e.g. "tanh") on the top-down prediction of the
+            hidden nodes. None inherits the model-wide default. Not applied to `x` or `y`.
+        bu_act_fn: Same, for the bottom-up prediction. Only used by bidirectional nodes.
+        bidirectional: Whether the hidden nodes also predict themselves from their children (the bottom-up path).
+            None (default) inherits the model-wide default, which a node uses only if it has children. True or False
+            forces it on every hidden node.
+        highway_every: Turns on Error Highways. Every `highway_every`-th hidden node (counting from
+            `highway_offset`) becomes a checkpoint that is sent `y`'s top-down error directly at every inference
+            step, through a fixed random matrix, instead of waiting for it to travel back through the chain. 1 means
+            every hidden node, 2 every other node. None (default) disables highways. This only marks the
+            checkpoints: their strength is `highway_alpha` on `GraphModelConfig`, which must be above 0.
+        highway_offset: Index of the first checkpoint among the hidden nodes (0 is `h0`). Ignored unless
+            `highway_every` is set.
+        skip_span: Turns on skips, and sets how many hops of the hidden chain each one jumps over (at least 2). A
+            span of 3 runs a skip from `h0` to `h3`. Skips use the hidden chain only. None (default) disables skips,
+            and then every other skip argument is ignored; in particular `bu_skip_via` has no effect without it.
+        skip_every: Spacing between the starts of successive blocks. None (default) means `skip_span`, so blocks
+            follow each other and share their end nodes (span 3 gives h0->h3, h3->h6, ...). A smaller value
+            overlaps them.
+        skip_via: Kind of top-down skip. "aux" (default) routes it through `skip_span - 1` auxiliary nodes that
+            copy the source, named `{consumer}_aux{k}`, so it arrives in step with the main path. "direct" lets the
+            consumer read the source itself; the skip then arrives early, a useful baseline (`make_config` warns
+            that it is unsynchronised). None turns top-down skips off.
+        bu_skip_via: Kind of bottom-up skip, with the same choices as `skip_via`; None (default) means none. "aux"
+            uses `skip_span - 1` auxiliary nodes that copy the consumer, named `{source}_bu_aux{m}`. "direct" lets
+            the source read the consumer itself. It makes each block's source node bidirectional, so combining it
+            with `bidirectional=False` raises an error.
+        skip_mode: How the consumer maps an OUTER top-down skip onto its own width: "auto" (default; unchanged if
+            the widths match, else a learned linear projection), "linear" (always a learned matrix), "gain" (a learned
+            per-unit scale starting at 1), "identity" (unchanged), "pad" (zero-pad or truncate, no parameters) or
+            "random" (a frozen random projection). "identity" and "gain" need equal widths. Must stay "auto" for an
+            inner skip, which has no skip op.
+        bu_skip_mode: The same choices, for the source's outer bottom-up skip.
+        aux_wiring: How top-down aux nodes are attached to their source. "skip" (default, recommended) uses
+            `skip_parents`, so an aux copy is not counted among its source's children. "parents" uses ordinary
+            `parents`; in a bidirectional network that feeds the source a copy of its own state through its
+            bottom-up path. Only affects `skip_via="aux"`.
+        skip_placement: "outer" (default) or "inner": where the top-down skip enters the consumer. An inner skip
+            makes the source (or last aux node) a regular parent of the consumer, joined with its main parent. Because
+            a regular edge is two-way, in a bidirectional network the consumer then also becomes a regular child of
+            the source.
+        bu_skip_placement: "outer" (default) or "inner" for the bottom-up skip. "inner" works with
+            `bu_skip_via="direct"` only, and it adds that same two-way edge, so the consumer also receives the
+            source as a regular parent. "inner" with `bu_skip_via="aux"` raises an error.
+
+    Returns:
+        A tuple of `NodeSpec`: `x`, `h0` ... `h{n-1}`, `y`, followed by any aux nodes.
+
+    Raises:
+        ValueError: If `hidden_widths` is empty; if `skip_via`, `bu_skip_via`, `aux_wiring` or a placement is not one of
+            its allowed values; if no skip block of `skip_span` fits in the hidden chain; if `skip_span` is set while
+            `skip_via` and `bu_skip_via` are both None; if bottom-up skips are combined with `bidirectional=False`; if
+            "identity" or "gain" is requested for an outer skip whose source and consumer differ in width; or if a
+            skip mode is set for an inner skip.
+
+    Example:
+        >>> specs = make_pcn_classifier_specs(784, 10, [256, 256, 256, 256], highway_every=2, skip_span=2)
+        >>> [s.name for s in specs]
+        ['x', 'h0', 'h1', 'h2', 'h3', 'y', 'h2_aux1']
     """
     hidden_widths = list(hidden_widths)
     if not hidden_widths:
@@ -645,8 +816,248 @@ def make_pcn_classifier_specs(
     hidden = make_chain("pcn", hidden_widths, "h", parent=inp.last,
                         td_act_fn=td_act_fn, bu_act_fn=bu_act_fn, bidirectional=bidirectional)
     out = make_chain("pcn", [num_classes], "y", parent=hidden.last, clamped=True, energy="ce", td_act_fn="identity")
-    skip_kwargs = dict(every=skip_every, via=skip_via, bu_via=bu_skip_via, mode=skip_mode, bu_mode=bu_skip_mode, aux_wiring=aux_wiring)
-    return _apply_features(inp.specs + hidden.specs + out.specs, hidden.names, out.last,
+    skip_kwargs = dict(every=skip_every, via=skip_via, bu_via=bu_skip_via, mode=skip_mode, bu_mode=bu_skip_mode,
+                       aux_wiring=aux_wiring, placement=skip_placement, bu_placement=bu_skip_placement)
+    return _apply_features(inp.specs + hidden.specs + out.specs, hidden.names, hidden.names, out.last,
+                           highway_every, highway_offset, skip_span, skip_kwargs)
+
+
+# --------------------------------------------------------------------------- #
+# Convolutional classifier: the geometry (strides, padding, bottom-up ops) is derived, not specified
+# --------------------------------------------------------------------------- #
+
+class ConvLayerPlan(NamedTuple):
+    """What `plan_conv_stack` decided for one conv layer."""
+    shape: Tuple[int, int, int]    # (C, H, W) of the layer's state
+    kernel: int                    # kernel size of the top-down conv that produces it
+    stride: int                    # its stride (1 keeps the grid, 2 halves it)
+    padding: int                   # its padding, always (kernel - 1) // 2 ("same")
+
+
+def _ceil_div(a: int, b: int) -> int:
+    return -(-a // b)
+
+
+def plan_conv_stack(
+    in_shape: Tuple[int, int, int],
+    channels: Sequence[int],
+    kernel_size: Union[int, Sequence[int]] = 3,
+    final_spatial: int = 4,
+    strides: Optional[Sequence[int]] = None,
+) -> Tuple[ConvLayerPlan, ...]:
+    """Works out the stride, padding and output size of every layer of a convolutional stack.
+
+    The rules:
+      * Padding is `(kernel - 1) // 2` ("same" padding), so a stride-`s` layer gives `ceil(size / s)` on each axis,
+        for any size, odd or even. Kernels must therefore be odd.
+      * Unless `strides` is given, strides are 1 or 2. The number of halvings is how many it takes to bring the larger
+        input side down to `final_spatial` (at most one per layer). The stride-2 layers are spread evenly through the
+        stack, so with 6 layers and 3 halvings they are layers 1, 3 and 5 (0-based).
+
+    Args:
+        in_shape: `(C, H, W)` of the input image.
+        channels: Output channels of each layer. Its length is the depth of the stack.
+        kernel_size: One odd kernel size for every layer, or one per layer.
+        final_spatial: Target size of the larger spatial side after the last layer. If the input is already that
+            small, no layer downsamples. If the depth is too small to reach it, every layer downsamples and the stack
+            ends larger than the target.
+        strides: One stride per layer, overriding the automatic schedule (and `final_spatial`). Any integer >= 1.
+
+    Returns:
+        One `ConvLayerPlan` per layer, in order.
+
+    Raises:
+        ValueError: If a shape or channel count is not a positive integer, a kernel size is even, `strides` or a
+            per-layer `kernel_size` has the wrong length, or `final_spatial < 1`.
+
+    Example:
+        >>> plan = plan_conv_stack((1, 28, 28), [4, 4, 8, 8], final_spatial=4)
+        >>> [(p.shape, p.stride) for p in plan]
+        [((4, 28, 28), 1), ((4, 14, 14), 2), ((8, 7, 7), 2), ((8, 4, 4), 2)]
+    """
+    in_shape = tuple(in_shape)
+    if len(in_shape) != 3 or not all(isinstance(d, int) and d > 0 for d in in_shape):
+        raise ValueError(f"in_shape must be (C, H, W) of positive ints, got {in_shape}")
+    channels = list(channels)
+    if not channels or not all(isinstance(c, int) and c > 0 for c in channels):
+        raise ValueError(f"channels must be a non-empty list of positive ints, got {channels}")
+    depth = len(channels)
+    kernels = [kernel_size] * depth if isinstance(kernel_size, int) else list(kernel_size)
+    if len(kernels) != depth:
+        raise ValueError(f"kernel_size has {len(kernels)} entries for {depth} layers")
+    if any(not isinstance(k, int) or k < 1 or k % 2 == 0 for k in kernels):
+        raise ValueError(f"kernel sizes must be odd positive ints (so 'same' padding is symmetric), got {kernels}")
+    if strides is None:
+        if final_spatial < 1:
+            raise ValueError(f"final_spatial must be >= 1, got {final_spatial}")
+        side, halvings = max(in_shape[1:]), 0
+        while side > final_spatial and halvings < depth:
+            side, halvings = _ceil_div(side, 2), halvings + 1
+        # spread `halvings` stride-2 layers evenly over `depth` layers (layer i halves iff the running count steps up)
+        strides = [2 if (i + 1) * halvings // depth > i * halvings // depth else 1 for i in range(depth)]
+    else:
+        strides = list(strides)
+        if len(strides) != depth or any(not isinstance(s, int) or s < 1 for s in strides):
+            raise ValueError(f"strides must be {depth} positive ints, got {strides}")
+    plan, (h, w) = [], in_shape[1:]
+    for c, k, s in zip(channels, kernels, strides):
+        h, w = _ceil_div(h, s), _ceil_div(w, s)
+        plan.append(ConvLayerPlan((c, h, w), k, s, (k - 1) // 2))
+    return tuple(plan)
+
+
+def _conv_options(plan: Sequence[ConvLayerPlan], in_shape: Tuple[int, int, int]):
+    """The conv options of every node of a planned stack: `(options of the input node, [options of layer i])`.
+
+    Top-down (parent -> node): a plain strided conv, which lands exactly on the planned size. Bottom-up (child -> node,
+    only used by bidirectional nodes): the mirror of the child's own top-down op. A stride-1 child is read through a
+    same-size conv. A stride-`s` child is read through a transposed conv whose `output_padding` is solved per axis so the
+    result lands exactly on this node's grid: `out = (child - 1) * s + 1 + output_padding`, so the padding is
+    `own - (child - 1) * s - 1`, which always falls in `[0, s - 1]` for "same"-padded layers."""
+    def bottom_up(own_shape, child: ConvLayerPlan) -> dict:
+        s, k, p = child.stride, child.kernel, child.padding
+        if s == 1:
+            return {"bu_kernel_size": k, "bu_stride": 1, "bu_padding": p, "bu_mode": "conv"}
+        (_, ch, cw), (_, nh, nw) = child.shape, own_shape
+        return {"bu_kernel_size": k, "bu_stride": s, "bu_padding": p, "bu_mode": "transpose",
+                "bu_output_padding": (nh - (ch - 1) * s - 1, nw - (cw - 1) * s - 1)}
+
+    input_opts = bottom_up(tuple(in_shape), plan[0])
+    layer_opts = []
+    for i, lp in enumerate(plan):
+        opts = {"td_kernel_size": lp.kernel, "td_stride": lp.stride, "td_padding": lp.padding, "td_mode": "conv"}
+        if i + 1 < len(plan):                         # the last conv layer's child is dense, which needs no conv options
+            opts.update(bottom_up(lp.shape, plan[i + 1]))
+        layer_opts.append(opts)
+    return input_opts, layer_opts
+
+
+def make_conv_classifier_specs(
+    in_shape: Tuple[int, int, int],
+    num_classes: int,
+    channels: Sequence[int],
+    kernel_size: Union[int, Sequence[int]] = 3,
+    final_spatial: int = 4,
+    strides: Optional[Sequence[int]] = None,
+    fc_widths: Sequence[int] = (),
+    td_act_fn: Optional[str] = None,
+    bu_act_fn: Optional[str] = None,
+    bidirectional: Optional[bool] = None,
+    highway_every: Optional[int] = None,
+    highway_offset: int = 0,
+    skip_span: Optional[int] = None,
+    skip_every: Optional[int] = None,
+    skip_via: Optional[str] = "aux",
+    bu_skip_via: Optional[str] = None,
+    skip_mode: str = "auto",
+    bu_skip_mode: str = "auto",
+    aux_wiring: str = "skip",
+    skip_placement: str = "outer",
+    bu_skip_placement: str = "outer",
+) -> Tuple[NodeSpec, ...]:
+    """Builds a supervised convolutional PCN classifier, choosing every stride and padding automatically.
+
+    The network is a single chain:
+
+        x (image, clamped) -> c0 -> ... -> c{L-1} (pcn_conv) -> f0 -> ... (pcn, dense; optional) -> y (pcn, clamped, CE)
+
+    How the convolution geometry is chosen. You give the input shape, the depth (`len(channels)`) and a target
+    spatial size, and the builder works out the rest (see `plan_conv_stack`, which returns the plan without building
+    anything):
+      * Padding is always `(kernel_size - 1) // 2` ("same" padding), so a stride-`s` layer gives `ceil(size / s)` on
+        each axis, for odd and even sizes alike.
+      * Strides are 1 or 2. The builder counts the halvings needed to bring the larger input side down to
+        `final_spatial` (at most one per layer) and spreads that many stride-2 layers evenly through the stack. For a
+        32x32 input, 6 layers and `final_spatial=4`, the strides are (1, 2, 1, 2, 1, 2) and the sizes
+        32, 16, 16, 8, 8, 4. Pass `strides` to choose them yourself.
+      * The bottom-up ops, used when the model is bidirectional, mirror the forward ones: a stride-1 layer is read
+        through a same-size conv, and a stride-2 layer through a transposed conv whose `output_padding` is solved so
+        it lands exactly on the parent's grid. They are set on every conv node and on the input node, and are
+        simply unused by a node that is not bidirectional.
+
+    Skip vocabulary. A skip block jumps over `skip_span` hops of the conv chain. Its SOURCE is the earlier conv node
+    and its CONSUMER the node `skip_span` steps later. A top-down (td) skip carries the source's state DOWN to the
+    consumer; a bottom-up (bu) skip carries the consumer's state back UP to the source. Auxiliary ("aux") nodes are
+    weightless identity copies along a skip, one per bypassed layer, that delay it to arrive in step with the main
+    path. "Outer" placement adds a skip after the receiver's activation; "inner" feeds it into the receiver's ordinary
+    inputs (concatenated along channels). Where a skip crosses a stride, the outer skip op resamples it onto the
+    receiver's grid (a strided 1x1 conv going down, a transposed conv going up).
+
+    This function returns node specs only. Use `make_conv_classifier_config` to also set model-wide settings.
+
+    Args:
+        in_shape: `(C, H, W)` of the input image.
+        num_classes: Width of the label node `y` (a one-hot target).
+        channels: Output channels of each conv layer; its length is the number of conv layers.
+        kernel_size: One odd kernel size for every conv layer, or one per layer. Default 3.
+        final_spatial: Target size of the larger spatial side after the last conv layer. Default 4. Ignored if
+            `strides` is given.
+        strides: One stride per conv layer, overriding the automatic schedule. None (default) lets the builder
+            choose, as described above.
+        fc_widths: Widths of dense hidden layers `f0, f1, ...` between the conv stack and the label (the conv output
+            is flattened into the first). Default none: the last conv layer feeds `y` directly.
+        td_act_fn: Name of the activation (a key of `ACT_FN_REGISTRY`) on the top-down prediction of the conv and
+            dense hidden nodes. None inherits the model-wide default. Not applied to `x` or `y`.
+        bu_act_fn: Same, for the bottom-up prediction. Only used by bidirectional nodes.
+        bidirectional: Whether the hidden nodes also predict themselves from their children (the bottom-up path).
+            None (default) inherits the model-wide default. True or False forces it on every conv and dense hidden
+            node.
+        highway_every: Turns on Error Highways: every `highway_every`-th hidden node (conv and dense, counting from
+            `highway_offset`) is sent `y`'s top-down error directly at every inference step, through a fixed random
+            matrix. Costs one `(C*H*W, num_classes)` matrix per conv checkpoint. None (default) disables highways.
+            Their strength is `highway_alpha` on `GraphModelConfig`, which must be above 0.
+        highway_offset: Index of the first checkpoint among the hidden nodes (conv layers first, then dense ones).
+        skip_span: Turns on skips over the conv chain (not the dense layers) and sets how many hops each jumps over
+            (at least 2). None (default) disables skips, and then every other skip argument is ignored.
+        skip_every: Spacing between the starts of successive blocks. None (default) means `skip_span`.
+        skip_via: Kind of top-down skip: "aux" (default), "direct", or None for none. See `make_tpch_specs`.
+        bu_skip_via: Kind of bottom-up skip: "aux", "direct", or None (default) for none. It makes each block's source
+            node bidirectional.
+        skip_mode: How the consumer maps an outer top-down skip onto its own shape: "auto" (default; unchanged if the
+            shapes match, else a learned projection), "linear", "gain", "identity", "pad" or "random". "identity" and
+            "gain" need equal shapes. Must stay "auto" for an inner skip.
+        bu_skip_mode: The same choices, for the source's outer bottom-up skip.
+        aux_wiring: "skip" (default, recommended) or "parents": how top-down aux nodes attach to their source. Keep
+            "skip" for a skip that crosses a stride: with "parents" the aux copy would have to be concatenated with the
+            source's next conv node, whose grid is smaller.
+        skip_placement: "outer" (default) or "inner". An inner skip concatenates the source along channels with the
+            consumer's main input, so the two must share their H x W: it can not cross a stride (a clear error says so).
+        bu_skip_placement: "outer" (default) or "inner" (with `bu_skip_via="direct"` only). See `make_tpch_specs`.
+
+    Returns:
+        A tuple of `NodeSpec`: `x`, `c0` ... `c{L-1}`, `f0` ... (if any), `y`, followed by any aux nodes.
+
+    Raises:
+        ValueError: If `in_shape` is not `(C, H, W)`; if `channels`, `fc_widths` or `num_classes` are not positive;
+            if a kernel size is even or `strides` / `kernel_size` has the wrong length; plus every skip error listed
+            for `make_tpch_specs` (no block fits, a mode set for an inner skip, ...).
+
+    Example:
+        >>> specs = make_conv_classifier_specs((3, 32, 32), 10, [16, 16, 32, 32, 64, 64], fc_widths=[128])
+        >>> [(s.name, s.shape) for s in specs][:4]
+        [('x', (3, 32, 32)), ('c0', (16, 32, 32)), ('c1', (16, 16, 16)), ('c2', (32, 16, 16))]
+    """
+    plan = plan_conv_stack(in_shape, channels, kernel_size, final_spatial, strides)
+    if num_classes < 1:
+        raise ValueError(f"num_classes must be >= 1, got {num_classes}")
+    fc_widths = list(fc_widths)
+    if not all(isinstance(w, int) and w > 0 for w in fc_widths):
+        raise ValueError(f"fc_widths must be positive ints, got {fc_widths}")
+    input_opts, layer_opts = _conv_options(plan, in_shape)
+    inp = NodeSpec(name="x", kind="input", shape=tuple(in_shape), clamped=True, options=input_opts)
+    convs, fcs, prev = [], [], "x"
+    for i, (lp, opts) in enumerate(zip(plan, layer_opts)):
+        convs.append(NodeSpec(name=f"c{i}", kind="pcn_conv", shape=lp.shape, parents=(prev,), td_act_fn=td_act_fn,
+                              bu_act_fn=bu_act_fn, bidirectional=bidirectional, options=opts))
+        prev = f"c{i}"
+    for i, w in enumerate(fc_widths):
+        fcs.append(NodeSpec(name=f"f{i}", kind="pcn", shape=w, parents=(prev,), td_act_fn=td_act_fn,
+                            bu_act_fn=bu_act_fn, bidirectional=bidirectional))
+        prev = f"f{i}"
+    out = NodeSpec(name="y", kind="pcn", shape=num_classes, parents=(prev,), clamped=True, energy="ce", td_act_fn="identity")
+    skip_kwargs = dict(every=skip_every, via=skip_via, bu_via=bu_skip_via, mode=skip_mode, bu_mode=bu_skip_mode,
+                       aux_wiring=aux_wiring, placement=skip_placement, bu_placement=bu_skip_placement)
+    return _apply_features((inp, *convs, *fcs, out), [s.name for s in convs], [s.name for s in convs + fcs], out.name,
                            highway_every, highway_offset, skip_span, skip_kwargs)
 
 
@@ -656,7 +1067,7 @@ def make_tpch_config(*, input_size: int = 0, config_kwargs: Optional[dict] = Non
 
     `input_size` is the width of the external control input x_t that drives the core
     node (0 = none). Other model-wide settings go in `config_kwargs`
-    (e.g. config_kwargs={"bidirectional": True, "init_direction": "td"}).
+    (e.g. config_kwargs={"bidirectional": True, "highway_alpha": 0.1}).
     Spec arguments must be passed by keyword: make_tpch_config(obs_dim=128, num_hidden=8, input_size=3).
     """
     return make_config(make_tpch_specs(**spec_kwargs), warn_unsynced=warn_unsynced,
@@ -665,5 +1076,14 @@ def make_tpch_config(*, input_size: int = 0, config_kwargs: Optional[dict] = Non
 
 def make_pcn_classifier_config(*, config_kwargs: Optional[dict] = None, warn_unsynced: bool = True,
                                **spec_kwargs) -> GraphModelConfig:
-    """`make_pcn_classifier_specs(**spec_kwargs)` wrapped in a GraphModelConfig."""
+    """`make_pcn_classifier_specs(**spec_kwargs)` wrapped in a GraphModelConfig (model-wide settings in `config_kwargs`)."""
     return make_config(make_pcn_classifier_specs(**spec_kwargs), warn_unsynced=warn_unsynced, **(config_kwargs or {}))
+
+
+def make_conv_classifier_config(*, config_kwargs: Optional[dict] = None, warn_unsynced: bool = True,
+                                **spec_kwargs) -> GraphModelConfig:
+    """`make_conv_classifier_specs(**spec_kwargs)` wrapped in a GraphModelConfig (model-wide settings in `config_kwargs`).
+
+    Spec arguments must be passed by keyword: make_conv_classifier_config(in_shape=(3, 32, 32), num_classes=10, channels=[16, 32]).
+    """
+    return make_config(make_conv_classifier_specs(**spec_kwargs), warn_unsynced=warn_unsynced, **(config_kwargs or {}))

@@ -48,9 +48,9 @@ def dense_pair(**reg):
     config = GraphModelConfig(
         node_specs=(
             NodeSpec("x", "input", (SIZES[0],), clamped=True),
-            NodeSpec("h1", "pcn", SIZES[1], parents=("x",), act_fn="tanh"),
-            NodeSpec("h2", "pcn", SIZES[2], parents=("h1",), act_fn="tanh"),
-            NodeSpec("y", "pcn", SIZES[3], parents=("h2",), act_fn="identity", energy="ce", clamped=True),
+            NodeSpec("h1", "pcn", SIZES[1], parents=("x",), td_act_fn="tanh"),
+            NodeSpec("h2", "pcn", SIZES[2], parents=("h1",), td_act_fn="tanh"),
+            NodeSpec("y", "pcn", SIZES[3], parents=("h2",), td_act_fn="identity", energy="ce", clamped=True),
         ),
         weight_decay=reg.get("weight_decay", 0.0), weight_decay_scope="all",
         orthogonal_penalty=reg.get("orthogonal_penalty", 0.0), orthogonal_scope="all",
@@ -58,7 +58,7 @@ def dense_pair(**reg):
     )
     graph = GraphModel(config, key=jr.PRNGKey(2))
     for name, layer in zip(NAMES, pcn.layers):                                  # identical weights AND biases
-        graph = eqx.tree_at(lambda g, n=name: g.nodes[n].td_op, graph, layer.W_parrent_curr)
+        graph = eqx.tree_at(lambda g, n=name: g.nodes[n].op_td, graph, layer.W_parrent_curr)
     return pcn, graph
 
 
@@ -91,8 +91,8 @@ def test_dense_chain_init_layerwise_and_gradients_match():
 
     gp, gg = pcn.param_grad(s_list, x, y), graph.param_grad({}, s_dict, {"x": x, "y": y})
     for name, layer_grads in zip(NAMES, gp.layers):
-        assert allclose(gg.nodes[name].td_op.weight, layer_grads.W_parrent_curr.weight)
-        assert allclose(gg.nodes[name].td_op.bias, layer_grads.W_parrent_curr.bias)
+        assert allclose(gg.nodes[name].op_td.weight, layer_grads.W_parrent_curr.weight)
+        assert allclose(gg.nodes[name].op_td.bias, layer_grads.W_parrent_curr.bias)
 
     sp = jax.grad(lambda s: pcn.energy_fn(s, x, y))(s_list)
     sg = jax.grad(lambda s: graph.energy_fn({}, s, {"x": x, "y": y}))(s_dict)
@@ -121,8 +121,8 @@ def test_dense_chain_trains_identically_through_the_users_static_runner():
         pcn, st_p, *out_p = step_p(pcn, st_p, xs, ys)
         graph, st_g, *out_g = step_g(graph, st_g, {"x": xs, "y": ys})
     for name, layer in zip(NAMES, pcn.layers):
-        assert allclose(graph.nodes[name].td_op.weight, layer.W_parrent_curr.weight, rtol=1e-3, atol=1e-4)
-        assert allclose(graph.nodes[name].td_op.bias, layer.W_parrent_curr.bias, rtol=1e-3, atol=1e-4)
+        assert allclose(graph.nodes[name].op_td.weight, layer.W_parrent_curr.weight, rtol=1e-3, atol=1e-4)
+        assert allclose(graph.nodes[name].op_td.bias, layer.W_parrent_curr.bias, rtol=1e-3, atol=1e-4)
     assert allclose(out_g[3], out_p[3], rtol=1e-3) and allclose(out_g[4], out_p[4], rtol=1e-3)   # energy before / after
 
 
@@ -134,10 +134,10 @@ def conv_config(bidirectional: bool):
     bi = dict(bidirectional=bidirectional)
     return GraphModelConfig(node_specs=(
         NodeSpec("image", "input", (2, 8, 8), clamped=True),
-        NodeSpec("c1", "pcn_conv", (4, 4, 4), parents=("image",), act_fn="tanh", options={"bu_output_padding": 1}, **bi),
-        NodeSpec("c2", "pcn_conv", (6, 2, 2), parents=("c1",), act_fn="tanh", **bi),
-        NodeSpec("fc", "pcn", 10, parents=("c2",), act_fn="tanh"),
-        NodeSpec("label", "pcn", 3, parents=("fc",), act_fn="identity", energy="ce", clamped=True),
+        NodeSpec("c1", "pcn_conv", (4, 4, 4), parents=("image",), td_act_fn="tanh", bu_act_fn="tanh", options={"bu_output_padding": 1}, **bi),
+        NodeSpec("c2", "pcn_conv", (6, 2, 2), parents=("c1",), td_act_fn="tanh", bu_act_fn="tanh", **bi),
+        NodeSpec("fc", "pcn", 10, parents=("c2",), td_act_fn="tanh"),
+        NodeSpec("label", "pcn", 3, parents=("fc",), td_act_fn="identity", energy="ce", clamped=True),
     ))
 
 
@@ -146,11 +146,11 @@ def reference_energy(m, s, image, label, bidirectional):
     n, tanh = m.nodes, jnp.tanh
     sq = lambda a, b: 0.5 * jnp.sum((a - b) ** 2)
     c1, c2, fc = s["c1"], s["c2"], s["fc"]
-    e = sq(c1, tanh(n["c1"].td_op(image))) + sq(c2, tanh(n["c2"].td_op(c1))) + sq(fc, tanh(n["fc"].td_op(c2.reshape(-1))))
+    e = sq(c1, tanh(n["c1"].op_td(image))) + sq(c2, tanh(n["c2"].op_td(c1))) + sq(fc, tanh(n["fc"].op_td(c2.reshape(-1))))
     if bidirectional:
-        e += sq(c1, tanh(n["c1"].bu_op(c2))) + sq(c2, tanh(n["c2"].bu_op(fc).reshape(6, 2, 2)))
+        e += sq(c1, tanh(n["c1"].op_bu(c2))) + sq(c2, tanh(n["c2"].op_bu(fc).reshape(6, 2, 2)))
     if label is not None:
-        e += -jnp.sum(label * jax.nn.log_softmax(n["label"].td_op(fc)))
+        e += -jnp.sum(label * jax.nn.log_softmax(n["label"].op_td(fc)))
     return e
 
 
@@ -181,7 +181,7 @@ def test_conv_chain_settling_matches_a_hand_rolled_inference_loop(bidirectional)
     model = GraphModel(conv_config(bidirectional), key=KEY)
     image, label, _ = conv_example(model)
     n, tanh = model.nodes, jnp.tanh
-    c1 = tanh(n["c1"].td_op(image)); c2 = tanh(n["c2"].td_op(c1)); fc = tanh(n["fc"].td_op(c2.reshape(-1)))
+    c1 = tanh(n["c1"].op_td(image)); c2 = tanh(n["c2"].op_td(c1)); fc = tanh(n["fc"].op_td(c2.reshape(-1)))
     s = {"c1": c1, "c2": c2, "fc": fc}                                         # the feedforward starting point
     opt = optax.adam(0.01); st = opt.init(s)
     for _ in range(12):

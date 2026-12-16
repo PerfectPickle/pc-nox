@@ -39,19 +39,19 @@ def conv(parent, own, **kw):
 
 def test_predicting_down_in_resolution_uses_a_regular_strided_conv():
     node = conv((3, 32, 32), (8, 16, 16))                   # defaults: k3 s2 p1
-    assert isinstance(node.td_op, eqx.nn.Conv2d) and not isinstance(node.td_op, eqx.nn.ConvTranspose2d)
+    assert isinstance(node.op_td, eqx.nn.Conv2d) and not isinstance(node.op_td, eqx.nn.ConvTranspose2d)
     out = node.predict(NodeInputs(parents_curr=jnp.ones((3, 32, 32))))
     assert out.predictions["td"].shape == (8, 16, 16)
 
 
 def test_predicting_up_in_resolution_uses_a_transposed_conv():
     node = conv((8, 16, 16), (3, 32, 32), td_output_padding=1)
-    assert isinstance(node.td_op, eqx.nn.ConvTranspose2d)
+    assert isinstance(node.op_td, eqx.nn.ConvTranspose2d)
 
 
 def test_same_resolution_uses_a_regular_conv():
     node = conv((8, 16, 16), (4, 16, 16), td_stride=1)
-    assert isinstance(node.td_op, eqx.nn.Conv2d)
+    assert isinstance(node.op_td, eqx.nn.Conv2d)
 
 
 def test_a_transposed_conv_cannot_downsample():
@@ -82,18 +82,21 @@ def test_bottom_up_op_mirrors_the_direction():
     # child LARGER than own -> Conv2d (own is built by shrinking its child), as before
     big_child = conv((4, 8, 8), (2, 16, 16), td_output_padding=1, child_shape=(3, 32, 32), bidirectional=True,
                      bu_kernel_size=4)
-    assert isinstance(big_child.bu_op, eqx.nn.Conv2d) and not isinstance(big_child.bu_op, eqx.nn.ConvTranspose2d)
+    assert isinstance(big_child.op_bu, eqx.nn.Conv2d) and not isinstance(big_child.op_bu, eqx.nn.ConvTranspose2d)
     # child SMALLER than own (the supervised direction) -> ConvTranspose2d
     small_child = conv((3, 32, 32), (2, 16, 16), child_shape=(5, 8, 8), bidirectional=True, bu_output_padding=1)
-    assert isinstance(small_child.bu_op, eqx.nn.ConvTranspose2d)
+    assert isinstance(small_child.op_bu, eqx.nn.ConvTranspose2d)
     out = small_child.predict(NodeInputs(parents_curr=jnp.ones((3, 32, 32)), children_curr=jnp.ones((5, 8, 8))))
     assert out.predictions["td"].shape == out.predictions["bu"].shape == (2, 16, 16)
 
 
 def test_conv_options_are_accepted_from_a_spec():
-    spec = NodeSpec("c", "pcn_conv", (8, 16, 16), parents=("x",), options={"td_mode": "conv", "bu_mode": "auto"})
-    node = PcnConvNode.from_spec(spec, (3, 32, 32), None, jnp.tanh, key=KEY)
-    assert isinstance(node.td_op, eqx.nn.Conv2d)
+    cfg = GraphModelConfig(node_specs=(
+        NodeSpec("x", "input", (3, 32, 32), clamped=True),
+        NodeSpec("c", "pcn_conv", (8, 16, 16), parents=("x",), options={"td_mode": "conv", "bu_mode": "auto"}),
+    ))
+    node = GraphModel(cfg, key=KEY).nodes["c"]
+    assert isinstance(node.op_td, eqx.nn.Conv2d)
 
 
 # =========================================================================== #
@@ -135,7 +138,7 @@ def test_an_unclamped_node_without_a_td_prediction_is_rejected():
         def weight_entries(self): return []
 
     cfg = GraphModelConfig(node_specs=(NodeSpec("n", "silent", (3,)),))
-    with pytest.raises(ValueError, match="must return a 'td' prediction"):
+    with pytest.raises(ValueError, match="must return at least one prediction"):
         validate_pairings(cfg, {"n": Silent()}, ENERGY_REGISTRY)
 
 
@@ -146,26 +149,26 @@ def test_an_unclamped_node_without_a_td_prediction_is_rejected():
 def supervised_config(n_classes=3):
     return GraphModelConfig(node_specs=(
         NodeSpec("image", "input", (1, 16, 16), clamped=True),
-        NodeSpec("c1", "pcn_conv", (4, 8, 8), parents=("image",), act_fn="tanh"),
-        NodeSpec("c2", "pcn_conv", (6, 4, 4), parents=("c1",), act_fn="tanh"),
-        NodeSpec("fc", "pcn", 12, parents=("c2",), act_fn="tanh"),
-        NodeSpec("label", "pcn", n_classes, parents=("fc",), act_fn="identity", energy="ce", clamped=True),
+        NodeSpec("c1", "pcn_conv", (4, 8, 8), parents=("image",), td_act_fn="tanh"),
+        NodeSpec("c2", "pcn_conv", (6, 4, 4), parents=("c1",), td_act_fn="tanh"),
+        NodeSpec("fc", "pcn", 12, parents=("c2",), td_act_fn="tanh"),
+        NodeSpec("label", "pcn", n_classes, parents=("fc",), td_act_fn="identity", energy="ce", clamped=True),
     ))
 
 
 def feedforward(model, image):
     """The same network evaluated as a plain feedforward pass, by hand."""
     n = model.nodes
-    h1 = jnp.tanh(n["c1"].td_op(image))
-    h2 = jnp.tanh(n["c2"].td_op(h1))
-    h3 = jnp.tanh(n["fc"].td_op(h2.reshape(-1)))
-    return n["label"].td_op(h3)
+    h1 = jnp.tanh(n["c1"].op_td(image))
+    h2 = jnp.tanh(n["c2"].op_td(h1))
+    h3 = jnp.tanh(n["fc"].op_td(h2.reshape(-1)))
+    return n["label"].op_td(h3)
 
 
 def test_straight_chain_builds_with_downsampling_convs_and_a_flattened_dense_layer():
     model = GraphModel(supervised_config(), key=KEY)
-    assert isinstance(model.nodes["c1"].td_op, eqx.nn.Conv2d) and isinstance(model.nodes["c2"].td_op, eqx.nn.Conv2d)
-    assert model.nodes["fc"].td_op.weight.shape == (12, 6 * 4 * 4)
+    assert isinstance(model.nodes["c1"].op_td, eqx.nn.Conv2d) and isinstance(model.nodes["c2"].op_td, eqx.nn.Conv2d)
+    assert model.nodes["fc"].op_td.weight.shape == (12, 6 * 4 * 4)
     assert model.config.names == ("image", "c1", "c2", "fc", "label")
 
 
@@ -199,7 +202,7 @@ def test_label_clamped_inference_moves_the_states_and_lowers_the_energy():
     settled = model.settle_scan(optax.sgd(0.1), {}, obs, n_steps=40)
     assert model.energy_fn({}, settled, obs) < e0
     grads = model.param_grad({}, settled, obs)
-    assert jnp.any(grads.nodes["c1"].td_op.weight != 0) and jnp.any(grads.nodes["label"].td_op.weight != 0)
+    assert jnp.any(grads.nodes["c1"].op_td.weight != 0) and jnp.any(grads.nodes["label"].op_td.weight != 0)
     assert all(jnp.all(jnp.isfinite(l)) for l in jax.tree_util.tree_leaves(grads))
 
 

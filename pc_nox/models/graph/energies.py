@@ -201,7 +201,7 @@ def meta_init_frozen(node: NodeBase, prediction: NodePrediction, learning: bool 
     frozen = {}
     for path, c in prediction.predictions.items():
         if learning:
-            frozen[path] = MetaFrozen(c)
+            frozen[path] = MetaFrozen(c, learning=True)
             continue
         h = prediction.pre_activations[path]
         act = getattr(node, f"{path}_act_fn", None) or (lambda x: x)

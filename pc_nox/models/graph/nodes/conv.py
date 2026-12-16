@@ -250,6 +250,8 @@ class PcnConvNode(NodeBase):
         self.activity_norms = make_activity_norms(activity_norm, activity_norm_inputs, {
             "parents_curr":  parent_shape if self.op_td is not None else None,
             "children_curr": child_shape  if self.op_bu is not None else None,
+            "skip_parents_curr":  tuple(skip_shape_td) if self.has_skip_td else None,       # outer skips: opt-in via the scope
+            "skip_children_curr": tuple(skip_shape_bu) if self.has_skip_bu else None,
         })
 
 
@@ -313,7 +315,7 @@ class PcnConvNode(NodeBase):
             pre_activations["td"] = pre_td
             pred_td = self.td_act_fn(pre_td)
             if self.has_skip_td:
-                pred_td += apply_skip(self.op_skip_td, inp.skip_parents_curr, self.state_shape)
+                pred_td += apply_skip(self.op_skip_td, apply_affine(self.activity_norms, "skip_parents_curr", inp.skip_parents_curr), self.state_shape)
             predictions["td"] = pred_td
         if self.bidirectional:
             x_bu = apply_affine(self.activity_norms, "children_curr", inp.children_curr)
@@ -321,7 +323,7 @@ class PcnConvNode(NodeBase):
             pre_activations["bu"] = pre_bu
             pred_bu = self.bu_act_fn(pre_bu)
             if self.has_skip_bu:
-                pred_bu += apply_skip(self.op_skip_bu, inp.skip_children_curr, self.state_shape)
+                pred_bu += apply_skip(self.op_skip_bu, apply_affine(self.activity_norms, "skip_children_curr", inp.skip_children_curr), self.state_shape)
             predictions["bu"] = pred_bu
         return NodePrediction(predictions, pre_activations)
 

@@ -112,6 +112,8 @@ class TpchControlNode(NodeBase):
         self.activity_norms = make_activity_norms(activity_norm, activity_norm_inputs, {
             "own_prev":  (own_size,),
             "children_curr": (child_size,)  if self.op_bu is not None else None,
+            "skip_parents_curr":  tuple(skip_shape_td) if self.has_skip_td else None,       # outer skips: opt-in via the scope
+            "skip_children_curr": tuple(skip_shape_bu) if self.has_skip_bu else None,
         })
 
     @property
@@ -185,7 +187,7 @@ class TpchControlNode(NodeBase):
             else:
                 pred_td = (1.0 - self.alpha) * inp.own_prev + self.alpha * instantaneous_td
             if self.has_skip_td:
-                pred_td += apply_skip(self.op_skip_td, inp.skip_parents_curr, self.state_shape)
+                pred_td += apply_skip(self.op_skip_td, apply_affine(self.activity_norms, "skip_parents_curr", inp.skip_parents_curr), self.state_shape)
             predictions["td"] = pred_td
 
         if self.bidirectional:
@@ -193,7 +195,7 @@ class TpchControlNode(NodeBase):
             pre_activations["bu"] = pre_bu
             pred_bu = self.bu_act_fn(pre_bu)
             if self.has_skip_bu:
-                pred_bu += apply_skip(self.op_skip_bu, inp.skip_children_curr, self.state_shape)
+                pred_bu += apply_skip(self.op_skip_bu, apply_affine(self.activity_norms, "skip_children_curr", inp.skip_children_curr), self.state_shape)
             predictions["bu"] = pred_bu
             
         return NodePrediction(predictions, pre_activations)
@@ -284,6 +286,8 @@ class TpchHiddenNode(NodeBase):
             "parents_curr":  (parent_size,),
             "own_prev":  (own_size,),
             "children_curr": (child_size,)  if self.op_bu is not None else None,
+            "skip_parents_curr":  tuple(skip_shape_td) if self.has_skip_td else None,       # outer skips: opt-in via the scope
+            "skip_children_curr": tuple(skip_shape_bu) if self.has_skip_bu else None,
         })
 
     @property
@@ -348,14 +352,14 @@ class TpchHiddenNode(NodeBase):
             else:
                 pred_td = (1.0 - self.alpha) * inp.own_prev + self.alpha * instantaneous_td
             if self.has_skip_td:
-                pred_td += apply_skip(self.op_skip_td, inp.skip_parents_curr, self.state_shape)
+                pred_td += apply_skip(self.op_skip_td, apply_affine(self.activity_norms, "skip_parents_curr", inp.skip_parents_curr), self.state_shape)
             predictions["td"] = pred_td
         if self.bidirectional:
             pre_bu = self.op_bu(apply_affine(self.activity_norms, "children_curr", inp.children_curr))
             pre_activations["bu"] = pre_bu
             pred_bu = self.bu_act_fn(pre_bu)
             if self.has_skip_bu:
-                pred_bu += apply_skip(self.op_skip_bu, inp.skip_children_curr, self.state_shape)
+                pred_bu += apply_skip(self.op_skip_bu, apply_affine(self.activity_norms, "skip_children_curr", inp.skip_children_curr), self.state_shape)
             predictions["bu"] = pred_bu
         return NodePrediction(predictions, pre_activations)
 
@@ -408,7 +412,10 @@ class TpchObservationNode(NodeBase):
         self.op_parents_curr = eqx.nn.Linear(parent_size, obs_size, use_bias=False, key=key)     # same key as before: weights stay comparable with TpchModel
         self.has_skip_td = skip_shape_td is not None
         self.op_skip_td = make_skip_op(skip_shape_td, (obs_size,), jr.fold_in(key, 2), mode=skip_mode_td, seed=skip_seed) if self.has_skip_td else None
-        self.activity_norms = make_activity_norms(activity_norm, activity_norm_inputs, {"parents_curr": (parent_size,)})
+        self.activity_norms = make_activity_norms(activity_norm, activity_norm_inputs, {
+            "parents_curr": (parent_size,),
+            "skip_parents_curr": tuple(skip_shape_td) if self.has_skip_td else None,
+        })
 
     @property
     def state_shape(self) -> Tuple[int, ...]:
@@ -436,7 +443,7 @@ class TpchObservationNode(NodeBase):
         x = apply_affine(self.activity_norms, "parents_curr", inp.parents_curr)
         y_hat = self.op_parents_curr(x)
         if self.has_skip_td:
-            y_hat = y_hat + apply_skip(self.op_skip_td, inp.skip_parents_curr, self.state_shape)
+            y_hat = y_hat + apply_skip(self.op_skip_td, apply_affine(self.activity_norms, "skip_parents_curr", inp.skip_parents_curr), self.state_shape)
         return NodePrediction({"td": y_hat}, {"td": y_hat})   # linear: pre-activation == prediction
 
     def weight_entries(self) -> List[WeightEntry]:

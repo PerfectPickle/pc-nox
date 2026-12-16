@@ -30,7 +30,7 @@ def make_config(**overrides) -> GraphModelConfig:
                  options={"kernel": (3, 3), "stride": 2}),
         NodeSpec("aud0", "hidden", 32, parents=("core",), weight_decay=0.1),
         NodeSpec("vis1", "hidden", 256, parents=("vis0",), level=5),
-        NodeSpec("aud_obs", "obs", 16, parents=("aud0",), clamped=True, precision=4.0),
+        NodeSpec("aud_obs", "obs", 16, parents=("aud0",), clamped=True, td_precision=4.0),
     )
     return GraphModelConfig(node_specs=specs, input_size=3, **overrides)
 
@@ -176,9 +176,9 @@ def test_old_checkpoint_missing_newer_defaulted_field_still_loads():
     # configs (which lack them) must keep loading.
     raw = json.loads(json.dumps(asdict(make_config())))
     del raw["trace_mode"]
-    del raw["node_specs"][0]["precision"]
+    del raw["node_specs"][0]["td_precision"]
     cfg = GraphModelConfig(**raw)
-    assert cfg.trace_mode == "readout" and cfg.spec("vis_obs").precision == 1.0
+    assert cfg.trace_mode == "readout" and cfg.get(cfg.spec("vis_obs"), "td_precision") == 1.0
 
 
 GOLDEN_CONFIG_JSON = """
@@ -187,7 +187,7 @@ GOLDEN_CONFIG_JSON = """
   {"name": "h", "kind": "hidden", "shape": [4], "parents": ["core"], "level": 1, "alpha": 0.5},
   {"name": "y", "kind": "obs", "shape": [2], "parents": ["h"], "level": 2, "clamped": true}
  ],
- "input_size": 1, "act_fn": "tanh", "energy": "pc"}
+ "input_size": 1, "td_act_fn": "tanh", "bu_act_fn": "tanh", "energy": "pc"}
 """
 
 def test_golden_config_still_loads():
@@ -239,7 +239,7 @@ def test_invalid_config_raises_with_named_message(build, message):
     (dict(alpha=0.0), "alpha must be in"),
     (dict(alpha=1.5), "alpha must be in"),
     (dict(clamped=True, alpha=0.5), "clamped node cannot be leaky"),
-    (dict(precision=0.0), "precision must be > 0"),
+    (dict(td_precision=-1.0), "td_precision must be >= 0"),
     (dict(weight_decay=-1.0), "weight_decay must be >= 0"),
     (dict(options={"fn": print}), "not a JSON-compatible"),
     (dict(options=[("only_key",)]), "must be \\(key, value\\) pairs"),

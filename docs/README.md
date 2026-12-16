@@ -1,0 +1,17 @@
+# pc-nox Documentation
+
+`pc-nox` is an Equinox / JAX library for deep, bidirectional, and temporal Predictive Coding (PC). Its primary abstraction is the unified **`GraphModel`**, which composes heterogeneous nodes (dense, convolutional, temporal recurrent, and weightless auxiliary/input nodes) into layered graphs with two dominant computational flow directions: **top-down (`td`)** and **bottom-up (`bu`)**.
+
+## Contents
+
+### Core Guides
+- [GraphModel Architecture & API](graph_model.md) — `NodeSpec`, `GraphModelConfig`, node kinds, spec builders (`utils/node_specs.py`), runners, grouped optimisers, and checkpointing.
+- [Bidirectional Predictive Coding (bPC)](bidirectional_pc.md) — Top-down and bottom-up pathways, per-path precisions, `release`d modalities, and dual initialisation sweeps (Oliviers et al., ICLR 2026).
+- [Depth Scaling: HEP, RMSNorm & Auxiliary Skip Neurons](depth_scaling.md) — Highway Error Propagation (Mohammadi & Ororbia, 2026), RMS activity normalisation, and synchronised residual skip connections (Qi et al., 2025).
+- [Meta-PCN & Variance Weight Normalisation](meta_pcn.md) — Meta-prediction-error inference (`"meta"`, `"meta_ce"`) and variance-based spectral control (Ha et al., ICLR 2026).
+- [Temporal Predictive Coding & Forecasting](temporal_pc.md) — tPC-H, tPC-E eligibility traces (Ng-Kee-Kwong et al., 2026), and multi-horizon open-loop forecast training (`future_runners.py`).
+
+### Experimental Fusions
+- [Experimental Fusions Overview](experimental_fusions/README.md)
+  - [tPC-H + tPC-E (Nonlinear Hierarchical Eligibility Traces)](experimental_fusions/tpch_tpce.md)
+  - [Bidirectional tPC-H, Depth Scaling & Delayed Multi-Horizon Forecasting](experimental_fusions/bidirectional_tpch_and_depth_fusions.md)

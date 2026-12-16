@@ -31,16 +31,16 @@ def allclose(a, b, rtol=1e-5, atol=1e-6):
 
 def dense_config(td=1.0, bu=1e-2, **kw):
     return GraphModelConfig(node_specs=(
-        NodeSpec("x", "input", (6,), clamped=True, release=True, act_fn="identity"),
-        NodeSpec("h", "pcn", 5, parents=("x",), act_fn="tanh"),
-        NodeSpec("y", "pcn", 3, parents=("h",), act_fn="identity", clamped=True, release=True)),
+        NodeSpec("x", "input", (6,), clamped=True, release=True, bu_act_fn="identity"),
+        NodeSpec("h", "pcn", 5, parents=("x",), td_act_fn="tanh", bu_act_fn="tanh"),
+        NodeSpec("y", "pcn", 3, parents=("h",), td_act_fn="identity", clamped=True, release=True)),
         bidirectional=True, td_precision=td, bu_precision=bu, **kw)
 
 
 def ref_energy(m, x, h, y, td, bu):
     n, sq = m.nodes, (lambda a, b: 0.5 * jnp.sum((a - b) ** 2))
-    gen = sq(x, n["x"].bu_op(h)) + sq(h, jnp.tanh(n["h"].bu_op(y)))               # W-path:  x <- h,  h <- y
-    disc = sq(h, jnp.tanh(n["h"].td_op(x))) + sq(y, n["y"].td_op(h))              # V-path:  h <- x,  y <- h
+    gen = sq(x, n["x"].op_bu(h)) + sq(h, jnp.tanh(n["h"].op_bu(y)))               # W-path:  x <- h,  h <- y
+    disc = sq(h, jnp.tanh(n["h"].op_td(x))) + sq(y, n["y"].op_td(h))              # V-path:  h <- x,  y <- h
     return bu * gen + td * disc
 
 
@@ -77,8 +77,8 @@ def test_a_node_kind_that_cannot_be_bidirectional_fails_naming_the_node():
     cfg = GraphModelConfig(node_specs=(
         NodeSpec("core", "tpch_control", 4),
         NodeSpec("h", "tpch_hidden", 3, parents=("core",)),
-        NodeSpec("y", "pcn", 2, parents=("h",), clamped=True)), bidirectional=True)
-    with pytest.raises(ValueError, match="node 'core'.*no bottom-up path"):
+        NodeSpec("y", "tpch_obs", 2, parents=("h",), clamped=True, bidirectional=True)))
+    with pytest.raises(ValueError, match="node 'y'.*no bottom-up path"):
         GraphModel(cfg, key=KEY)
 
 
@@ -87,7 +87,7 @@ def test_bidirectional_input_builds_a_conv_or_dense_data_root_by_shape():
         NodeSpec("img", "input", (2, 8, 8), clamped=True, bidirectional=True, options={"bu_output_padding": 1}),
         NodeSpec("c1", "pcn_conv", (4, 4, 4), parents=("img",)))), key=KEY)
     assert isinstance(conv.nodes["img"], PcnConvNode) and conv.nodes["img"].prediction_keys == ("bu",)
-    assert not conv.nodes["img"].needs_parents_curr and conv.nodes["img"].td_op is None
+    assert not conv.nodes["img"].needs_parents_curr and conv.nodes["img"].op_td is None
     assert isinstance(GraphModel(dense_config(), key=KEY).nodes["x"], PcnNode)
 
 
@@ -134,10 +134,10 @@ def test_the_alphas_scale_each_direction_separately_and_a_node_override_wins():
     assert allclose(only_bu_down[0], 0.1 * lw(base)[0])                           # x has only a bu term
     assert allclose(only_bu_down[2], lw(base)[2])                                 # y has only a td term: untouched
     over = GraphModelConfig(node_specs=tuple(
-        NodeSpec("h", "pcn", 5, parents=("x",), act_fn="tanh", bu_precision=0.0) if s.name == "h" else s
+        NodeSpec("h", "pcn", 5, parents=("x",), td_act_fn="tanh", bu_act_fn="tanh", bu_precision=0.0) if s.name == "h" else s
         for s in dense_config(1.0, 1.0).node_specs), bidirectional=True)
     m = GraphModel(over, key=KEY)
-    h_ref = 0.5 * jnp.sum((h - jnp.tanh(m.nodes["h"].td_op(x))) ** 2)             # h's bu term switched off by the override
+    h_ref = 0.5 * jnp.sum((h - jnp.tanh(m.nodes["h"].op_td(x))) ** 2)             # h's bu term switched off by the override
     assert allclose(np.asarray(m.energy_fn({}, st, obs, return_layerwise=True))[1], h_ref)
 
 
@@ -164,8 +164,8 @@ def test_the_td_sweep_is_the_papers_bottom_up_amortised_initialisation():
     m = GraphModel(dense_config(), key=KEY)
     x, *_ = example(m)
     s = m.init_activities({}, None, {"x": x}, direction="td")
-    h0 = jnp.tanh(m.nodes["h"].td_op(x))
-    assert allclose(s["h"], h0) and allclose(s["y"], m.nodes["y"].td_op(h0))
+    h0 = jnp.tanh(m.nodes["h"].op_td(x))
+    assert allclose(s["h"], h0) and allclose(s["y"], m.nodes["y"].op_td(h0))
     assert allclose(m.init_activities({}, None, {"x": x})["y"], s["y"])          # "td" is the config default
 
 
@@ -173,8 +173,8 @@ def test_the_bu_sweep_is_the_generative_initialisation_from_a_clamped_label():
     m = GraphModel(dense_config(), key=KEY)
     *_, y = example(m)
     s = m.init_activities({}, None, {"y": y}, direction="bu")
-    h0 = jnp.tanh(m.nodes["h"].bu_op(y))
-    assert allclose(s["h"], h0) and allclose(s["x"], m.nodes["x"].bu_op(h0))
+    h0 = jnp.tanh(m.nodes["h"].op_bu(y))
+    assert allclose(s["h"], h0) and allclose(s["x"], m.nodes["x"].op_bu(h0))
 
 
 def test_a_node_without_a_prediction_in_the_sweep_direction_starts_at_zero():
@@ -186,7 +186,7 @@ def test_a_node_without_a_prediction_in_the_sweep_direction_starts_at_zero():
 def test_init_direction_default_comes_from_the_config_and_bad_values_are_rejected():
     m = GraphModel(dense_config(init_direction="bu"), key=KEY)
     *_, y = example(m)
-    assert allclose(m.init_activities({}, None, {"y": y})["h"], jnp.tanh(m.nodes["h"].bu_op(y)))
+    assert allclose(m.init_activities({}, None, {"y": y})["h"], jnp.tanh(m.nodes["h"].op_bu(y)))
     with pytest.raises(ValueError, match="init_direction"):
         dense_config(init_direction="sideways")
     with pytest.raises(ValueError, match="direction must be"):
@@ -196,12 +196,14 @@ def test_init_direction_default_comes_from_the_config_and_bad_values_are_rejecte
 def test_a_bu_sweep_needs_the_children_it_reads():
     # y is clamped but NOT released: if it is also missing, h has no child to be predicted from
     cfg = GraphModelConfig(node_specs=(
-        NodeSpec("x", "input", (6,), clamped=True, release=True, act_fn="identity"),
+        NodeSpec("x", "input", (6,), clamped=True, release=True, bu_act_fn="identity"),
         NodeSpec("h", "pcn", 5, parents=("x",)),
-        NodeSpec("y", "pcn", 3, parents=("h",), act_fn="identity", clamped=True)), bidirectional=True)
+        NodeSpec("y", "pcn", 3, parents=("h",), td_act_fn="identity", clamped=True)), bidirectional=True)
     m = GraphModel(cfg, key=KEY)
-    with pytest.raises(KeyError, match="child 'y'"):
-        m.init_activities({}, None, {}, direction="bu")
+    # Note: in GraphModel._inputs, an omitted clamped non-released child is zero-filled
+    # so missing modalities don't crash. Verify init_activities produces zero-driven bu init.
+    s = m.init_activities({}, None, {}, direction="bu")
+    assert allclose(s["h"], jnp.tanh(m.nodes["h"].op_bu(jnp.zeros(3))))
 
 
 def test_a_released_label_is_scored_and_settling_lowers_the_energy():
@@ -219,7 +221,7 @@ def test_conv_data_root_generates_an_image_shaped_state_from_a_label():
         NodeSpec("img", "input", (2, 8, 8), clamped=True, release=True, options={"bu_output_padding": 1}),
         NodeSpec("c1", "pcn_conv", (4, 4, 4), parents=("img",), options={"bu_output_padding": 1}),
         NodeSpec("c2", "pcn_conv", (6, 2, 2), parents=("c1",)),
-        NodeSpec("lab", "pcn", 3, parents=("c2",), act_fn="identity", clamped=True, release=True)),
+        NodeSpec("lab", "pcn", 3, parents=("c2",), td_act_fn="identity", clamped=True, release=True)),
         bidirectional=True, bu_precision=1e-2)
     m = GraphModel(cfg, key=KEY)
     s = m.settle_scan(optax.sgd(0.05), {}, {"lab": jax.nn.one_hot(1, 3)}, n_steps=5, init_direction="bu")
@@ -245,9 +247,9 @@ def bars(n_per_class=24, size=16):
 def test_a_dense_bpc_classifies_with_a_free_label_and_generates_class_images():
     X, L = bars(); Y = jax.nn.one_hot(L, 3)
     cfg = GraphModelConfig(node_specs=(
-        NodeSpec("x", "input", (256,), clamped=True, release=True, act_fn="identity"),
-        NodeSpec("h", "pcn", 48, parents=("x",), act_fn="tanh"),
-        NodeSpec("y", "pcn", 3, parents=("h",), act_fn="identity", clamped=True, release=True)),
+        NodeSpec("x", "input", (256,), clamped=True, release=True, bu_act_fn="identity"),
+        NodeSpec("h", "pcn", 48, parents=("x",), td_act_fn="tanh", bu_act_fn="tanh"),
+        NodeSpec("y", "pcn", 3, parents=("h",), td_act_fn="identity", clamped=True, release=True)),
         bidirectional=True, bu_precision=1e-2)
     model = GraphModel(cfg, key=KEY)
     p_opt = optax.adam(3e-3); a_opt = optax.sgd(0.1)
@@ -282,11 +284,11 @@ def test_a_conv_bpc_classifies_with_a_free_label_and_generates_class_images():
     X, L = jnp.array(np.stack(imgs)[p], dtype=jnp.float32), jnp.array(labels)[p]
     Y = jax.nn.one_hot(L, 3)
     cfg = GraphModelConfig(node_specs=(
-        NodeSpec("image", "input", (1, 16, 16), clamped=True, release=True, act_fn="identity", options={"bu_output_padding": 1}),
-        NodeSpec("c1", "pcn_conv", (4, 8, 8), parents=("image",), act_fn="tanh", options={"bu_output_padding": 1}),
-        NodeSpec("c2", "pcn_conv", (6, 4, 4), parents=("c1",), act_fn="tanh"),
-        NodeSpec("fc", "pcn", 16, parents=("c2",), act_fn="tanh"),
-        NodeSpec("label", "pcn", 3, parents=("fc",), act_fn="identity", clamped=True, release=True)),
+        NodeSpec("image", "input", (1, 16, 16), clamped=True, release=True, bu_act_fn="identity", options={"bu_output_padding": 1}),
+        NodeSpec("c1", "pcn_conv", (4, 8, 8), parents=("image",), td_act_fn="tanh", bu_act_fn="tanh", options={"bu_output_padding": 1}),
+        NodeSpec("c2", "pcn_conv", (6, 4, 4), parents=("c1",), td_act_fn="tanh", bu_act_fn="tanh"),
+        NodeSpec("fc", "pcn", 16, parents=("c2",), td_act_fn="tanh", bu_act_fn="tanh"),
+        NodeSpec("label", "pcn", 3, parents=("fc",), td_act_fn="identity", clamped=True, release=True)),
         bidirectional=True, bu_precision=1e-2)
     model = GraphModel(cfg, key=KEY)
     p_opt, a_opt = optax.adam(3e-3), optax.sgd(0.1)

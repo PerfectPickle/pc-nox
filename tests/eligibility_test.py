@@ -328,13 +328,13 @@ def test_zero_eligibility_state_readout_shapes(fx_leaky_model, fx_control_input)
 def test_zero_eligibility_state_accumulate_shapes_match_weights(fx_leaky_model_accumulate, fx_control_input):
     m = fx_leaky_model_accumulate
     e = m.zero_eligibility_state(control_input_example=fx_control_input)
-    assert e.e_A.shape == m.control_layer.W_rec.weight.shape
-    assert e.e_B.shape == m.control_layer.W_in.weight.shape
+    assert e.e_A.shape == m.control_layer.op_rec.weight.shape
+    assert e.e_B.shape == m.control_layer.op_in.weight.shape
     e_P, e_Q, e_R = e.e_hidden[0]
     layer = m.hidden_layers[0]
-    assert e_P.shape == layer.W_rec.weight.shape
-    assert e_Q.shape == layer.W_parent_prev.weight.shape
-    assert e_R.shape == layer.W_parent_curr.weight.shape
+    assert e_P.shape == layer.op_rec.weight.shape
+    assert e_Q.shape == layer.op_parents_prev.weight.shape
+    assert e_R.shape == layer.op_parents_curr.weight.shape
     for t in (e.e_A, e.e_B, e_P, e_Q, e_R):
         assert_allclose(t, jnp.zeros_like(t), "zero_eligibility_state accumulate trace should start at zero")
 
@@ -508,7 +508,7 @@ def test_param_grad_traced_control_layer_matches_hand_derivation_readout(fx_leak
     delta_s = (1 - jnp.tanh(pre_s) ** 2) * eps_s
     manual_grad_A = -jnp.outer(delta_s, e.e_A)  # additive-ascent -> negate to descend; NO alpha multiplier
 
-    assert_allclose(g.control_layer.W_rec.weight, manual_grad_A, "traced control W_rec grad vs hand derivation", atol=1e-5, rtol=1e-5)
+    assert_allclose(g.control_layer.op_rec.weight, manual_grad_A, "traced control op_rec grad vs hand derivation", atol=1e-5, rtol=1e-5)
 
 
 def test_param_grad_traced_hidden_layer_W_parent_curr_matches_hand_derivation(fx_control_input):
@@ -533,7 +533,7 @@ def test_param_grad_traced_hidden_layer_W_parent_curr_matches_hand_derivation(fx
     _, _, e_R = e1.e_hidden[0]
     manual_R = -jnp.outer(delta_l, e_R)
 
-    assert_allclose(g.hidden_layers[0].W_parent_curr.weight, manual_R, "traced hidden W_parent_curr (R) grad vs hand derivation", atol=1e-5, rtol=1e-5)
+    assert_allclose(g.hidden_layers[0].op_parents_curr.weight, manual_R, "traced hidden op_parents_curr (R) grad vs hand derivation", atol=1e-5, rtol=1e-5)
 
 
 def test_param_grad_traced_accumulate_mode_matches_hand_derivation(fx_leaky_model_accumulate, fx_control_input):
@@ -558,7 +558,7 @@ def test_param_grad_traced_accumulate_mode_matches_hand_derivation(fx_leaky_mode
     eps_s = states_curr_final[0] - pred_s
     manual_grad_A = -(eps_s[:, None] * e.e_A)
 
-    assert_allclose(g.control_layer.W_rec.weight, manual_grad_A, "accumulate-mode traced control W_rec grad vs hand derivation", atol=1e-5, rtol=1e-5)
+    assert_allclose(g.control_layer.op_rec.weight, manual_grad_A, "accumulate-mode traced control op_rec grad vs hand derivation", atol=1e-5, rtol=1e-5)
 
 
 def test_param_grad_traced_leaves_nonleaky_observation_weight_untouched(fx_leaky_model, fx_states_prev, fx_control_input, fx_observation):
@@ -575,8 +575,8 @@ def test_param_grad_traced_leaves_nonleaky_observation_weight_untouched(fx_leaky
     g_plain = m.param_grad(fx_states_prev, sc, fx_observation, fx_control_input)
 
     assert_allclose(
-        g_traced.observation_layer.W_parent.weight,
-        g_plain.observation_layer.W_parent.weight,
+        g_traced.observation_layer.op_parents_curr.weight,
+        g_plain.observation_layer.op_parents_curr.weight,
         "observation layer weight grad: traced vs plain (never leaky, must match exactly)",
         atol=1e-6, rtol=1e-6,
     )
@@ -622,8 +622,8 @@ def test_param_grad_traced_regularisation_matches_param_grad_reg_component():
     # of tracing, and the correlation term for this untraced weight is
     # identical too, the two must match exactly here.
     assert_allclose(
-        g_traced.observation_layer.W_parent.weight,
-        g_plain.observation_layer.W_parent.weight,
+        g_traced.observation_layer.op_parents_curr.weight,
+        g_plain.observation_layer.op_parents_curr.weight,
         "reg + correlation on untraced observation weight: traced vs plain",
         atol=1e-6, rtol=1e-6,
     )
@@ -740,7 +740,7 @@ def test_readout_and_accumulate_genuinely_diverge_at_alpha_below_1_multistep():
 
     g_r = m_readout.param_grad_traced(e_r, [s_seq[2]], sc_r, y, c_seq[2])
     g_a = m_accum.param_grad_traced(e_a, [s_seq[2]], sc_a, y, c_seq[2])
-    diff = float(jnp.max(jnp.abs(g_r.control_layer.W_rec.weight - g_a.control_layer.W_rec.weight)))
+    diff = float(jnp.max(jnp.abs(g_r.control_layer.op_rec.weight - g_a.control_layer.op_rec.weight)))
     assert diff > 1e-4, "readout and accumulate trace modes should genuinely differ at alpha<1 over multiple steps"
 
 

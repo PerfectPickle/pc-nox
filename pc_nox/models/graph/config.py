@@ -43,7 +43,11 @@ _ACTIVITY_REG_TYPES = ("l1", "l2")
 _TRACE_MODES = ("readout", "accumulate")
 _WEIGHT_NORMS = ("none", "variance")     # see weight_norm.py
 # valid activity normalisation constants
-_NORM_INPUTS = ("own_prev", "parents_prev", "parents_curr", "children_curr")   # the NodeInputs fields a node may normalise
+# The NodeInputs fields a node may normalise. The two skip fields are the OUTER-skip inputs (added after the activation);
+# they are opt-in (not in the default scope) and always normalised per source, whatever `activity_norm_mode` says, because a
+# concatenation of independent skip sources has no meaningful joint statistic. An INNER skip is an ordinary parent and
+# follows "parents_curr" and the configured mode.
+_NORM_INPUTS = ("own_prev", "parents_prev", "parents_curr", "children_curr", "skip_parents_curr", "skip_children_curr")
 _NORM_MODES = ("joint", "per_source")
 
 def _freeze(v: Any) -> Any:

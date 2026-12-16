@@ -23,17 +23,17 @@ class TpchControlLayer(eqx.Module):
     sets of weights:
 
         op_rec  ("A" in the paper): applied to its own previous state s_{t-1}
-        W_in   ("B" in the paper): applied to the current control input x_t
+        op_in   ("B" in the paper): applied to the current control input x_t
 
     Prediction (eq. 19's first term, generalised):
-        s_hat_t = f(op_rec @ s_{t-1} + W_in @ x_t)
+        s_hat_t = f(op_rec @ s_{t-1} + op_in @ x_t)
 
     Optional leaky integration (tPC-E, eq. 29 of the tPC-E paper, linear
     case -- generalised here to the nonlinear/post-activation prediction,
     not verified against that paper's nonlinear appendix): when `alpha` is
     set, the returned prediction is instead
 
-        s_hat_t = (1 - alpha) * s_{t-1} + alpha * f(op_rec @ s_{t-1} + W_in @ x_t)
+        s_hat_t = (1 - alpha) * s_{t-1} + alpha * f(op_rec @ s_{t-1} + op_in @ x_t)
 
     i.e. a leaky blend of the layer's own previous state with its usual
     instantaneous prediction, giving the state persistent memory across
@@ -47,7 +47,7 @@ class TpchControlLayer(eqx.Module):
     """
 
     op_rec: eqx.nn.Linear  # recurrent weight (from self at t-1)
-    W_in: eqx.nn.Linear = None  # optional control input
+    op_in: eqx.nn.Linear = None  # optional control input
 
     # static=True excludes this variable from the pytree, i.e. it's python metadata, not a leaf, and will be ignored during JAX autodifferentiation
     has_input: bool = eqx.field(static=True)
@@ -70,7 +70,7 @@ class TpchControlLayer(eqx.Module):
         self.alpha = alpha
         self.has_input = (input_size > 0)
         if self.has_input:  # create input 'control' weights if there is any input dim
-            self.W_in = eqx.nn.Linear(input_size, state_size, use_bias=False, key=key_in)
+            self.op_in = eqx.nn.Linear(input_size, state_size, use_bias=False, key=key_in)
 
     def pre_activation(self, state_prev: Array, control_input: Optional[Array] = None) -> Array:
         """A @ s_{t-1} + B @ x_t, i.e. the argument to `act_fn` -- exposed
@@ -80,7 +80,7 @@ class TpchControlLayer(eqx.Module):
         """
         pre_acts = self.op_rec(state_prev)
         if self.has_input and control_input is not None:
-            pre_acts = pre_acts + self.W_in(control_input)
+            pre_acts = pre_acts + self.op_in(control_input)
         return pre_acts
 
     def predict(self, state_prev: Array, control_input: Optional[Array] = None) -> Array:

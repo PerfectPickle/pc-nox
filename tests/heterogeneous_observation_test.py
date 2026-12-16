@@ -153,7 +153,7 @@ def test_single_group_degenerates_to_homogeneous_layer_behaviour():
     does not, by itself, give identical weights here.)"""
     homo = TpchObservationLayer(obs_size=6, parent_size=4, loss="mse", key=jr.key(62))
     hetero = TpchHeterogeneousObservationLayer(parent_size=4, group_specs=[("only", 6, "mse")], key=jr.key(65))
-    hetero = eqx.tree_at(lambda h: h.groups[0].weight, hetero, homo.W_parent.weight)
+    hetero = eqx.tree_at(lambda h: h.groups[0].weight, hetero, homo.op_parents_curr.weight)
 
     parent = jr.normal(jr.key(63), (4,))
     obs = jr.normal(jr.key(64), (6,))

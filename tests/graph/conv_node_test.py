@@ -12,6 +12,7 @@ import jax.numpy as jnp
 import jax.random as jr
 import pytest
 
+from pc_nox.models.graph.builders import build_nodes
 from pc_nox.models.graph.config import GraphModelConfig, NodeSpec
 from pc_nox.models.graph.energies import ENERGY_REGISTRY, EnergyStrategy
 from pc_nox.models.graph.nodes.base import NodeBase, NodeInputs, NodePrediction
@@ -119,15 +120,15 @@ def test_bad_shapes_rejected(own, parent):
 def test_weight_entries_are_2d_ff_views():
     node = bidirectional_conv_child()
     entries = {e.name: e for e in node.weight_entries()}
-    assert set(entries) == {"td_op.weight", "bu_op.weight"}
+    assert set(entries) == {"op_td.weight", "op_bu.weight"}
     assert all(e.tag == "ff" and e.matrix.ndim == 2 for e in entries.values())
-    assert entries["td_op.weight"].matrix.shape == (2, 4 * 3 * 3)   # (out_ch, in_ch*kh*kw)
-    assert entries["bu_op.weight"].matrix.shape == (2, 3 * 4 * 4)
+    assert entries["op_td.weight"].matrix.shape == (2, 4 * 3 * 3)   # (out_ch, in_ch*kh*kw)
+    assert entries["op_bu.weight"].matrix.shape == (2, 3 * 4 * 4)
 
 
 def test_weight_entries_without_bottom_up_has_only_td():
     node = conv_node(parent_shape=(16,), own_shape=(4, 8, 8))
-    assert [e.name for e in node.weight_entries()] == ["td_op.weight"]
+    assert [e.name for e in node.weight_entries()] == ["op_td.weight"]
     assert node.weight_entries()[0].matrix.shape == (256, 16)
 
 
@@ -135,8 +136,8 @@ def test_regulariser_gradient_reaches_the_real_weights_through_the_view():
     node = bidirectional_conv_child()
     loss = lambda n: sum(jnp.sum(e.matrix ** 2) for e in n.weight_entries())
     grads = eqx.filter_grad(loss)(node)
-    assert jnp.allclose(grads.td_op.weight, 2 * node.td_op.weight)
-    assert jnp.allclose(grads.bu_op.weight, 2 * node.bu_op.weight)
+    assert jnp.allclose(grads.op_td.weight, 2 * node.op_td.weight)
+    assert jnp.allclose(grads.op_bu.weight, 2 * node.op_bu.weight)
 
 
 # --------------------------------------------------------------------------- #
@@ -164,34 +165,37 @@ def test_static_metadata_is_hashable_for_jit():
 
 
 # --------------------------------------------------------------------------- #
-# from_spec
+# builder ("pcn_conv" kind)
 # --------------------------------------------------------------------------- #
 
-def spec(**kw) -> NodeSpec:
-    base = dict(name="c", kind="conv", shape=(2, 16, 16), parents=("p",), options=DOUBLE)
-    base.update(kw)
-    return NodeSpec(**base)
+def conv_spec_cfg(bidirectional=False, options=None) -> GraphModelConfig:
+    opts = DOUBLE if options is None else options
+    specs = [
+        NodeSpec("p", "input", (4, 8, 8), clamped=True),
+        NodeSpec("c", "pcn_conv", (2, 16, 16), parents=("p",), bidirectional=bidirectional, options=opts),
+        NodeSpec("d", "pcn_conv", (3, 32, 32), parents=("c",), options=DOUBLE),
+    ]
+    return GraphModelConfig(node_specs=tuple(specs))
 
 
-def test_from_spec_builds_and_applies_options():
-    node = PcnConvNode.from_spec(spec(), (4, 8, 8), None, jnp.tanh, key=KEY)
+def test_builder_applies_options():
+    node = build_nodes(conv_spec_cfg(), KEY)["c"]
     assert node.state_shape == (2, 16, 16) and not node.bidirectional
 
 
-def test_from_spec_bidirectional_uses_child_shape():
-    s = spec(bidirectional=True, options={**DOUBLE, **HALVE})
-    node = PcnConvNode.from_spec(s, (4, 8, 8), (3, 32, 32), jnp.tanh, key=KEY)
-    assert node.bidirectional and node.bu_op is not None
+def test_builder_bidirectional_uses_child_shape():
+    node = build_nodes(conv_spec_cfg(bidirectional=True, options={**DOUBLE, **HALVE}), KEY)["c"]
+    assert node.bidirectional and node.op_bu is not None
 
 
-def test_from_spec_ignores_child_shape_when_not_bidirectional():
-    node = PcnConvNode.from_spec(spec(), (4, 8, 8), (3, 32, 32), jnp.tanh, key=KEY)
-    assert node.bu_op is None
+def test_builder_ignores_child_shape_when_not_bidirectional():
+    node = build_nodes(conv_spec_cfg(bidirectional=False), KEY)["c"]
+    assert node.op_bu is None
 
 
-def test_from_spec_rejects_unknown_option():
-    with pytest.raises(ValueError, match=r"unknown PcnConvNode options \['td_kernal_size'\]"):
-        PcnConvNode.from_spec(spec(options={"td_kernal_size": 3}), (4, 8, 8), None, jnp.tanh, key=KEY)
+def test_builder_rejects_unknown_option():
+    with pytest.raises(ValueError, match=r"unknown conv options \['td_kernal_size'\]"):
+        build_nodes(conv_spec_cfg(options={"td_kernal_size": 3}), KEY)
 
 
 # --------------------------------------------------------------------------- #

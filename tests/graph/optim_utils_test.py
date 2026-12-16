@@ -21,7 +21,7 @@ def config():
         NodeSpec("c1", "pcn_conv", (4, 4, 4), parents=("image",)),
         NodeSpec("c2", "pcn_conv", (6, 2, 2), parents=("c1",)),
         NodeSpec("fc", "pcn", 10, parents=("c2",)),
-        NodeSpec("label", "pcn", 3, parents=("fc",), act_fn="identity", energy="ce", clamped=True)))
+        NodeSpec("label", "pcn", 3, parents=("fc",), td_act_fn="identity", energy="ce", clamped=True)))
 
 
 def test_name_rules_beat_kind_rules_and_unmatched_nodes_use_the_default():
@@ -68,7 +68,7 @@ def test_grouped_optimisers_drive_the_shared_train_step():
     obs = {"image": jr.uniform(KEY, (4, 2, 8, 8)), "label": jax.nn.one_hot(jnp.arange(4) % 3, 3)}
     new_model, state, *logs = make_train_step(p_opt, a_opt, n_infer_steps=5)(model, state, obs)
     assert all(np.isfinite(np.asarray(l)).all() for l in jax.tree_util.tree_leaves(logs))
-    assert not jnp.array_equal(new_model.nodes["fc"].td_op.weight, model.nodes["fc"].td_op.weight)
+    assert not jnp.array_equal(new_model.nodes["fc"].op_td.weight, model.nodes["fc"].op_td.weight)
 
 
 def test_a_grouped_optimiser_state_round_trips_through_the_existing_checkpoint_code(tmp_path):

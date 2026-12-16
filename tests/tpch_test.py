@@ -29,11 +29,11 @@ def activity_update(layer: TpchControlLayer | TpchHiddenLayer, layer_error, stat
     if isinstance(child_layer, TpchHiddenLayer):
         # vmap allows the derivative to be applied element-wise on a vector
         f_prime = jax.vmap(jax.grad(layer.act_fn))
-        child_preactivations = child_layer.W_rec(child_state_prev) + child_layer.W_parent_prev(state_prev) + child_layer.W_parent_curr(state_curr)
-        return -layer_error + jnp.transpose(child_layer.W_parent_curr.weight) @ (child_error * f_prime(child_preactivations))
+        child_preactivations = child_layer.op_rec(child_state_prev) + child_layer.op_parents_prev(state_prev) + child_layer.op_parents_curr(state_curr)
+        return -layer_error + jnp.transpose(child_layer.op_parents_curr.weight) @ (child_error * f_prime(child_preactivations))
 
     elif isinstance(child_layer, TpchObservationLayer):
-        return -layer_error + jnp.transpose(child_layer.W_parent.weight) @ child_error
+        return -layer_error + jnp.transpose(child_layer.op_parents_curr.weight) @ child_error
 
 
 ### Param update gradients
@@ -43,9 +43,9 @@ def activity_update(layer: TpchControlLayer | TpchHiddenLayer, layer_error, stat
 def control_rec_weight_update_grad(layer: TpchControlLayer, layer_error, state_prev: Array, control_input: Optional[Array] = None):
     # vmap allows the derivative to be applied element-wise on a vector
     f_prime = jax.vmap(jax.grad(layer.act_fn))
-    weighted_inputs = layer.W_rec(state_prev)
+    weighted_inputs = layer.op_rec(state_prev)
     if layer.has_input and control_input is not None:
-            weighted_inputs += layer.W_in(control_input)
+            weighted_inputs += layer.op_in(control_input)
     # transpose of state_prev is redundant here, where jnp.outer is used
     # we divide both sides of equation (e.g. 22) by -lr to get the raw partial derivative on LHS
     return -jnp.outer(f_prime(weighted_inputs) * layer_error, state_prev)
@@ -53,7 +53,7 @@ def control_rec_weight_update_grad(layer: TpchControlLayer, layer_error, state_p
 def control_input_weight_update_grad(layer: TpchControlLayer, lr, layer_error, state_prev: Array, control_input: Optional[Array] = None):
     # vmap allows the derivative to be applied element-wise on a vector
     f_prime = jax.vmap(jax.grad(layer.act_fn))
-    weighted_inputs = layer.W_rec(state_prev) + layer.W_in(control_input)
+    weighted_inputs = layer.op_rec(state_prev) + layer.op_in(control_input)
     # we divide both sides of equation (e.g. 22) by -lr to get the raw partial derivative on LHS
     return -jnp.outer(f_prime(weighted_inputs) * layer_error, control_input)
 
@@ -63,21 +63,21 @@ def control_input_weight_update_grad(layer: TpchControlLayer, lr, layer_error, s
 def hidden_rec_weight_update_grad(layer: TpchHiddenLayer, layer_error, state_prev: Array, parent_prev: Array, parent_curr: Array):
     # vmap allows the derivative to be applied element-wise on a vector
     f_prime = jax.vmap(jax.grad(layer.act_fn))
-    weighted_inputs = layer.W_rec(state_prev) + layer.W_parent_prev(parent_prev) + layer.W_parent_curr(parent_curr)
+    weighted_inputs = layer.op_rec(state_prev) + layer.op_parents_prev(parent_prev) + layer.op_parents_curr(parent_curr)
     # we divide both sides of equation (e.g. 22) by -lr to get the raw partial derivative on LHS
     return -jnp.outer(f_prime(weighted_inputs) * layer_error, state_prev)
 
 def parent_prev_weight_update_grad(layer: TpchHiddenLayer, layer_error, state_prev: Array, parent_prev: Array, parent_curr: Array):
     # vmap allows the derivative to be applied element-wise on a vector
     f_prime = jax.vmap(jax.grad(layer.act_fn))
-    weighted_inputs = layer.W_rec(state_prev) + layer.W_parent_prev(parent_prev) + layer.W_parent_curr(parent_curr)
+    weighted_inputs = layer.op_rec(state_prev) + layer.op_parents_prev(parent_prev) + layer.op_parents_curr(parent_curr)
     # we divide both sides of equation (e.g. 22) by -lr to get the raw partial derivative on LHS
     return -jnp.outer(f_prime(weighted_inputs) * layer_error, parent_prev)
 
 def parent_curr_weight_update_grad(layer: TpchHiddenLayer, layer_error, state_prev: Array, parent_prev: Array, parent_curr: Array):
     # vmap allows the derivative to be applied element-wise on a vector
     f_prime = jax.vmap(jax.grad(layer.act_fn))
-    weighted_inputs = layer.W_rec(state_prev) + layer.W_parent_prev(parent_prev) + layer.W_parent_curr(parent_curr)
+    weighted_inputs = layer.op_rec(state_prev) + layer.op_parents_prev(parent_prev) + layer.op_parents_curr(parent_curr)
     # we divide both sides of equation (e.g. 22) by -lr to get the raw partial derivative on LHS
     return -jnp.outer(f_prime(weighted_inputs) * layer_error, parent_curr)
 
@@ -378,10 +378,10 @@ def test_control_weight_grads_match_autograd(fx_model, fx_states_prev, fx_states
     autograd = fx_model.param_grad(fx_states_prev, fx_states_curr, fx_observation, fx_control_input)
 
     manual_rec = control_rec_weight_update_grad(fx_model.control_layer, layer_error, fx_states_prev[0], fx_control_input)
-    assert_allclose(manual_rec, autograd.control_layer.W_rec.weight, "control W_rec grad")
+    assert_allclose(manual_rec, autograd.control_layer.op_rec.weight, "control op_rec grad")
 
     manual_in = control_input_weight_update_grad(fx_model.control_layer, None, layer_error, fx_states_prev[0], fx_control_input)
-    assert_allclose(manual_in, autograd.control_layer.W_in.weight, "control W_in grad")
+    assert_allclose(manual_in, autograd.control_layer.op_in.weight, "control op_in grad")
 
 
 def test_hidden_weight_grads_match_autograd(fx_model, fx_states_prev, fx_states_curr, fx_observation, fx_control_input):
@@ -390,13 +390,13 @@ def test_hidden_weight_grads_match_autograd(fx_model, fx_states_prev, fx_states_
     autograd = fx_model.param_grad(fx_states_prev, fx_states_curr, fx_observation, fx_control_input)
 
     manual_rec = hidden_rec_weight_update_grad(fx_model.hidden_layers[0], layer_error, fx_states_prev[1], fx_states_prev[0], fx_states_curr[0])
-    assert_allclose(manual_rec, autograd.hidden_layers[0].W_rec.weight, "hidden[0] W_rec grad")
+    assert_allclose(manual_rec, autograd.hidden_layers[0].op_rec.weight, "hidden[0] op_rec grad")
 
     manual_pp = parent_prev_weight_update_grad(fx_model.hidden_layers[0], layer_error, fx_states_prev[1], fx_states_prev[0], fx_states_curr[0])
-    assert_allclose(manual_pp, autograd.hidden_layers[0].W_parent_prev.weight, "hidden[0] W_parent_prev grad")
+    assert_allclose(manual_pp, autograd.hidden_layers[0].op_parents_prev.weight, "hidden[0] op_parents_prev grad")
 
     manual_pc = parent_curr_weight_update_grad(fx_model.hidden_layers[0], layer_error, fx_states_prev[1], fx_states_prev[0], fx_states_curr[0])
-    assert_allclose(manual_pc, autograd.hidden_layers[0].W_parent_curr.weight, "hidden[0] W_parent_curr grad")
+    assert_allclose(manual_pc, autograd.hidden_layers[0].op_parents_curr.weight, "hidden[0] op_parents_curr grad")
 
 
 def test_observation_weight_grad_matches_autograd(fx_model, fx_states_prev, fx_states_curr, fx_observation, fx_control_input):
@@ -405,7 +405,7 @@ def test_observation_weight_grad_matches_autograd(fx_model, fx_states_prev, fx_s
     autograd = fx_model.param_grad(fx_states_prev, fx_states_curr, fx_observation, fx_control_input)
 
     manual = obs_weight_update_grad(fx_model.observation_layer, y_error, fx_states_curr[-1])
-    assert_allclose(manual, autograd.observation_layer.W_parent.weight, "observation W_parent grad")
+    assert_allclose(manual, autograd.observation_layer.op_parents_curr.weight, "observation op_parents_curr grad")
 
 
 # =============================================================================
@@ -591,37 +591,37 @@ def test_checkpoint_round_trip_with_activities_and_opt_state(fx_model, fx_config
 
 def _weight_entries(model):
     """Return all model weight matrices as (stable_name, array) pairs."""
-    entries = [("control.W_rec", model.control_layer.W_rec.weight)]
+    entries = [("control.op_rec", model.control_layer.op_rec.weight)]
     if model.control_layer.has_input:
-        entries.append(("control.W_in", model.control_layer.W_in.weight))
+        entries.append(("control.op_in", model.control_layer.op_in.weight))
     for i, layer in enumerate(model.hidden_layers):
         entries.extend([
-            (f"hidden[{i}].W_rec", layer.W_rec.weight),
-            (f"hidden[{i}].W_parent_prev", layer.W_parent_prev.weight),
-            (f"hidden[{i}].W_parent_curr", layer.W_parent_curr.weight),
+            (f"hidden[{i}].op_rec", layer.op_rec.weight),
+            (f"hidden[{i}].op_parents_prev", layer.op_parents_prev.weight),
+            (f"hidden[{i}].op_parents_curr", layer.op_parents_curr.weight),
         ])
-    entries.append(("observation.W_parent", model.observation_layer.W_parent.weight))
+    entries.append(("observation.op_parents_curr", model.observation_layer.op_parents_curr.weight))
     return entries
 
 
 def _recurrent_names(model):
     return {
-        "control.W_rec",
-        *(f"hidden[{i}].W_rec" for i in range(len(model.hidden_layers))),
+        "control.op_rec",
+        *(f"hidden[{i}].op_rec" for i in range(len(model.hidden_layers))),
     }
 
 
 def _flatten_model_param_grads(model, grads):
     """Return parameter-gradient leaves using the same stable names as _weight_entries."""
     result = {}
-    result["control.W_rec"] = grads.control_layer.W_rec.weight
+    result["control.op_rec"] = grads.control_layer.op_rec.weight
     if model.control_layer.has_input:
-        result["control.W_in"] = grads.control_layer.W_in.weight
+        result["control.op_in"] = grads.control_layer.op_in.weight
     for i, layer in enumerate(model.hidden_layers):
-        result[f"hidden[{i}].W_rec"] = grads.hidden_layers[i].W_rec.weight
-        result[f"hidden[{i}].W_parent_prev"] = grads.hidden_layers[i].W_parent_prev.weight
-        result[f"hidden[{i}].W_parent_curr"] = grads.hidden_layers[i].W_parent_curr.weight
-    result["observation.W_parent"] = grads.observation_layer.W_parent.weight
+        result[f"hidden[{i}].op_rec"] = grads.hidden_layers[i].op_rec.weight
+        result[f"hidden[{i}].op_parents_prev"] = grads.hidden_layers[i].op_parents_prev.weight
+        result[f"hidden[{i}].op_parents_curr"] = grads.hidden_layers[i].op_parents_curr.weight
+    result["observation.op_parents_curr"] = grads.observation_layer.op_parents_curr.weight
     return result
 
 
@@ -927,7 +927,7 @@ def test_orthogonal_penalty_is_zero_for_identity_recurrent_weights():
     identity_control = jnp.eye(FX_CONTROL_SIZE)
     identity_hidden = jnp.eye(FX_HIDDEN_SIZES[0])
     model = eqx.tree_at(
-        lambda m: (m.control_layer.W_rec.weight, m.hidden_layers[0].W_rec.weight),
+        lambda m: (m.control_layer.op_rec.weight, m.hidden_layers[0].op_rec.weight),
         model,
         (identity_control, identity_hidden),
     )
@@ -952,15 +952,15 @@ def test_orthogonal_penalty_is_zero_for_identity_recurrent_weights():
         ),
     )
     assert_allclose(
-        reg_grads["control.W_rec"],
+        reg_grads["control.op_rec"],
         jnp.zeros_like(identity_control),
-        "identity control W_rec orthogonal gradient",
+        "identity control op_rec orthogonal gradient",
         atol=2e-6, rtol=2e-6,
     )
     assert_allclose(
-        reg_grads["hidden[0].W_rec"],
+        reg_grads["hidden[0].op_rec"],
         jnp.zeros_like(identity_hidden),
-        "identity hidden W_rec orthogonal gradient",
+        "identity hidden op_rec orthogonal gradient",
         atol=2e-6, rtol=2e-6,
     )
 

@@ -108,14 +108,16 @@ class PcnNode(NodeBase):
         self.op_bu = eqx.nn.Linear(child_size, own_size, use_bias=True, key=k_bu) if bidirectional else None
 
         self.has_skip_td = skip_shape_td is not None
-        self.op_skip_td = make_skip_op(skip_shape_td, (own_size,), jr.fold_in(key, 2)) if self.has_skip_td else None
+        self.op_skip_td = make_skip_op(skip_shape_td, (own_size,), jr.fold_in(key, 2), mode=skip_mode_td, seed=skip_seed) if self.has_skip_td else None
         self.has_skip_bu = skip_shape_bu is not None
-        self.op_skip_bu = make_skip_op(skip_shape_bu, (own_size,), jr.fold_in(key, 3)) if self.has_skip_bu else None
+        self.op_skip_bu = make_skip_op(skip_shape_bu, (own_size,), jr.fold_in(key, 3), mode=skip_mode_bu, seed=skip_seed + 1) if self.has_skip_bu else None
 
         # the norm exists exactly when its projection exists
         self.activity_norms = make_activity_norms(activity_norm, activity_norm_inputs, {
             "parents_curr":  (parent_size,) if self.op_td is not None else None,
             "children_curr": (child_size,)  if self.op_bu is not None else None,
+            "skip_parents_curr":  tuple(skip_shape_td) if self.has_skip_td else None,       # outer skips: opt-in via the scope
+            "skip_children_curr": tuple(skip_shape_bu) if self.has_skip_bu else None,
         })
 
 
@@ -177,7 +179,7 @@ class PcnNode(NodeBase):
         if pre_td is not None:
             pred_td = self.td_act_fn(pre_td)
             if self.has_skip_td:
-                pred_td += apply_skip(self.op_skip_td, inp.skip_parents_curr, self.state_shape)
+                pred_td += apply_skip(self.op_skip_td, apply_affine(self.activity_norms, "skip_parents_curr", inp.skip_parents_curr), self.state_shape)
             predictions["td"] = pred_td
             pre_activations["td"] = pre_td
 
@@ -186,7 +188,7 @@ class PcnNode(NodeBase):
             pre_bu = self.op_bu(x_bu)
             pred_bu = self.bu_act_fn(pre_bu)
             if self.has_skip_bu:
-                pred_bu += apply_skip(self.op_skip_bu, inp.skip_children_curr, self.state_shape)
+                pred_bu += apply_skip(self.op_skip_bu, apply_affine(self.activity_norms, "skip_children_curr", inp.skip_children_curr), self.state_shape)
             predictions["bu"] = pred_bu
             pre_activations["bu"] = pre_bu
 

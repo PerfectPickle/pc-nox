@@ -29,8 +29,8 @@ Modes (`SKIP_MODES`), selected with `make_skip_op(mode=...)`:
 The random matrix is regenerated from a static integer seed on every call (a constant under jit)
 instead of being stored, for that reason.
 
-Shapes are `(D,)` or `(C, H, W)`. Between two `(C, H, W)` shapes the spatial size must change by an integer factor
-per axis, in ONE direction (the H and W factors may differ). It SHRINKS for a top-down skip, whose source sits earlier
+Shapes are `(D,)` or `(C, H, W)`. Between two `(C, H, W)` shapes the spatial size must change by an integer STRIDE
+per axis (`ceil(big / stride) == small`, as a "same"-padded conv gives, so odd sizes work), in ONE direction (the H and W factors may differ). It SHRINKS for a top-down skip, whose source sits earlier
 in the network where resolution is higher, and GROWS for a bottom-up skip, whose source (the consumer) sits later and
 must be carried back up to the receiving node's finer grid. Shrinking subsamples (or uses a strided 1x1 conv);
 growing repeats pixels (or uses a transposed conv whose kernel equals its stride, so output pixels never overlap).
@@ -48,37 +48,62 @@ from .activity_norm import Gain
 SKIP_MODES = ("identity", "gain", "linear", "pad", "random")
 
 
+def _axis_stride(big: int, small: int):
+    """The smallest integer stride f >= 1 with ceil(big / f) == small, or None if there is none.
+
+    `ceil(size / f)` is what a "same"-padded conv of stride f, a subsample `x[::f]`, and a stride-f 1x1 conv all give,
+    so this is the relation between a finer grid and the coarser one it feeds, for ANY size (14 -> 7 -> 4, 15 -> 8).
+    """
+    for f in range(1, big + 1):
+        if -(-big // f) == small:
+            return f
+    return None
+
+
 def _spatial_resample(skip_shape, own_shape):
     """How a skip source's spatial grid maps onto this node's: `(kind, factor_h, factor_w)`.
 
     kind is "same" (nothing to do), "down" (the source is finer: keep every `factor`-th row and column) or "up"
-    (the source is coarser: repeat each pixel `factor` times). Example: a skip of shape (64, 32, 32) feeding a node
-    of shape (128, 16, 16) gives ("down", 2, 2); the reverse, a (128, 16, 16) source feeding a (64, 32, 32) node,
-    gives ("up", 2, 2). The two axes may use different factors, but must move in the same direction.
+    (the source is coarser: spread each pixel over `factor` pixels). The relation per axis is `ceil(fine / factor) ==
+    coarse`, so odd sizes work: a (64, 7, 7) source feeding a (128, 4, 4) node gives ("down", 2, 2), and the reverse,
+    a (128, 4, 4) source feeding a (64, 7, 7) node, gives ("up", 2, 2). The two axes may use different factors, but must
+    move in the same direction.
 
     Both arguments must be `(C, H, W)`; the channel counts are ignored here (channels are handled by the mode).
     Called once, at build time, so a bad shape fails with a clear message instead of inside a traced function.
 
     Raises:
-        ValueError: if H and W do not BOTH shrink or BOTH grow by integer factors.
+        ValueError: if H and W do not BOTH shrink or BOTH grow by an integer stride.
     """
     (_, h_in, w_in), (_, h_out, w_out) = skip_shape, own_shape
     if (h_in, w_in) == (h_out, w_out):
         return "same", 1, 1
-    if h_in >= h_out and w_in >= w_out and not (h_in % h_out or w_in % w_out):
-        return "down", h_in // h_out, w_in // w_out
-    if h_out >= h_in and w_out >= w_in and not (h_out % h_in or w_out % w_in):
-        return "up", h_out // h_in, w_out // w_in
-    raise ValueError(f"skip {skip_shape} -> {own_shape}: H and W must BOTH shrink, or BOTH grow, by integer factors")
+    if h_in >= h_out and w_in >= w_out:
+        fh, fw = _axis_stride(h_in, h_out), _axis_stride(w_in, w_out)
+        if fh is not None and fw is not None:
+            return "down", fh, fw
+    if h_out >= h_in and w_out >= w_in:
+        fh, fw = _axis_stride(h_out, h_in), _axis_stride(w_out, w_in)
+        if fh is not None and fw is not None:
+            return "up", fh, fw
+    raise ValueError(f"skip {skip_shape} -> {own_shape}: H and W must BOTH shrink, or BOTH grow, by an integer stride "
+                     "(out = ceil(in / stride))")
 
 
-def _resample(x, kind, fh, fw):
-    """Apply `_spatial_resample`'s result to a `(C, H, W)` array (no parameters)."""
+def _resample(x, kind, fh, fw, out_hw):
+    """Apply `_spatial_resample`'s result to a `(C, H, W)` array (no parameters). `out_hw` is the target (H, W)."""
     if kind == "down":
-        return x[:, ::fh, ::fw]
+        return x[:, ::fh, ::fw]                                              # ceil(H / fh) rows, as the target expects
     if kind == "up":
-        return jnp.repeat(jnp.repeat(x, fh, axis=1), fw, axis=2)          # nearest neighbour
+        up = jnp.repeat(jnp.repeat(x, fh, axis=1), fw, axis=2)               # nearest neighbour
+        return up[:, :out_hw[0], :out_hw[1]]                                 # trim the excess when the target is odd
     return x
+
+
+def _trim(excess: int):
+    """`(padding, output_padding)` for one axis of a transposed conv with kernel = stride that must lose `excess`
+    pixels: out = in * f - 2 * padding + output_padding."""
+    return (excess // 2, 0) if excess % 2 == 0 else ((excess + 1) // 2, 1)
 
 
 class PadTruncateSkip(eqx.Module):
@@ -89,7 +114,7 @@ class PadTruncateSkip(eqx.Module):
 
     def __call__(self, x):
         if len(self.in_shape) == 3 and len(self.own_shape) == 3:
-            x = _resample(x, *_spatial_resample(self.in_shape, self.own_shape))
+            x = _resample(x, *_spatial_resample(self.in_shape, self.own_shape), self.own_shape[1:])
             c_in, c_out = self.in_shape[0], self.own_shape[0]
             return jnp.pad(x, ((0, c_out - c_in), (0, 0), (0, 0))) if c_out > c_in else x[:c_out]
         flat, n = jnp.reshape(x, (-1,)), prod(self.own_shape)
@@ -108,7 +133,7 @@ class RandomProjectionSkip(eqx.Module):
     def __call__(self, x):
         k = jr.PRNGKey(self.seed)
         if len(self.in_shape) == 3 and len(self.own_shape) == 3:
-            x = _resample(x, *_spatial_resample(self.in_shape, self.own_shape))
+            x = _resample(x, *_spatial_resample(self.in_shape, self.own_shape), self.own_shape[1:])
             w = jr.normal(k, (self.own_shape[0], self.in_shape[0])) / jnp.sqrt(self.in_shape[0])
             return jnp.einsum("oc,chw->ohw", w, x)
         n_in, n_out = prod(self.in_shape), prod(self.own_shape)
@@ -182,7 +207,11 @@ def make_skip_op(
         return eqx.nn.Linear(prod(skip_shape), prod(own_shape), use_bias=False, key=key)
     kind, fh, fw = resample
     if kind == "up":                                         # a bottom-up skip: a coarse consumer back onto a fine grid
-        return eqx.nn.ConvTranspose2d(skip_shape[0], own_shape[0], kernel_size=(fh, fw), stride=(fh, fw), use_bias=False, key=key)
+        # kernel = stride makes each input pixel own a fh x fw block (so `in * f` pixels); when the target is smaller
+        # (odd sizes) padding / output_padding trim the excess.
+        (ph, oph), (pw, opw) = _trim(skip_shape[1] * fh - own_shape[1]), _trim(skip_shape[2] * fw - own_shape[2])
+        return eqx.nn.ConvTranspose2d(skip_shape[0], own_shape[0], kernel_size=(fh, fw), stride=(fh, fw),
+                                      padding=(ph, pw), output_padding=(oph, opw), use_bias=False, key=key)
     return eqx.nn.Conv2d(skip_shape[0], own_shape[0], kernel_size=1, stride=(fh, fw), use_bias=False, key=key)
 
 

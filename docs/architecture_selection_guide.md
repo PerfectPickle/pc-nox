@@ -32,7 +32,7 @@ If your goal is maximum **temporal intelligence and continual online learning** 
    - Non-parametric Whitened-MCAHN in `tPC-H`'s de-aliased hidden space with **branch-aware multimodal recall**, **automatic $\mathcal{O}(D \cdot r)$ Woodbury whitening** when $D > 256$, **residual-error / surprise-gated writes**, and **observation-anchor drift refresh** (`refresh_memory_hierarchy`).
    - Delivers instant 1-shot verbatim & aliased sequence recall (−78% to −95% MSE on unseen aliased sequences) with automatic TTL eviction of one-off distractors.
 
-### Copy-Pasteable Starter Recipe (Recommended Default)
+### Copy-Pasteable Starter Recipe (Plug-'n-Play Recommended Default)
 
 ```python
 import equinox as eqx
@@ -40,35 +40,40 @@ import jax.random as jr
 import optax
 
 from pc_nox.memory import (
-    init_memory_hierarchy,
-    make_memory_hierarchy_step,
-    make_recommended_temporal_model,
+    build_temporal_system,
+    load_hierarchy_checkpoint,
     refresh_memory_hierarchy,
+    save_hierarchy_checkpoint,
 )
 
-# 1. Build Tier-1 backbone (Stage-1 tPC-H + Global Orthogonal DPC; set action_dim > 0 if actions exist)
-model, a_opt = make_recommended_temporal_model(
-    obs_dim=16, num_hidden=2, min_width=24,
-    leaky_top_layers=1, max_delay=15,
-    mod_dim=8, mod_mode="gain", dynamics_mode="adaptive",
-)
-
-# 2. Initialise Tier 2 (Titans/HOPE CMS) + Tier 3 (Upgraded W-MCAHN) + adaptive surprise gates
-hier, latent_nodes, hier_cfg = init_memory_hierarchy(model)
-
-# 3. Single JIT-compiled online step driving all 3 tiers automatically
+# 1. One-call plug-'n-play setup (only obs_dim required; shape-aware defaults auto-computed)
 p_opt = optax.adam(1.5e-3)
+sys = build_temporal_system(
+    obs_dim=16, num_hidden=2, min_width=32,
+    param_optim=p_opt,
+    # Toggle any tier or action modulation with a single flag:
+    # enable_dpc_modulator=True, enable_titans_hope=True, enable_wmcahn=True, action_dim=0
+)
+model, hier = sys.model, sys.hier_state
 opt_state = p_opt.init(eqx.filter(model, eqx.is_array))
-step = make_memory_hierarchy_step(a_opt, latent_nodes, hier_cfg, param_optim=p_opt, n_infer_steps=15)
 
-# Online loop (pass key=... for stochastic branch-aware recall on multimodal forks)
-model, opt_state, hier, info = step(
+# 2. Online loop (adaptive surprise gates, Tier 2 CMS & Tier 3 W-MCAHN run automatically)
+model, opt_state, hier, info = sys.step_fn(
     model, hier, {"obs": frame_t}, param_opt_state=opt_state, key=jr.PRNGKey(t),
 )
 
+# 3. Save & resume complete 3-tier checkpoint (with auto-resolved metadata included!)
+ckpt = save_hierarchy_checkpoint(
+    model, hier, sys.latent_nodes, sys.hier_config,
+    path="checkpoints/my_run", metadata={**sys.metadata, "dataset": "ring"}, opt_state=opt_state,
+)
+loaded = load_hierarchy_checkpoint(ckpt, optim=p_opt)
+
 # Periodically refresh Tier-3 observation anchors if Tier-1 weights have drifted significantly:
-# hier = refresh_memory_hierarchy(model, hier, latent_nodes, hier_cfg, activity_optim=a_opt)
+# hier = refresh_memory_hierarchy(model, hier, sys.latent_nodes, sys.hier_config, activity_optim=sys.activity_optim)
 ```
+
+> **Standalone spec-builder shorthand:** If you build your own `GraphModel` via `make_tpch_config(...)`, you can also toggle Orthogonal DPC and multiplicative action modulation directly with `make_tpch_config(obs_dim=16, num_hidden=2, min_width=32, leaky_top_layers=1, dpc_modulator=True, control_mod=False)`.
 
 ---
 

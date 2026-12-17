@@ -12,15 +12,20 @@ from pc_nox.memory import (
     MemoryHierarchyConfig,
     TitansHopeConfig,
     WhitenedSequenceMemoryConfig,
+    build_temporal_system,
     init_memory_hierarchy,
     init_titans_hope_memory,
+    load_hierarchy_checkpoint,
     make_memory_hierarchy_step,
     make_recommended_temporal_model,
     query_titans_hope_memory,
     refresh_memory_hierarchy,
     reset_hierarchy_trajectory,
+    save_hierarchy_checkpoint,
     update_titans_hope_memory,
 )
+from pc_nox.models.graph import GraphModel
+from pc_nox.utils.node_specs import make_tpch_config
 
 
 # --------------------------------------------------------------------------- #
@@ -221,3 +226,72 @@ def test_memory_hierarchy_auto_low_rank_and_full_online_lifecycle(tmp_path):
     hier_loaded = eqx.tree_deserialise_leaves(ckpt, template)
     assert jnp.allclose(hier_loaded.wmcahn.keys, hier_ref.wmcahn.keys)
     assert jnp.allclose(hier_loaded.titans.blocks[0].w2, hier_ref.titans.blocks[0].w2)
+
+
+def test_make_tpch_config_one_flag_dpc_and_control_toggles():
+    cfg = make_tpch_config(
+        obs_dim=16, num_hidden=2, min_width=64,
+        leaky_top_layers=1, max_delay=12,
+        input_size=4, dpc_modulator=True, control_mod=True,
+    )
+    assert "dpc_mod" in [s.name for s in cfg.node_specs]
+    # auto_mod_dim(64) == 16
+    assert cfg.spec("dpc_mod").shape == (16,)
+    assert "dpc_mod" not in cfg.spec("core").modulator_parents
+    assert "dpc_mod" in cfg.spec("h0").modulator_parents
+    assert dict(cfg.spec("core").options)["mod_source"] == "control_input"
+
+
+def test_build_temporal_system_auto_defaults_and_checkpoint_roundtrip(tmp_path):
+    import json
+
+    p_opt = optax.adam(1e-3)
+    # Minimal 1-call plug-'n-play setup: only obs_dim (and size) needed!
+    sys = build_temporal_system(
+        obs_dim=10, num_hidden=2, min_width=32, param_optim=p_opt, key=jr.PRNGKey(4),
+    )
+    # Verify shape-aware auto-defaults were resolved and recorded in JSON-safe metadata
+    assert sys.model.config.spec("dpc_mod").shape == (8,)            # auto_mod_dim(32) == 8
+    assert sys.hier_config.titans_config.hidden_dim is not None      # auto-sized from latent_dim
+    assert sys.hier_config.wmcahn_config.whiten_mode == "sherman_morrison"
+    assert sys.hier_config.wmcahn_config.whiten_rank is not None
+    assert sys.metadata["recommended_n_infer_steps"] == 15
+    json.dumps(sys.metadata)  # must be strictly JSON-serialisable
+
+    # Check depth-scaled n_infer_steps on deeper network (num_hidden=12 -> 18)
+    sys_deep = build_temporal_system(obs_dim=8, num_hidden=12, min_width=16, enable_wmcahn=False)
+    assert sys_deep.metadata["recommended_n_infer_steps"] == 18
+
+    # Run a few online steps, save complete hierarchy checkpoint, and restore
+    opt_state = p_opt.init(eqx.filter(sys.model, eqx.is_array))
+    model, hier = sys.model, sys.hier_state
+    rng = np.random.default_rng(9)
+    for t in range(5):
+        obs = {"obs": jnp.asarray(rng.normal(0.0, 0.5, (10,)).astype(np.float32))}
+        model, opt_state, hier, _ = sys.step_fn(
+            model, hier, obs, param_opt_state=opt_state, key=jr.PRNGKey(t),
+        )
+
+    ckpt_dir = save_hierarchy_checkpoint(
+        model, hier, sys.latent_nodes, sys.hier_config,
+        path=tmp_path / "full_hier_ckpt",
+        metadata={**sys.metadata, "run_tag": "unit_test"},
+        opt_state=opt_state,
+    )
+
+    # 1. Restores cleanly via load_hierarchy_checkpoint
+    loaded = load_hierarchy_checkpoint(ckpt_dir, optim=p_opt)
+    assert loaded.latent_nodes == sys.latent_nodes
+    assert loaded.hier_config == sys.hier_config
+    assert loaded.metadata["run_tag"] == "unit_test"
+    assert loaded.metadata["recommended_n_infer_steps"] == 15
+    assert jnp.allclose(loaded.hier_state.titans.blocks[0].w2, hier.titans.blocks[0].w2)
+    assert jnp.allclose(loaded.hier_state.wmcahn.keys, hier.wmcahn.keys)
+    assert jnp.array_equal(loaded.hier_state.wmcahn.valid, hier.wmcahn.valid)
+    assert loaded.opt_state is not None
+
+    # 2. Same checkpoint directory remains 100% readable by plain GraphModel.load_checkpoint!
+    plain = GraphModel.load_checkpoint(ckpt_dir, optim=p_opt)
+    assert plain.model.config == model.config
+    assert plain.metadata["run_tag"] == "unit_test"
+

@@ -446,8 +446,8 @@ def test_surprise_gated_keyframe_writes_saves_slots():
     step_all = make_sequence_memory_step(a_opt, latent_nodes, cfg_all, n_infer_steps=8)
     step_gated = make_sequence_memory_step(a_opt, latent_nodes, cfg_gated, n_infer_steps=8)
 
-    # Stream: 12 predictable repetitions of symbol 0, then a sudden jump to symbol 5, then 10 more symbol 0s
-    frames = [alphabet[0]] * 12 + [alphabet[5]] + [alphabet[0]] * 10
+    # Stream: 25 predictable repetitions of symbol 0, then a sudden jump to symbol 5, then 15 more symbol 0s
+    frames = [alphabet[0]] * 25 + [alphabet[5]] + [alphabet[0]] * 15
     st_a = GraphModel.zero_activities(model.config)
     st_g = st_a
     jump_wrote = False
@@ -455,7 +455,7 @@ def test_surprise_gated_keyframe_writes_saves_slots():
         obs = {"obs": jnp.asarray(fr)}
         _, _, m_all, st_a, _ = step_all(model, m_all, st_a, obs, has_prev=jnp.asarray(t > 0))
         _, _, m_gated, st_g, info_g = step_gated(model, m_gated, st_g, obs, has_prev=jnp.asarray(t > 0))
-        if t == 12:
+        if t == 25:
             jump_wrote = bool(info_g["wrote_slot"])
 
     assert jump_wrote  # sudden jump must trigger a keyframe write

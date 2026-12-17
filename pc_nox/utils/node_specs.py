@@ -263,6 +263,122 @@ def set_log_spaced_alphas(
     return tuple(out)
 
 
+def _resolve_alpha_bound(
+    alpha_val: Optional[float],
+    max_delay: Optional[float],
+    default_alpha: float,
+    label_alpha: str,
+    label_delay: str,
+) -> float:
+    """Resolve an `(alpha_min, max_delay)` pair into a validated float in `(0, 1]`."""
+    if alpha_val is not None and max_delay is not None:
+        raise ValueError(f"pass at most one of {label_alpha} and {label_delay}, not both")
+    if max_delay is not None:
+        if isinstance(max_delay, bool) or not isinstance(max_delay, (int, float)) or not math.isfinite(max_delay) or max_delay < 1.0:
+            raise ValueError(f"{label_delay} must be finite and >= 1.0, got {max_delay!r}")
+        return 1.0 / float(max_delay)
+    if alpha_val is not None:
+        if isinstance(alpha_val, bool) or not isinstance(alpha_val, (int, float)) or not math.isfinite(alpha_val):
+            raise ValueError(f"{label_alpha} must be a finite float in (0, 1], got {alpha_val!r}")
+        return float(alpha_val)
+    return float(default_alpha)
+
+
+def set_hierarchical_log_spaced_alphas(
+    specs: Sequence[NodeSpec],
+    names: Sequence[str],
+    *,
+    alpha_min_top: Optional[float] = None,
+    alpha_min_bottom: Optional[float] = None,
+    alpha_max: float = 1.0,
+    max_delay_top: Optional[float] = None,
+    max_delay_bottom: Optional[float] = None,
+    fast_bottom_layers: int = 0,
+) -> Tuple[NodeSpec, ...]:
+    """Assign progressively longer per-unit log-spaced timescales moving UP a chain.
+
+    Leaves the last `fast_bottom_layers` nodes in `names` (closest to the
+    observation) non-leaky (`alpha=None`), and assigns every remaining upper node
+    a fixed per-unit log-spaced `alpha` vector in `[alpha_min_l, alpha_max]`,
+    where `alpha_min_l` itself progresses geometrically from `alpha_min_top`
+    (most leaky / longest memory at `names[0]`) to `alpha_min_bottom` (least
+    leaky / shortest memory at the lowest leaky node).
+
+    Args:
+        specs: Sequence of `NodeSpec`s.
+        names: Ordered node names from TOP (highest/slowest, e.g. `"core"`) to
+            BOTTOM (lowest temporal hidden layer, just above `"obs"`).
+        alpha_min_top: Slowest leak rate at the top layer (`names[0]`). Defaults
+            to `0.05` if `max_delay_top` is None. Mutually exclusive with
+            `max_delay_top`.
+        alpha_min_bottom: Slowest leak rate at the lowest leaky layer. Defaults
+            to `min(alpha_max, max(0.5, alpha_min_top))` if `max_delay_bottom`
+            is None. Mutually exclusive with `max_delay_bottom`.
+        alpha_max: Fastest leak rate within every leaky layer (default `1.0`).
+        max_delay_top: Optional target delay horizon at the top layer
+            (`alpha_min_top = 1.0 / max_delay_top`).
+        max_delay_bottom: Optional target delay horizon at the lowest leaky layer
+            (`alpha_min_bottom = 1.0 / max_delay_bottom`).
+        fast_bottom_layers: Number of layers at the bottom of `names` kept
+            completely non-leaky (`alpha=None`). Must be in `[0, len(names)]`.
+
+    Returns:
+        Updated tuple of `NodeSpec`s.
+
+    Raises:
+        KeyError: If any name in `names` is not in `specs`.
+        ValueError: If bounds, `fast_bottom_layers`, or selected node shapes
+            are invalid.
+    """
+    chain = list(names)
+    if isinstance(fast_bottom_layers, bool) or not isinstance(fast_bottom_layers, int):
+        raise ValueError(f"fast_bottom_layers must be an int, got {fast_bottom_layers!r}")
+    if not (0 <= fast_bottom_layers <= len(chain)):
+        raise ValueError(f"fast_bottom_layers must be in [0, {len(chain)}], got {fast_bottom_layers}")
+
+    a_max = float(alpha_max)
+    a_top = _resolve_alpha_bound(alpha_min_top, max_delay_top, 0.05, "alpha_min_top", "max_delay_top")
+    default_bottom = min(a_max, max(0.5, a_top))
+    a_bot = _resolve_alpha_bound(alpha_min_bottom, max_delay_bottom, default_bottom, "alpha_min_bottom", "max_delay_bottom")
+
+    if not (0.0 < a_top <= a_bot <= a_max <= 1.0):
+        raise ValueError(
+            "bounds must satisfy 0 < alpha_min_top <= alpha_min_bottom <= alpha_max <= 1.0, "
+            f"got alpha_min_top={a_top!r}, alpha_min_bottom={a_bot!r}, alpha_max={a_max!r}"
+        )
+
+    by_name = {s.name: s for s in specs}
+    missing = [n for n in chain if n not in by_name]
+    if missing:
+        raise KeyError(f"names not in specs: {missing}")
+
+    leaky_names = chain[: len(chain) - fast_bottom_layers]
+    fast_names = set(chain[len(chain) - fast_bottom_layers :])
+
+    if len(leaky_names) == 0:
+        per_layer_min = {}
+    elif len(leaky_names) == 1:
+        per_layer_min = {leaky_names[0]: a_top}
+    else:
+        layer_mins = log_spaced_alphas(len(leaky_names), alpha_min=a_top, alpha_max=a_bot)
+        per_layer_min = dict(zip(leaky_names, layer_mins))
+
+    out = []
+    for s in specs:
+        if s.name in fast_names:
+            out.append(replace(s, alpha=None))
+        elif s.name in per_layer_min:
+            if s.clamped:
+                raise ValueError(f"cannot set log-spaced alpha on clamped node {s.name!r}")
+            if len(s.shape) != 1:
+                raise ValueError(f"per-unit log-spaced alpha requires 1-D shape on node {s.name!r}, got {s.shape}")
+            vec = log_spaced_alphas(s.shape[0], alpha_min=per_layer_min[s.name], alpha_max=a_max)
+            out.append(replace(s, alpha=vec))
+        else:
+            out.append(s)
+    return tuple(out)
+
+
 def _split_source(src: str) -> Tuple[str, str]:
     name, _, path = src.partition(":")
     path = path or "td"
@@ -641,9 +757,12 @@ def make_tpch_specs(
     control_alpha: Optional[Union[float, Sequence[float], str]] = None,
     hidden_alphas: Optional[Sequence[Optional[Union[float, Sequence[float], str]]]] = None,
     leaky_top_layers: Optional[int] = None,
+    fast_bottom_layers: Optional[int] = None,
     alpha_min: Optional[float] = None,
+    alpha_min_bottom: Optional[float] = None,
     alpha_max: float = 1.0,
     max_delay: Optional[float] = None,
+    max_delay_bottom: Optional[float] = None,
 ) -> Tuple[NodeSpec, ...]:
     """Builds a one-tail tPC-H network: a control core, a chain of hidden nodes, and a clamped observation node.
 
@@ -699,21 +818,32 @@ def make_tpch_specs(
             `h0` ... `h{num_hidden-1}`). Each entry may be `None` (fast, non-leaky),
             scalar float, per-unit sequence, or `"log_spaced"`. Keyword-only;
             mutually exclusive with `alpha` and `leaky_top_layers`.
-        leaky_top_layers: Stage 1 hierarchical-separation shorthand: number of
-            layers from the top of the hierarchy (`core`, then `h0`, `h1`, ...)
-            that are leaky, leaving all lower hidden layers fast (`alpha=None`).
-            For example, `leaky_top_layers=1` makes only `core` leaky;
-            `leaky_top_layers=2` makes `core` and `h0` leaky. When `alpha=None`
-            (default), the leaky top layers receive fixed per-unit `"log_spaced"`
-            alphas spanning `[alpha_min, alpha_max]` (or `[1 / max_delay, alpha_max]`);
-            pass a scalar `alpha=` to use a uniform scalar leak on those top layers
-            instead. Keyword-only; mutually exclusive with `control_alpha` /
+        leaky_top_layers: Hierarchical-separation shorthand: number of layers from
+            the top (`core`, then `h0`, `h1`, ...) that share one leaky setting,
+            leaving all lower hidden layers fast (`alpha=None`). Keyword-only;
+            mutually exclusive with `fast_bottom_layers`, `control_alpha`, and
             `hidden_alphas`.
-        alpha_min: Minimum (slowest) leak rate for `"log_spaced"` layers; defaults
-            to `0.05` when `max_delay` is None. Mutually exclusive with `max_delay`.
+        fast_bottom_layers: Hierarchical timescale-gradient shorthand: keeps the
+            lowest `fast_bottom_layers` hidden layers (right above `obs`)
+            non-leaky (`alpha=None`), and gives every layer above them a fixed
+            per-unit log-spaced `alpha` vector whose minimum leak rate ramps
+            geometrically from `alpha_min` / `1 / max_delay` at `core` (most
+            leaky / longest memory) to `alpha_min_bottom` / `1 / max_delay_bottom`
+            (default `0.5`, i.e. delay 2) at the lowest leaky layer. Keyword-only;
+            mutually exclusive with `leaky_top_layers`, `alpha`, `control_alpha`,
+            and `hidden_alphas`.
+        alpha_min: Minimum (slowest) leak rate for `"log_spaced"` layers (and for
+            `core` when `fast_bottom_layers` is set); defaults to `0.05` when
+            `max_delay` is None. Mutually exclusive with `max_delay`.
+        alpha_min_bottom: Minimum leak rate for the lowest leaky layer when
+            `fast_bottom_layers` is set. Mutually exclusive with `max_delay_bottom`.
         alpha_max: Maximum (fastest) leak rate for `"log_spaced"` layers (default `1.0`).
-        max_delay: Target delay horizon $T_{\\max} \\ge 1$ for `"log_spaced"` layers,
-            setting `alpha_min = 1.0 / max_delay`. Mutually exclusive with `alpha_min`.
+        max_delay: Target delay horizon $T_{\\max} \\ge 1$ for `"log_spaced"` layers
+            (and for `core` when `fast_bottom_layers` is set), setting
+            `alpha_min = 1.0 / max_delay`. Mutually exclusive with `alpha_min`.
+        max_delay_bottom: Target delay horizon at the lowest leaky layer when
+            `fast_bottom_layers` is set (`alpha_min_bottom = 1.0 / max_delay_bottom`).
+            Mutually exclusive with `alpha_min_bottom`.
         obs_energy: Registry name of the energy that scores `obs` against the data: "pc" (squared error) or "ce"
             (cross-entropy, treating the prediction as logits; for classification). None inherits the model-wide
             default. If highways are used, `obs` must have a plain energy ("pc" or "ce"): the "meta" energies
@@ -788,6 +918,12 @@ def make_tpch_specs(
     """
     if num_hidden < 1:
         raise ValueError("num_hidden must be >= 1")
+    if fast_bottom_layers is not None and (
+        leaky_top_layers is not None or alpha is not None or control_alpha is not None or hidden_alphas is not None
+    ):
+        raise ValueError(
+            "cannot combine fast_bottom_layers with leaky_top_layers, alpha, control_alpha, or hidden_alphas"
+        )
     if leaky_top_layers is not None and (control_alpha is not None or hidden_alphas is not None):
         raise ValueError("cannot combine leaky_top_layers with control_alpha or hidden_alphas")
     if alpha is not None and (control_alpha is not None or hidden_alphas is not None):
@@ -796,7 +932,9 @@ def make_tpch_specs(
     widths = layer_widths(min_width, obs_dim, num_hidden + 2, width_profile, min_width=min_width)
     temporal_widths = widths[:-1]  # core followed by h0..h{num_hidden-1}
 
-    if leaky_top_layers is not None:
+    if fast_bottom_layers is not None:
+        resolved_alphas = [None] * len(temporal_widths)
+    elif leaky_top_layers is not None:
         if isinstance(leaky_top_layers, bool) or not isinstance(leaky_top_layers, int):
             raise ValueError(f"leaky_top_layers must be an int, got {leaky_top_layers!r}")
         if not (0 <= leaky_top_layers <= len(temporal_widths)):
@@ -805,6 +943,10 @@ def make_tpch_specs(
             )
         top_spec = "log_spaced" if alpha is None else alpha
         raw_alphas = [top_spec if i < leaky_top_layers else None for i in range(len(temporal_widths))]
+        resolved_alphas = [
+            _resolve_layer_alpha(a, w, alpha_min=alpha_min, alpha_max=alpha_max, max_delay=max_delay)
+            for a, w in zip(raw_alphas, temporal_widths)
+        ]
     elif control_alpha is not None or hidden_alphas is not None:
         if hidden_alphas is not None:
             h_list = list(hidden_alphas)
@@ -815,13 +957,16 @@ def make_tpch_specs(
         else:
             h_list = [None] * num_hidden
         raw_alphas = [control_alpha] + h_list
+        resolved_alphas = [
+            _resolve_layer_alpha(a, w, alpha_min=alpha_min, alpha_max=alpha_max, max_delay=max_delay)
+            for a, w in zip(raw_alphas, temporal_widths)
+        ]
     else:
         raw_alphas = [alpha] * len(temporal_widths)
-
-    resolved_alphas = [
-        _resolve_layer_alpha(a, w, alpha_min=alpha_min, alpha_max=alpha_max, max_delay=max_delay)
-        for a, w in zip(raw_alphas, temporal_widths)
-    ]
+        resolved_alphas = [
+            _resolve_layer_alpha(a, w, alpha_min=alpha_min, alpha_max=alpha_max, max_delay=max_delay)
+            for a, w in zip(raw_alphas, temporal_widths)
+        ]
 
     shared = dict(td_act_fn=td_act_fn, bu_act_fn=bu_act_fn, bidirectional=bidirectional)
     core = make_chain("tpch_control", widths[:1], "core", alpha=resolved_alphas[0], **shared)
@@ -835,9 +980,21 @@ def make_tpch_specs(
         parent_name = name
     hidden = Chain(tuple(hidden_specs))
     obs = make_chain("tpch_obs", widths[-1:], "obs", parent=hidden.last, clamped=True, energy=obs_energy)
+    base_specs = core.specs + hidden.specs + obs.specs
+    if fast_bottom_layers is not None:
+        base_specs = set_hierarchical_log_spaced_alphas(
+            base_specs,
+            core.names + hidden.names,
+            alpha_min_top=alpha_min,
+            alpha_min_bottom=alpha_min_bottom,
+            alpha_max=alpha_max,
+            max_delay_top=max_delay,
+            max_delay_bottom=max_delay_bottom,
+            fast_bottom_layers=fast_bottom_layers,
+        )
     skip_kwargs = dict(every=skip_every, via=skip_via, bu_via=bu_skip_via, mode=skip_mode, bu_mode=bu_skip_mode,
                        aux_wiring=aux_wiring, placement=skip_placement, bu_placement=bu_skip_placement)
-    return _apply_features(core.specs + hidden.specs + obs.specs, hidden.names, hidden.names, obs.last,
+    return _apply_features(base_specs, hidden.names, hidden.names, obs.last,
                            highway_every, highway_offset, skip_span, skip_kwargs)
 
 

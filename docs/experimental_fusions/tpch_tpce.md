@@ -74,8 +74,7 @@ from pc_nox.models.graph import GraphModel
 from pc_nox.models.graph.runners import make_train_run_traced
 from pc_nox.utils.node_specs import make_tpch_config
 
-# Stage 1: fixed log-spaced per-unit alpha on `core`, fast non-leaky hidden layers (`alpha=None`),
-# and `trace_mode="accumulate"` selected automatically.
+# Option A: Leaky top layers only (`core` gets log-spaced per-unit alpha; all lower hidden layers `alpha=None`)
 cfg = make_tpch_config(
     obs_dim=16,
     num_hidden=3,
@@ -83,6 +82,17 @@ cfg = make_tpch_config(
     leaky_top_layers=1,   # use 2 to also make the highest hidden layer `h0` multi-timescale
     max_delay=20,         # alpha_i log-spaced in [0.05, 1.0]
     input_size=4,
+)
+
+# Option B: Hierarchical timescale ramp (lowest `fast_bottom_layers` hidden layer(s) stay `alpha=None`;
+# every layer above ramps maximum leakiness geometrically from `max_delay_bottom` up to `max_delay` at `core`)
+cfg_ramp = make_tpch_config(
+    obs_dim=16,
+    num_hidden=6,
+    min_width=16,
+    fast_bottom_layers=1, # `h5` (+ `obs`) non-leaky; `h4`..`core` ramp from delay 2 up to delay 30
+    max_delay=30,
+    max_delay_bottom=2,
 )
 
 model = GraphModel(cfg, key=jr.PRNGKey(0))

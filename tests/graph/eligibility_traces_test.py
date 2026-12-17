@@ -33,6 +33,7 @@ from pc_nox.models.tpch.model import TpchModel
 from pc_nox.utils.node_specs import (
     make_tpch_config,
     make_tpch_specs,
+    set_hierarchical_log_spaced_alphas,
     set_log_spaced_alphas,
 )
 
@@ -706,6 +707,53 @@ def test_stage1_spec_builders_and_set_log_spaced_alphas():
         make_tpch_specs(obs_dim=8, num_hidden=2, leaky_top_layers=4)
     with pytest.raises(ValueError, match="hidden_alphas"):
         make_tpch_specs(obs_dim=8, num_hidden=2, hidden_alphas=(0.5,))
+
+
+def test_hierarchical_log_spaced_alphas_ramp_from_fast_bottom_to_slow_top():
+    # fast_bottom_layers=1 -> h3 (+ obs) stay alpha=None; h2..core ramp alpha_min geometrically from 0.5 up to 1/30
+    cfg = make_tpch_config(
+        obs_dim=8, num_hidden=4, min_width=6,
+        fast_bottom_layers=1, max_delay=30, max_delay_bottom=2,
+    )
+    assert cfg.trace_mode == "accumulate"
+    assert cfg.spec("h3").alpha is None
+    assert cfg.spec("obs").alpha is None
+
+    leaky_order = ("core", "h0", "h1", "h2")
+    layer_mins = [min(cfg.spec(n).alpha) for n in leaky_order]
+    layer_maxs = [max(cfg.spec(n).alpha) for n in leaky_order]
+
+    # Top layer (`core`) is most leaky (smallest alpha_min = 1/30); lowest leaky (`h2`) has alpha_min = 0.5
+    assert layer_mins[0] == pytest.approx(1.0 / 30.0)
+    assert layer_mins[-1] == pytest.approx(0.5)
+    # Strictly increasing alpha_min moving top -> bottom (so maximum leakiness increases moving bottom -> top)
+    assert all(layer_mins[i] < layer_mins[i + 1] for i in range(len(layer_mins) - 1))
+    # Geometric spacing across layers
+    ratios = [layer_mins[i + 1] / layer_mins[i] for i in range(len(layer_mins) - 1)]
+    assert all(r == pytest.approx(ratios[0], rel=1e-6) for r in ratios)
+    # Every leaky layer still spans up to alpha_max = 1.0 and matches its own width
+    assert all(mx == pytest.approx(1.0) for mx in layer_maxs)
+    assert all(len(cfg.spec(n).alpha) == cfg.spec(n).shape[0] for n in leaky_order)
+
+    # Builds and runs traced forward/grad cleanly
+    m = GraphModel(cfg, key=KEY)
+    e = m.zero_eligibility_state()
+    assert set(e.keys()) == set(leaky_order)
+
+    # Direct transform on custom specs + validation errors
+    base = make_tpch_specs(obs_dim=8, num_hidden=2, min_width=6)
+    ramped = set_hierarchical_log_spaced_alphas(
+        base, ("core", "h0", "h1"), max_delay_top=20, max_delay_bottom=2, fast_bottom_layers=1
+    )
+    by = {s.name: s for s in ramped}
+    assert by["core"].alpha[0] == pytest.approx(0.05) and by["h0"].alpha[0] == pytest.approx(0.5) and by["h1"].alpha is None
+
+    with pytest.raises(ValueError, match="cannot combine fast_bottom_layers"):
+        make_tpch_specs(obs_dim=8, num_hidden=2, fast_bottom_layers=1, leaky_top_layers=1)
+    with pytest.raises(ValueError, match="bounds must satisfy"):
+        set_hierarchical_log_spaced_alphas(base, ("core", "h0"), alpha_min_top=0.8, alpha_min_bottom=0.2)
+    with pytest.raises(ValueError, match="fast_bottom_layers"):
+        set_hierarchical_log_spaced_alphas(base, ("core", "h0"), fast_bottom_layers=5)
 
 
 def test_stage1_graph_config_and_checkpoint_round_trip(tmp_path):

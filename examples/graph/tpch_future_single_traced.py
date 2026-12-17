@@ -5,11 +5,12 @@ DELAYED FUTURE-PREDICTION objective (`make_future_train_step_traced`).
 Built cleanly with `pc_nox.utils.node_specs` (`make_tpch_specs`, `add_highways`,
 `make_config`), using:
 
-- Hierarchical timescale separation: the top `LEAKY_TOP_LAYERS` layers (`core`
-  and highest hidden layer `h0`) receive fixed, log-spaced per-unit leak rates
-  $\alpha_i \in [1 / T_{\max}, 1.0]$ (`max_delay=MAX_DELAY`), while lower
-  hidden layers (`h1 .. h{N-1}`) stay completely non-leaky (`alpha=None`) so
-  they act as fast, crisp feature extractors.
+- Hierarchical timescale gradient: the lowest hidden layer (`h21`, right above
+  `obs`) and `obs` stay completely non-leaky (`alpha=None`) as crisp sensory
+  feature extractors, while every layer above them (`h20` up to `core`) carries
+  fixed, per-unit log-spaced leak rates $\alpha_i \in [\alpha_{\min}^{(\ell)}, 1.0]$
+  whose maximum leakiness / timescale horizon increases progressively up the
+  hierarchy from `MAX_DELAY_BOTTOM` at `h20` to `MAX_DELAY_TOP` at `core`.
 - Accumulate-mode matrix eligibility traces (`trace_mode="accumulate"`),
   carried across frames alongside `states_prev` via `make_future_train_step_traced`.
 - `CrossingEnv` with `spawn_interval=23` (a longer silent gap between object
@@ -75,9 +76,13 @@ SAVE_SEPARATE = False
 # ---- Architecture (spec builder parameters) ---------------------------------------------
 NUM_HIDDEN = 22
 LAYER_WIDTH = OBS_WIDTH  # 32 units across core and hidden chain
-# Top layers get fixed log-spaced per-unit alpha_i in [1 / MAX_DELAY, 1.0]; lower layers stay fast (alpha=None).
-LEAKY_TOP_LAYERS = 2     # `core` + `h0`; set to 1 for `core` only
-MAX_DELAY = 30           # alpha_min = 1/30 ~= 0.033 (comfortably spans spawn_interval=23), alpha_max = 1.0
+# Lowest `FAST_BOTTOM_LAYERS` hidden layer(s) right above `obs` stay non-leaky (alpha=None).
+# Every layer above them (`h20` up to `core`) gets fixed log-spaced per-unit alpha_i in
+# [alpha_min_l, 1.0], where alpha_min_l ramps geometrically from 1/MAX_DELAY_BOTTOM at `h20`
+# (short memory) up to 1/MAX_DELAY_TOP at `core` (longest memory, spanning spawn_interval=23).
+FAST_BOTTOM_LAYERS = 1   # `h21` (+ `obs`) non-leaky; set to 2 to keep `h20` & `h21` non-leaky
+MAX_DELAY_TOP = 30       # `core`: alpha_i in [1/30 ~= 0.033, 1.0]
+MAX_DELAY_BOTTOM = 2     # lowest leaky layer (`h20`): alpha_i in [0.5, 1.0]
 HIGHWAY_EVERY = 4        # HEP checkpoints along the hidden chain (plus `core` below)
 SKIP_SPAN = 5            # Synchronised auxiliary skip blocks along the hidden chain
 
@@ -95,8 +100,9 @@ metadata = {
     "pc_loss_weight": PC_LOSS_WEIGHT,
     "future_loss_weight": FUTURE_LOSS_WEIGHT,
     "spawn_interval": SPAWN_INTERVAL,
-    "leaky_top_layers": LEAKY_TOP_LAYERS,
-    "max_delay": MAX_DELAY,
+    "fast_bottom_layers": FAST_BOTTOM_LAYERS,
+    "max_delay_top": MAX_DELAY_TOP,
+    "max_delay_bottom": MAX_DELAY_BOTTOM,
     "trace_mode": "accumulate",
     "ENV_WIDTH": ENV_WIDTH,
     "ENV_HEIGHT": ENV_HEIGHT,
@@ -110,8 +116,9 @@ def build_model(key) -> GraphModel:
         num_hidden=NUM_HIDDEN,
         min_width=LAYER_WIDTH,
         width_profile="linear",
-        leaky_top_layers=LEAKY_TOP_LAYERS,
-        max_delay=MAX_DELAY,
+        fast_bottom_layers=FAST_BOTTOM_LAYERS,
+        max_delay=MAX_DELAY_TOP,
+        max_delay_bottom=MAX_DELAY_BOTTOM,
         highway_every=HIGHWAY_EVERY,
         skip_span=SKIP_SPAN,
         skip_via="aux",
@@ -155,12 +162,22 @@ def main(n_train_iters: int = N_TRAIN_ITERS, do_replay: bool = True) -> None:
         for s in model.config.node_specs
         if isinstance(s.alpha, tuple)
     ]
+    fast_hidden = [
+        s.name for s in model.config.node_specs
+        if s.kind == "tpch_hidden" and s.alpha is None
+    ]
     print(
         f"Built GraphModel with {len(model.config.node_specs)} nodes "
-        f"(trace_mode={model.config.trace_mode!r}, spawn_interval={SPAWN_INTERVAL})"
+        f"({len(leaky_nodes)} leaky multi-timescale, {len(fast_hidden)} fast non-leaky hidden: {fast_hidden}; "
+        f"trace_mode={model.config.trace_mode!r}, spawn_interval={SPAWN_INTERVAL})"
     )
-    for name, a_min, a_max in leaky_nodes:
-        print(f"  leaky node {name!r}: fixed log-spaced per-unit alpha in [{a_min:.4f}, {a_max:.4f}]")
+    if leaky_nodes:
+        print(f"  top leaky    {leaky_nodes[0][0]!r}: alpha in [{leaky_nodes[0][1]:.4f}, {leaky_nodes[0][2]:.4f}]")
+        if len(leaky_nodes) > 2:
+            mid = leaky_nodes[len(leaky_nodes) // 2]
+            print(f"  mid leaky    {mid[0]!r}: alpha in [{mid[1]:.4f}, {mid[2]:.4f}]")
+        if len(leaky_nodes) > 1:
+            print(f"  bottom leaky {leaky_nodes[-1][0]!r}: alpha in [{leaky_nodes[-1][1]:.4f}, {leaky_nodes[-1][2]:.4f}]")
 
     param_optim = optax.adamw(learning_rate=PARAM_LR)
     param_opt_state = param_optim.init(eqx.filter(model, eqx.is_array))

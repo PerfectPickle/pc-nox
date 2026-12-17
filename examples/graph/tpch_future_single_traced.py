@@ -5,12 +5,19 @@ DELAYED FUTURE-PREDICTION objective (`make_future_train_step_traced`).
 Built cleanly with `pc_nox.utils.node_specs` (`make_tpch_specs`, `add_highways`,
 `make_config`), using:
 
-- Hierarchical timescale gradient: the lowest hidden layer (`h21`, right above
-  `obs`) and `obs` stay completely non-leaky (`alpha=None`) as crisp sensory
-  feature extractors, while every layer above them (`h20` up to `core`) carries
-  fixed, per-unit log-spaced leak rates $\alpha_i \in [\alpha_{\min}^{(\ell)}, 1.0]$
+- Hierarchical timescale gradient: the lowest `FAST_BOTTOM_LAYERS` hidden layers
+  (`h20`, `h21`) and `obs` stay completely non-leaky (`alpha=None`) as crisp
+  sensory feature extractors, while every layer above them (`h19` up to `core`)
+  carries fixed, per-unit log-spaced leak rates $\alpha_i \in [\alpha_{\min}^{(\ell)}, 1.0]$
   whose maximum leakiness / timescale horizon increases progressively up the
-  hierarchy from `MAX_DELAY_BOTTOM` at `h20` to `MAX_DELAY_TOP` at `core`.
+  hierarchy from `MAX_DELAY_BOTTOM` at `h19` to `MAX_DELAY_TOP` at `core`.
+- Inner synchronised auxiliary skips (`skip_placement="inner"`) so skip inputs
+  enter inside the leaky blend rather than accumulating $1/\alpha$ outside it.
+- Recurrent orthogonality regularisation (`orthogonal_penalty=0.05`,
+  `orthogonal_scope="rec"`) so unforced recurrent dynamics can sustain a
+  lossless 23-step phase trajectory across the 15-frame black gap instead of
+  contracting to zero, paired with bounded `tanh` and no RMS activity norm
+  (which otherwise erases decay amplitudes during blank frames).
 - Accumulate-mode matrix eligibility traces (`trace_mode="accumulate"`),
   carried across frames alongside `states_prev` via `make_future_train_step_traced`.
 - `CrossingEnv` with `spawn_interval=23` (a longer silent gap between object
@@ -54,7 +61,7 @@ OBS_WIDTH = ENV_WIDTH * ENV_HEIGHT * ENV_COLOUR_CHANNELS
 SPAWN_INTERVAL = 23
 
 # ---- Training schedule ------------------------------------------------------------------
-NUM_INFERENCE_STEPS = 20
+NUM_INFERENCE_STEPS = 30
 N_TRAIN_ITERS = 8000
 CHECKPOINT_INTERVAL = 1000
 RECORD_ENERGIES = True
@@ -77,14 +84,17 @@ SAVE_SEPARATE = False
 NUM_HIDDEN = 22
 LAYER_WIDTH = OBS_WIDTH  # 32 units across core and hidden chain
 # Lowest `FAST_BOTTOM_LAYERS` hidden layer(s) right above `obs` stay non-leaky (alpha=None).
-# Every layer above them (`h20` up to `core`) gets fixed log-spaced per-unit alpha_i in
-# [alpha_min_l, 1.0], where alpha_min_l ramps geometrically from 1/MAX_DELAY_BOTTOM at `h20`
-# (short memory) up to 1/MAX_DELAY_TOP at `core` (longest memory, spanning spawn_interval=23).
-FAST_BOTTOM_LAYERS = 1   # `h21` (+ `obs`) non-leaky; set to 2 to keep `h20` & `h21` non-leaky
+# Every layer above them (`h19` up to `core`) gets fixed log-spaced per-unit alpha_i in
+# [alpha_min_l, 1.0], where alpha_min_l ramps geometrically from 1/MAX_DELAY_BOTTOM at `h19`
+# up to 1/MAX_DELAY_TOP at `core` (spanning spawn_interval=23).
+FAST_BOTTOM_LAYERS = 2   # `h20`, `h21` (+ `obs`) non-leaky; configurable in [0, NUM_HIDDEN + 1]
 MAX_DELAY_TOP = 30       # `core`: alpha_i in [1/30 ~= 0.033, 1.0]
-MAX_DELAY_BOTTOM = 2     # lowest leaky layer (`h20`): alpha_i in [0.5, 1.0]
+MAX_DELAY_BOTTOM = 4     # lowest leaky layer (`h19`): alpha_i in [0.25, 1.0]
 HIGHWAY_EVERY = 4        # HEP checkpoints along the hidden chain (plus `core` below)
 SKIP_SPAN = 5            # Synchronised auxiliary skip blocks along the hidden chain
+SKIP_PLACEMENT = "inner" # Inner skips enter inside pre_td (avoids 1/alpha blowup on leaky nodes)
+ORTHOGONAL_PENALTY = 0.05
+ORTHOGONAL_SCOPE = "rec"
 
 # ---- Optimisers -------------------------------------------------------------------------
 PARAM_OPTIM_NAME = "adamw"
@@ -103,6 +113,11 @@ metadata = {
     "fast_bottom_layers": FAST_BOTTOM_LAYERS,
     "max_delay_top": MAX_DELAY_TOP,
     "max_delay_bottom": MAX_DELAY_BOTTOM,
+    "skip_placement": SKIP_PLACEMENT,
+    "orthogonal_penalty": ORTHOGONAL_PENALTY,
+    "orthogonal_scope": ORTHOGONAL_SCOPE,
+    "td_act_fn": "tanh",
+    "activity_norm": "none",
     "trace_mode": "accumulate",
     "ENV_WIDTH": ENV_WIDTH,
     "ENV_HEIGHT": ENV_HEIGHT,
@@ -122,22 +137,23 @@ def build_model(key) -> GraphModel:
         highway_every=HIGHWAY_EVERY,
         skip_span=SKIP_SPAN,
         skip_via="aux",
+        skip_placement=SKIP_PLACEMENT,
     )
     # Connect the top `core` node to `obs`'s top-down error highway as well
     specs = add_highways(specs, ("core",), sources="obs")
 
     config = make_config(
         specs,
-        activity_norm="rms",
-        activity_norm_inputs=("parents_curr", "parents_prev", "own_prev", "children_curr"),
-        activity_norm_mode="per_source",
+        activity_norm="none",
         highway_alpha=0.1,
         bidirectional=False,
         td_precision=1.0,
         bu_precision=0.001,
         energy="pc",
-        td_act_fn="silu",
-        bu_act_fn="silu",
+        td_act_fn="tanh",
+        bu_act_fn="tanh",
+        orthogonal_penalty=ORTHOGONAL_PENALTY,
+        orthogonal_scope=ORTHOGONAL_SCOPE,
         trace_mode="accumulate",
     )
     return GraphModel(config, key=key)

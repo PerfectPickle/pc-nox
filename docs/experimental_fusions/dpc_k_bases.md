@@ -77,3 +77,8 @@ cfg = make_config(
 )
 model = GraphModel(cfg, key=jr.PRNGKey(0))
 ```
+
+## Practical Assessment
+
+- **Standalone vs. Orthogonal DPC:** For unconditioned sequence modelling (`mod_source="parents_curr"`), standalone $K$-basis modulation is strictly outperformed by an [Orthogonal DPC Modulator](orthogonal_dpc.md) (`0.0353` vs `0.0394` steady MSE, plus better noise robustness and zero-shot compositionality).
+- **Where standalone `add_k_bases` still shines:** **Action/control-conditioned world models** (`mod_source="control_input"`), where an external action or ego-motion vector $u_t \in \mathbb{R}^{d_u}$ multiplicatively switches transition dynamics (`0.0520` vs `0.0629` additive `control_input`, and `sw+2`: `0.0510` vs `0.0805`). See the [Architecture Selection Guide](../architecture_selection_guide.md).

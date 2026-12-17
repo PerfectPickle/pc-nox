@@ -105,3 +105,8 @@ model, opt_state, mem, tracker, surp, states, info = step(
     model, mem, tracker, surp, states, {"obs": frame_t}, param_opt_state=opt_state,
 )
 ```
+
+## Practical Assessment
+
+- **Situational, not a blind default:** Use `episodic.py` when an agent repeatedly revisits recognisable contexts/landmarks and benefits from instant regime restoration or offline generative sleep-replay (`consolidate_replay`).
+- **Trade-offs:** Requires careful threshold tuning (`similarity_threshold`, `write_gate_threshold`, `recall_on_surprise_only=True`) and runs a counterfactual unassisted `settle_scan` per online step for strict reconsolidation verification (~2× settling cost). For general **1-shot arbitrary or aliased sequence memory**, prefer [Whitened-MCAHN](whitened_sequence_memory.md). See the [Architecture Selection Guide](../architecture_selection_guide.md).

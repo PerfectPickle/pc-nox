@@ -277,8 +277,11 @@ def test_orthogonal_dpc_full_compatibility_and_checkpoint(tmp_path):
     y_fut = rollout_forecast(m, sp, None, horizon=4)["obs"]
     assert y_fut.shape == (6,) and jnp.all(jnp.isfinite(y_fut))
 
-    # Diffrax continuous settling
-    s_ode = m.settle_diffrax(sp, {"obs": jr.normal(jr.PRNGKey(12), (6,))}, max_t1=1.5, n_save=4)
+    # Diffrax continuous settling (passing modulator_gates avoids missing-gate warning)
+    s_ode = m.settle_diffrax(
+        sp, {"obs": jr.normal(jr.PRNGKey(12), (6,))},
+        max_t1=1.5, n_save=4, modulator_gates={"mod": jnp.asarray(0.5)},
+    )
     assert all(jnp.all(jnp.isfinite(v)) for v in s_ode.values())
 
     # Checkpoint roundtrip
@@ -289,3 +292,34 @@ def test_orthogonal_dpc_full_compatibility_and_checkpoint(tmp_path):
     s2 = m_loaded.init_activities(sp, None, {"obs": jnp.ones((6,))})
     for k in s1:
         assert allclose(s1[k], s2[k], atol=1e-6)
+
+
+def test_adaptive_modulator_warns_when_gates_omitted():
+    import warnings
+
+    # 1. Adaptive modulator without modulator_gates emits actionable UserWarning
+    specs_ad = make_tpch_specs(obs_dim=4, num_hidden=1, min_width=6)
+    specs_ad = add_dpc_modulator(specs_ad, "h", name="mod", dim=4, num_bases=2, dynamics_mode="adaptive")
+    m_ad = GraphModel(make_config(specs_ad, td_act_fn="tanh"), key=KEY)
+    sp = GraphModel.zero_activities(m_ad.config)
+    obs = {"obs": jnp.ones((4,))}
+    a_opt = optax.sgd(0.1)
+
+    with pytest.warns(UserWarning, match="modulator_gates"):
+        m_ad.settle_scan(a_opt, sp, obs, n_steps=3)
+
+    # 2. Passing modulator_gates suppresses the warning cleanly
+    with warnings.catch_warnings(record=True) as rec:
+        warnings.simplefilter("always")
+        m_ad.settle_scan(a_opt, sp, obs, n_steps=3, modulator_gates={"mod": jnp.asarray(0.5)})
+    assert not [w for w in rec if issubclass(w.category, UserWarning) and "modulator_gates" in str(w.message)]
+
+    # 3. Sticky modulator does not warn when modulator_gates=None
+    specs_st = make_tpch_specs(obs_dim=4, num_hidden=1, min_width=6)
+    specs_st = add_dpc_modulator(specs_st, "h", name="mod", dim=4, num_bases=2, dynamics_mode="sticky")
+    m_st = GraphModel(make_config(specs_st, td_act_fn="tanh"), key=KEY)
+    sp_st = GraphModel.zero_activities(m_st.config)
+    with warnings.catch_warnings(record=True) as rec:
+        warnings.simplefilter("always")
+        m_st.settle_scan(a_opt, sp_st, obs, n_steps=3)
+    assert not [w for w in rec if issubclass(w.category, UserWarning) and "modulator_gates" in str(w.message)]

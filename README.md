@@ -5,7 +5,7 @@
 
 This library provides easy-to-use [Equinox](https://github.com/patrick-kidger/equinox) ([JAX](https://github.com/jax-ml/jax)) implementations of cutting-edge Predictive Coding (PC) architectures and experimental fusions, with an emphasis on deep, bidirectional, and temporal models. Development is centred around a unified, modular **`GraphModel`** built to support continual learning and agentic meta-architectures.
 
-See the [docs/](docs/README.md) directory for mathematical overviews, how-to guides, and [experimental fusions](docs/experimental_fusions/README.md).
+See the [docs/](docs/README.md) directory for mathematical overviews, the [Architecture Selection Guide](docs/architecture_selection_guide.md) (recommended defaults and feature combinations), and [experimental fusions](docs/experimental_fusions/README.md).
 
 ---
 

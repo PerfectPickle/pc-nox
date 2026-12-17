@@ -728,6 +728,42 @@ class GraphModel(eqx.Module, ModelBase):
 
         return activity_step
 
+    def _warn_missing_adaptive_gates(
+        self,
+        observation: Optional[Mapping[str, Array]],
+        modulator_gates: Optional[Mapping[str, Array]],
+        *,
+        stacklevel: int = 3,
+    ) -> None:
+        """Warn at trace/call time if an adaptive `DpcModulatorNode` settles on
+        observed data without `modulator_gates` (which would leave it locked at
+        `alpha_min`). Open-loop rollouts (`observation is None`) legitimately use
+        `gate=0` and do not warn."""
+        if observation is None or len(observation) == 0:
+            return
+        adaptive_nodes = [
+            s.name for s in self.config.node_specs
+            if self.nodes[s.name].supports_adaptive_gate
+        ]
+        if not adaptive_nodes:
+            return
+        if modulator_gates is None:
+            missing = adaptive_nodes
+        else:
+            missing = [n for n in adaptive_nodes if n not in modulator_gates]
+        if missing:
+            warnings.warn(
+                f"Adaptive DpcModulatorNode(s) {missing} received no `modulator_gates` "
+                f"during observed settling and will stay locked at `alpha_min` (gate=0). "
+                f"Use `pc_nox.models.graph.adaptive_dpc` runners "
+                f"(`make_train_run_adaptive`, `make_train_run_traced_adaptive`, "
+                f"`make_eval_run_adaptive`, or `compute_surprise_gates`), pass "
+                f"`modulator_gates={{name: gate}}` explicitly, or switch to "
+                f"`dynamics_mode='sticky'`.",
+                UserWarning,
+                stacklevel=stacklevel,
+            )
+
     def settle_scan(
         self,
         activity_optim: optax.GradientTransformation,
@@ -749,6 +785,7 @@ class GraphModel(eqx.Module, ModelBase):
         here ONCE from the initialisation states (the linearisation point
         $z^{(0)}$) and held constant for all `n_steps`. `states_init` lets a
         caller that already ran the init sweep pass it in to avoid repeating it."""
+        self._warn_missing_adaptive_gates(observation, modulator_gates, stacklevel=3)
         states_curr0 = states_init if states_init is not None else self.init_activities(
             states_prev, control_input, observation, init_direction, modulator_gates=modulator_gates)
         frozen = self.frozen_context(states_prev, states_curr0, observation, control_input)
@@ -766,10 +803,18 @@ class GraphModel(eqx.Module, ModelBase):
         )
         return states_curr, jax.vmap(layerwise)(states_hist)
 
-    def make_vector_field(self, states_prev: States, observation: Mapping[str, Array], control_input: Optional[Array] = None,
-                          frozen: Optional[Mapping[str, object]] = None):
+    def make_vector_field(
+        self,
+        states_prev: States,
+        observation: Mapping[str, Array],
+        control_input: Optional[Array] = None,
+        frozen: Optional[Mapping[str, object]] = None,
+        modulator_gates: Optional[Mapping[str, Array]] = None,
+    ):
         """The ODE vector field `ds/dt = -dE/ds` for one trajectory."""
-        energy, _ = self._energy_closures(states_prev, observation, control_input, frozen)
+        energy, _ = self._energy_closures(
+            states_prev, observation, control_input, frozen, modulator_gates=modulator_gates
+        )
 
         def vector_field(t, states_curr, args):
             return jax.tree_util.tree_map(jnp.negative, jax.grad(energy)(states_curr))
@@ -786,10 +831,15 @@ class GraphModel(eqx.Module, ModelBase):
         rtol: Optional[float] = None,
         atol: Optional[float] = None,
         frozen: Optional[Mapping[str, object]] = None,
+        modulator_gates: Optional[Mapping[str, Array]] = None,
     ) -> diffrax.Event:
         """Adapter over `ode_settling.make_steady_state_event`."""
-        vector_field = self.make_vector_field(states_prev, observation, control_input, frozen)
-        energy, _ = self._energy_closures(states_prev, observation, control_input, frozen)
+        vector_field = self.make_vector_field(
+            states_prev, observation, control_input, frozen, modulator_gates=modulator_gates
+        )
+        energy, _ = self._energy_closures(
+            states_prev, observation, control_input, frozen, modulator_gates=modulator_gates
+        )
         return ode_settling.make_steady_state_event(
             vector_field, tol=tol, criterion=criterion, rtol=rtol, atol=atol, energy_fn=energy)
 
@@ -809,14 +859,22 @@ class GraphModel(eqx.Module, ModelBase):
         steady_state_atol: Optional[float] = None,
         return_layerwise: bool = False,
         init_direction: Optional[str] = None,
+        modulator_gates: Optional[Mapping[str, Array]] = None,
     ) -> Union[States, Tuple[States, Array, Array]]:
         """Adapter over `ode_settling.settle_diffrax` (see its docstring for
         modes and returns)."""
-        states_init = self.init_activities(states_prev, control_input, observation, init_direction)
+        self._warn_missing_adaptive_gates(observation, modulator_gates, stacklevel=3)
+        states_init = self.init_activities(
+            states_prev, control_input, observation, init_direction, modulator_gates=modulator_gates
+        )
         frozen = self.frozen_context(states_prev, states_init, observation, control_input)   # Meta-PCN etc.; {} otherwise
-        energy, layerwise = self._energy_closures(states_prev, observation, control_input, frozen)
+        energy, layerwise = self._energy_closures(
+            states_prev, observation, control_input, frozen, modulator_gates=modulator_gates
+        )
         return ode_settling.settle_diffrax(
-            self.make_vector_field(states_prev, observation, control_input, frozen),
+            self.make_vector_field(
+                states_prev, observation, control_input, frozen, modulator_gates=modulator_gates
+            ),
             states_init,
             energy_fn=energy, layerwise_energy_fn=layerwise,
             max_t1=max_t1, dt0=dt0, n_save=n_save, solver=solver, stepsize_controller=stepsize_controller,

@@ -409,6 +409,7 @@ class GraphModel(eqx.Module, ModelBase):
         frozen: Optional[Mapping[str, object]] = None,
         highway_matrices: Optional[Mapping[Tuple[str, str], Array]] = None,
         modulator_gates: Optional[Mapping[str, Array]] = None,
+        external_priors: Optional[Mapping[str, Tuple[Array, Array]]] = None,
     ) -> List[Array]:
         """Each node's precision-weighted energy, in canonical order. This
         is the ONE place energy strategies are called. `frozen` is the
@@ -473,6 +474,11 @@ class GraphModel(eqx.Module, ModelBase):
                         # each inference step moves z by (alpha * V @ eps), i.e. Eq. 8.
                         hw = hw + jnp.vdot(z, highway_matrices[(spec.name, src, path)] @ source_errors[(src, path)].ravel())
                 node_e = node_e + self.config.highway_alpha * hw
+
+            # Optional external episodic / memory prior: 0.5 * precision * ||z - target||^2
+            if external_priors is not None and spec.name in external_priors and spec.name in states_curr:
+                prior_target, prior_prec = external_priors[spec.name]
+                node_e = node_e + 0.5 * prior_prec * jnp.sum((states_curr[spec.name] - prior_target) ** 2)
 
             energies.append(node_e)
         return energies
@@ -642,6 +648,7 @@ class GraphModel(eqx.Module, ModelBase):
         frozen: Optional[Mapping[str, object]] = None,
         highway_matrices: Optional[Mapping[Tuple[str, str], Array]] = None,
         modulator_gates: Optional[Mapping[str, Array]] = None,
+        external_priors: Optional[Mapping[str, Tuple[Array, Array]]] = None,
     ) -> Array:
         """Total free energy: every node's precision-weighted energy, plus
         weight and activity regularisation.
@@ -662,7 +669,7 @@ class GraphModel(eqx.Module, ModelBase):
             highway_matrices = self._highway_matrices()
         node_energies = jnp.stack(self._node_energies(
             states_prev, states_curr, observation, control_input, frozen, highway_matrices,
-            modulator_gates=modulator_gates,
+            modulator_gates=modulator_gates, external_priors=external_priors,
         ))
         activity = self._activity_reg_by_node(states_curr)
         if return_layerwise:
@@ -675,7 +682,10 @@ class GraphModel(eqx.Module, ModelBase):
     # Inference
     # ------------------------------------------------------------------ #
 
-    def _energy_closures(self, states_prev, observation, control_input, frozen=None, modulator_gates=None):
+    def _energy_closures(
+        self, states_prev, observation, control_input, frozen=None,
+        modulator_gates=None, external_priors=None,
+    ):
         """(energy(s), layerwise_energy(s)) closed over one trajectory, with
         the weight regularisation computed once and frozen, and the per-settle
         `frozen` context (if any) closed over so it is constant while the
@@ -684,10 +694,12 @@ class GraphModel(eqx.Module, ModelBase):
         highway_matrices = self._highway_matrices()
         energy = lambda s: self.energy_fn(
             states_prev, s, observation, control_input, weight_reg_total=weight_reg_total,
-            frozen=frozen, highway_matrices=highway_matrices, modulator_gates=modulator_gates)
+            frozen=frozen, highway_matrices=highway_matrices, modulator_gates=modulator_gates,
+            external_priors=external_priors)
         layerwise = lambda s: self.energy_fn(
             states_prev, s, observation, control_input, return_layerwise=True,
-            frozen=frozen, highway_matrices=highway_matrices, modulator_gates=modulator_gates)
+            frozen=frozen, highway_matrices=highway_matrices, modulator_gates=modulator_gates,
+            external_priors=external_priors)
         return energy, layerwise
 
     def make_activity_step(
@@ -698,10 +710,14 @@ class GraphModel(eqx.Module, ModelBase):
         control_input: Optional[Array] = None,
         frozen: Optional[Mapping[str, object]] = None,
         modulator_gates: Optional[Mapping[str, Array]] = None,
+        external_priors: Optional[Mapping[str, Tuple[Array, Array]]] = None,
     ):
         """A scan body running ONE inference update. carry:
         `(states_curr, activity_opt_state)`; output: `states_curr`."""
-        energy, _ = self._energy_closures(states_prev, observation, control_input, frozen, modulator_gates=modulator_gates)
+        energy, _ = self._energy_closures(
+            states_prev, observation, control_input, frozen,
+            modulator_gates=modulator_gates, external_priors=external_priors,
+        )
 
         def activity_step(carry, _):
             states_curr, opt_state = carry
@@ -723,6 +739,7 @@ class GraphModel(eqx.Module, ModelBase):
         init_direction: Optional[str] = None,
         states_init: Optional[States] = None,
         modulator_gates: Optional[Mapping[str, Array]] = None,
+        external_priors: Optional[Mapping[str, Tuple[Array, Array]]] = None,
     ):
         """Feedforward init, then `n_steps` of optax-driven relaxation as one
         `jax.lax.scan`. With `return_layerwise`, also returns the
@@ -737,11 +754,16 @@ class GraphModel(eqx.Module, ModelBase):
         frozen = self.frozen_context(states_prev, states_curr0, observation, control_input)
         opt_state0 = activity_optim.init(states_curr0)
         step = self.make_activity_step(
-            activity_optim, states_prev, observation, control_input, frozen, modulator_gates=modulator_gates)
+            activity_optim, states_prev, observation, control_input, frozen,
+            modulator_gates=modulator_gates, external_priors=external_priors,
+        )
         (states_curr, _), states_hist = jax.lax.scan(step, (states_curr0, opt_state0), xs=None, length=n_steps)
         if not return_layerwise:
             return states_curr
-        _, layerwise = self._energy_closures(states_prev, observation, control_input, frozen, modulator_gates=modulator_gates)
+        _, layerwise = self._energy_closures(
+            states_prev, observation, control_input, frozen,
+            modulator_gates=modulator_gates, external_priors=external_priors,
+        )
         return states_curr, jax.vmap(layerwise)(states_hist)
 
     def make_vector_field(self, states_prev: States, observation: Mapping[str, Array], control_input: Optional[Array] = None,

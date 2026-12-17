@@ -20,6 +20,7 @@ from .episodic import (
     write_episodic_memory,
 )
 from .whitened_sequence import (
+    BranchRecallResult,
     WhitenedSequenceMemoryConfig,
     WhitenedSequenceMemoryState,
     compute_whitening_stats,
@@ -27,13 +28,16 @@ from .whitened_sequence import (
     init_whitened_sequence_memory,
     make_sequence_memory_step,
     memorise_sequence_oneshot,
+    query_top_k_branches,
     query_whitened_sequence_memory,
     recall_arbitrary_sequence,
     reconsolidate_whitened_sequence_memory,
+    refresh_whitened_sequence_memory,
     write_whitened_sequence_memory,
 )
 
 __all__ = [
+    "BranchRecallResult",
     "EpisodicMemoryConfig",
     "EpisodicMemoryState",
     "RecallResult",
@@ -54,11 +58,13 @@ __all__ = [
     "memorise_sequence_oneshot",
     "pack_context",
     "query_episodic_memory",
+    "query_top_k_branches",
     "query_whitened_sequence_memory",
     "recall_arbitrary_sequence",
     "recall_sequence",
     "reconsolidate_episodic_memory",
     "reconsolidate_whitened_sequence_memory",
+    "refresh_whitened_sequence_memory",
     "unpack_context",
     "write_episodic_memory",
     "write_whitened_sequence_memory",

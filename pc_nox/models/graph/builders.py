@@ -44,6 +44,7 @@ from pc_nox.core.activations import ACT_FN_REGISTRY
 from .config import GraphModelConfig, NodeSpec
 from .nodes.base import NodeBase
 from .nodes.conv import PcnConvNode, CONV_OPTION_KEYS
+from .nodes.dpc import DpcModulatorNode, DPC_OPTION_KEYS
 from .nodes.input import InputNode
 from .nodes.modulation import MOD_OPTION_KEYS
 from .nodes.pcn import PcnNode
@@ -141,6 +142,7 @@ class BuildContext(NamedTuple):
     activity_norm: str
     activity_norm_inputs: Tuple[str, ...]
     key: PRNGKeyArray
+    modulator_parents_shape: Optional[Tuple[int, ...]] = None
 
 
 @dataclass(frozen=True)
@@ -225,6 +227,7 @@ def _build_tpch_control(ctx: BuildContext) -> NodeBase:
         activity_norm=ctx.activity_norm, activity_norm_inputs=ctx.activity_norm_inputs, key=ctx.key,
         skip_shape_td=ctx.skip_parents_shape,
         skip_shape_bu=ctx.skip_children_shape if bi else None,
+        modulator_size=ctx.modulator_parents_shape[0] if ctx.modulator_parents_shape else None,
         **_skip_kwargs(ctx),
         **_mod_kwargs(ctx),
     )
@@ -249,8 +252,36 @@ def _build_tpch_hidden(ctx: BuildContext) -> NodeBase:
         activity_norm=ctx.activity_norm, activity_norm_inputs=ctx.activity_norm_inputs, key=ctx.key,
         skip_shape_td=ctx.skip_parents_shape,
         skip_shape_bu=ctx.skip_children_shape if bi else None,
+        modulator_size=ctx.modulator_parents_shape[0] if ctx.modulator_parents_shape else None,
         **_skip_kwargs(ctx),
         **_mod_kwargs(ctx),
+    )
+
+
+@register_node("dpc_modulator", input_layout="flat")
+def _build_dpc_modulator(ctx: BuildContext) -> NodeBase:
+    s = ctx.spec
+    _no_options(s, SKIP_OPTION_KEYS | DPC_OPTION_KEYS)
+    _require(len(s.shape) == 1, s, f"shape must be 1-D, got {s.shape}")
+    _require(s.alpha is None, s, "dpc_modulator uses dynamics_mode / stickiness_alpha / alpha_min / alpha_max options, not NodeSpec.alpha")
+    bi = bool(s.bidirectional)
+    _require(not bi or ctx.child_shape is not None, s, "bidirectional=True but the node has no regular children")
+    dpc_opts = {k: v for k, v in s.opts.items() if k in DPC_OPTION_KEYS}
+    return DpcModulatorNode(
+        own_size=s.shape[0],
+        parent_size=ctx.parent_shape[0] if ctx.parent_shape else None,
+        child_size=ctx.child_shape[0] if bi else None,
+        input_size=ctx.input_size,
+        td_act_fn=ctx.td_act_fn,
+        bu_act_fn=ctx.bu_act_fn,
+        bidirectional=bi,
+        activity_norm=ctx.activity_norm,
+        activity_norm_inputs=ctx.activity_norm_inputs,
+        skip_shape_td=ctx.skip_parents_shape,
+        skip_shape_bu=ctx.skip_children_shape if bi else None,
+        key=ctx.key,
+        **_skip_kwargs(ctx),
+        **dpc_opts,
     )
 
 
@@ -388,11 +419,12 @@ class InputShapes(NamedTuple):
     skip_parents: Optional[Tuple[int, ...]]
     child: Optional[Tuple[int, ...]]
     skip_children: Optional[Tuple[int, ...]]
+    modulator_parents: Optional[Tuple[int, ...]] = None
 
 def input_shapes(config: GraphModelConfig, spec: NodeSpec) -> InputShapes:
     """Combined shapes (per the kind's layout) of a node's parents, skip parents,
-    children and skip children. The two child-side shapes only exist for
-    bidirectional nodes."""
+    children, skip children, and modulator parents. The two child-side shapes
+    only exist for bidirectional nodes."""
     layout = get_builder(spec.kind).input_layout
 
     def comb(names):                       # None if there are no such neighbours
@@ -404,6 +436,7 @@ def input_shapes(config: GraphModelConfig, spec: NodeSpec) -> InputShapes:
         skip_parents=comb(spec.skip_parents),
         child=comb(config.children()[spec.name]) if bi else None,
         skip_children=comb(spec.skip_children) if bi else None,
+        modulator_parents=comb(spec.modulator_parents),
     )
 
 
@@ -435,6 +468,7 @@ def build_nodes(config: GraphModelConfig, key: PRNGKeyArray) -> Dict[str, NodeBa
                 activity_norm=config.get(spec, "activity_norm"),
                 activity_norm_inputs=config.activity_norm_inputs,     # model-wide only, see below
                 key=node_key(key, spec.name),
+                modulator_parents_shape=shapes.modulator_parents,
             )
             nodes[spec.name] = builder.build(ctx)
         except ValueError as e:

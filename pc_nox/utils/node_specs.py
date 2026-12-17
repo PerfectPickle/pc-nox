@@ -429,6 +429,133 @@ def add_k_bases(
     return replace_specs(specs, where, options=opts)
 
 
+def add_dpc_modulator(
+    specs: Sequence[NodeSpec],
+    targets: Selector,
+    *,
+    name: str = "dpc_mod",
+    dim: int = 8,
+    num_bases: int = 4,
+    mod_mode: str = "low_rank",
+    mod_rank: int = 4,
+    mod_channels: Tuple[str, ...] = ("rec",),
+    mod_norm: Optional[str] = None,
+    mod_hidden: Optional[int] = None,
+    mod_temperature: float = 1.0,
+    dynamics_mode: str = "adaptive",
+    stickiness_alpha: float = 0.05,
+    alpha_min: float = 0.02,
+    alpha_max: float = 0.85,
+    min_precision_scale: float = 0.05,
+    use_recurrent: bool = False,
+    use_learned_prior: bool = False,
+    use_control_input: bool = False,
+    td_precision: Optional[float] = None,
+    activity_decay: Optional[float] = None,
+    parents: Tuple[str, ...] = (),
+) -> Tuple[NodeSpec, ...]:
+    """Attach an orthogonal `DpcModulatorNode` modulating the selected `targets`.
+
+    The modulator sits orthogonally (at level 0 when parentless) and connects to
+    every selected target through `NodeSpec.modulator_parents`, configuring the
+    target's modulation options (`num_bases`, `mod_mode`, `mod_source="modulator"`).
+
+    Args:
+        specs: Existing sequence of `NodeSpec`s.
+        targets: Selector of temporal node(s) to modulate (e.g. `["h0", "h1"]`
+            or `["core", "h0", "h1"]`).
+        name: Name for the new `dpc_modulator` node.
+        dim: Dimensionality $N_h$ of the modulator's regime/context vector.
+        num_bases: Number of transition bases $K$ on each modulated target.
+        mod_mode: `"low_rank"` (default), `"basis"`, or `"gain"`.
+        mod_rank: Factor rank $r$ when `mod_mode="low_rank"`.
+        mod_channels: Target channels to modulate (default `("rec",)`).
+        mod_norm: Hypernetwork output normalisation (`None` = mode default).
+        mod_hidden: Optional hypernetwork MLP hidden width (`None` = linear).
+        mod_temperature: Softmax temperature when `mod_norm="softmax"`.
+        dynamics_mode: `"adaptive"` (surprise-gated), `"sticky"`, or `"static"`.
+        stickiness_alpha: Fixed leak rate for `"sticky"` mode.
+        alpha_min, alpha_max, min_precision_scale: Bounds for `"adaptive"` mode.
+        use_recurrent: Whether the modulator learns a recurrent meta-transition.
+        use_learned_prior: Whether the modulator has a learned target prior.
+        use_control_input: Whether the modulator also reads `control_input`.
+        td_precision: Optional persistence/prior precision override on the modulator.
+        activity_decay: Optional activity regularisation on the modulator state.
+        parents: Optional regular parent(s) (e.g. a higher-level `dpc_modulator`).
+
+    Returns:
+        New tuple of `NodeSpec`s with the modulator prepended and targets wired.
+    """
+    specs = tuple(specs)
+    existing = {s.name for s in specs}
+    if name in existing:
+        raise ValueError(f"modulator node name {name!r} is already in use")
+    chosen = _select(specs, targets)
+    if not chosen:
+        raise ValueError("add_dpc_modulator selected no target nodes")
+
+    mod_opts = {
+        "dynamics_mode": dynamics_mode,
+        "stickiness_alpha": float(stickiness_alpha),
+        "alpha_min": float(alpha_min),
+        "alpha_max": float(alpha_max),
+        "min_precision_scale": float(min_precision_scale),
+        "use_recurrent": bool(use_recurrent),
+        "use_learned_prior": bool(use_learned_prior),
+        "use_control_input": bool(use_control_input),
+    }
+    mod_spec = NodeSpec(
+        name=name,
+        kind="dpc_modulator",
+        shape=int(dim),
+        parents=tuple(parents),
+        bidirectional=False,
+        td_precision=td_precision,
+        activity_decay=activity_decay,
+        options=mod_opts,
+    )
+
+    target_opts = {
+        "num_bases": int(num_bases),
+        "mod_mode": mod_mode,
+        "mod_rank": int(mod_rank),
+        "mod_channels": tuple(mod_channels),
+        "mod_source": "modulator",
+        "mod_temperature": float(mod_temperature),
+    }
+    if mod_norm is not None:
+        target_opts["mod_norm"] = mod_norm
+    if mod_hidden is not None:
+        target_opts["mod_hidden"] = int(mod_hidden)
+
+    out = [mod_spec]
+    for s in specs:
+        if s.name in chosen:
+            out.append(replace(
+                s,
+                modulator_parents=s.modulator_parents + (name,),
+                options={**s.opts, **target_opts},
+            ))
+        else:
+            out.append(s)
+    return tuple(out)
+
+
+def add_per_layer_dpc_modulators(
+    specs: Sequence[NodeSpec],
+    targets: Sequence[str],
+    *,
+    prefix: str = "dpc_mod",
+    dim: int = 8,
+    **kwargs,
+) -> Tuple[NodeSpec, ...]:
+    """Attach one independent `DpcModulatorNode` per target node (`f"{prefix}_{t}"`)."""
+    out = tuple(specs)
+    for t in targets:
+        out = add_dpc_modulator(out, t, name=f"{prefix}_{t}", dim=dim, **kwargs)
+    return out
+
+
 def _split_source(src: str) -> Tuple[str, str]:
     name, _, path = src.partition(":")
     path = path or "td"

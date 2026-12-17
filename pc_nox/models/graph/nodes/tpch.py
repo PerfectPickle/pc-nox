@@ -79,20 +79,21 @@ def _resolve_mod_config(
     allowed_channels: Tuple[str, ...],
     allowed_sources: Tuple[str, ...],
     default_source: str,
+    force_enable: bool = False,
 ) -> Tuple[bool, str, Tuple[str, ...], Optional[str], Optional[str]]:
     """Resolve and validate modulation settings for a temporal node.
 
     Returns `(is_modulated, mod_mode, channels, source, norm)`.
-    When `num_bases == 1`, `mod_mode == "basis"`, and `mod_source is None`,
-    returns `(False, "basis", (), None, None)` so the node stays bit-for-bit
-    identical to a plain unmodulated `Tpch*Node`.
+    When `num_bases == 1`, `mod_mode == "basis"`, `mod_source is None`, and
+    `force_enable` is False, returns `(False, "basis", (), None, None)` so the
+    node stays bit-for-bit identical to a plain unmodulated `Tpch*Node`.
     """
     if isinstance(num_bases, bool) or not isinstance(num_bases, int) or num_bases < 1:
         raise ValueError(f"num_bases must be an int >= 1, got {num_bases!r}")
     if mod_mode not in MOD_MODES:
         raise ValueError(f"mod_mode must be one of {MOD_MODES}, got {mod_mode!r}")
 
-    enabled = (num_bases > 1) or (mod_mode != "basis") or (mod_source is not None)
+    enabled = force_enable or (num_bases > 1) or (mod_mode != "basis") or (mod_source is not None)
     if not enabled:
         return False, "basis", (), None, None
 
@@ -132,6 +133,7 @@ class TpchControlNode(NodeBase):
     has_skip_bu: bool = eqx.field(static=True, default=False) # same for bu pathway
     alpha: Optional[AlphaSpec] = eqx.field(static=True, default=None)  # tPC-E leak rate (scalar or per-unit tuple); None = disabled
     is_modulated: bool = eqx.field(static=True, default=False)
+    has_modulator: bool = eqx.field(static=True, default=False)
     mod_mode: str = eqx.field(static=True, default="basis")
     mod_channels: Tuple[str, ...] = eqx.field(static=True, default=())
     mod_source: Optional[str] = eqx.field(static=True, default=None)
@@ -152,6 +154,7 @@ class TpchControlNode(NodeBase):
         skip_mode_td: str = "auto",               # how the skip source is mapped onto this node (see nodes/skip.py)
         skip_mode_bu: str = "auto",
         skip_seed: int = 0,                       # only used by the frozen "random" skip mode
+        modulator_size: Optional[int] = None,
         num_bases: int = 1,
         mod_mode: str = "basis",
         mod_rank: int = 4,
@@ -169,10 +172,15 @@ class TpchControlNode(NodeBase):
             raise ValueError("bidirectional=True requires child_size")
         if skip_shape_bu and not bidirectional:
             raise ValueError("skip_shape_bu requires bidirectional=True")
+        if modulator_size is not None and modulator_size <= 0:
+            raise ValueError(f"modulator_size must be positive when set, got {modulator_size}")
 
         has_input = (input_size is not None and input_size > 0)
+        has_modulator = (modulator_size is not None)
         allowed_chans = ("rec", "in") if has_input else ("rec",)
-        allowed_srcs = ("own_prev", "control_input") if has_input else ("own_prev",)
+        allowed_srcs = (("modulator",) if has_modulator else ()) + (
+            ("own_prev", "control_input") if has_input else ("own_prev",)
+        )
         is_mod, resolved_mode, resolved_chans, resolved_src, resolved_norm = _resolve_mod_config(
             num_bases=num_bases,
             mod_mode=mod_mode,
@@ -182,7 +190,8 @@ class TpchControlNode(NodeBase):
             mod_norm=mod_norm,
             allowed_channels=allowed_chans,
             allowed_sources=allowed_srcs,
-            default_source="own_prev",
+            default_source="modulator" if has_modulator else "own_prev",
+            force_enable=has_modulator,
         )
 
         k_rec, k_in, k_bu = jr.split(key, 3)
@@ -193,6 +202,7 @@ class TpchControlNode(NodeBase):
         self.alpha = canonicalise_alpha(alpha, expected_size=own_size)
         self.has_input = has_input
         self.is_modulated = is_mod
+        self.has_modulator = (resolved_src == "modulator")
         self.mod_mode = resolved_mode
         self.mod_channels = resolved_chans
         self.mod_source = resolved_src
@@ -224,7 +234,12 @@ class TpchControlNode(NodeBase):
             self.op_bu = None
 
         if is_mod:
-            src_dim = own_size if resolved_src == "own_prev" else input_size
+            if resolved_src == "modulator":
+                src_dim = modulator_size
+            elif resolved_src == "own_prev":
+                src_dim = own_size
+            else:
+                src_dim = input_size
             k_mod = jr.fold_in(key, 7)
             if resolved_mode == "gain":
                 chan_dims = {"rec": own_size, "in": input_size}
@@ -259,6 +274,7 @@ class TpchControlNode(NodeBase):
             "children_curr": (child_size,)  if self.op_bu is not None else None,
             "skip_parents_curr":  tuple(skip_shape_td) if self.has_skip_td else None,       # outer skips: opt-in via the scope
             "skip_children_curr": tuple(skip_shape_bu) if self.has_skip_bu else None,
+            "modulator_curr": (modulator_size,) if self.has_modulator else None,
         })
 
     @property
@@ -307,11 +323,24 @@ class TpchControlNode(NodeBase):
         return self.has_skip_bu
 
     @property
+    def needs_modulator_curr(self) -> bool:
+        return self.has_modulator
+
+    @property
     def supports_trace(self) -> bool:
         return self.alpha is not None
 
-    def _mod_source_vec(self, own_prev: Array, control_input: Optional[Array]) -> Array:
+    def _mod_source_vec(
+        self,
+        own_prev: Array,
+        control_input: Optional[Array],
+        modulator_curr: Optional[Array] = None,
+    ) -> Array:
         """Select the 1-D vector feeding this node's modulation hypernetwork."""
+        if self.mod_source == "modulator":
+            if modulator_curr is None:
+                raise ValueError("TpchControlNode mod_source='modulator' requires modulator_curr")
+            return apply_affine(self.activity_norms, "modulator_curr", modulator_curr)
         if self.mod_source == "own_prev":
             return apply_affine(self.activity_norms, "own_prev", own_prev)
         if self.mod_source == "control_input":
@@ -324,7 +353,7 @@ class TpchControlNode(NodeBase):
         """Compute per-channel modulation weights `{channel: w}` (empty if unmodulated)."""
         if not self.is_modulated:
             return {}
-        src = self._mod_source_vec(inp.own_prev, inp.control_input)
+        src = self._mod_source_vec(inp.own_prev, inp.control_input, inp.modulator_curr)
         if self.mod_mode == "gain":
             return {c: self.mod_gain_nets[c](src) for c in self.mod_channels}
         w = self.mod_net(src)
@@ -365,10 +394,15 @@ class TpchControlNode(NodeBase):
 
     def td_pre_activation(self, inp: NodeInputs) -> Array:
         self.check_inputs(inp)
-        return self.pre_activation(inp.own_prev, inp.control_input)
+        return self.pre_activation(inp.own_prev, inp.control_input, inp.modulator_curr)
 
     # top down only
-    def pre_activation(self, own_prev: Array, control_input: Optional[Array] = None) -> Array:
+    def pre_activation(
+        self,
+        own_prev: Array,
+        control_input: Optional[Array] = None,
+        modulator_curr: Optional[Array] = None,
+    ) -> Array:
         """A @ s_{t-1} + B @ x_t (with optional modulation), i.e. the argument
         to `act_fn` -- exposed separately from `predict` so `f'(pre)` can be
         computed for the traced weight-update rule; see `GraphModel.param_grad_traced`.
@@ -376,7 +410,7 @@ class TpchControlNode(NodeBase):
         x_rec = apply_affine(self.activity_norms, "own_prev", own_prev)
         w_shared = None
         if self.is_modulated:
-            src = self._mod_source_vec(own_prev, control_input)
+            src = self._mod_source_vec(own_prev, control_input, modulator_curr)
             if self.mod_mode != "gain":
                 w_shared = self.mod_net(src)
 
@@ -399,7 +433,7 @@ class TpchControlNode(NodeBase):
         variant (see class docstring) when `alpha` is set."""
         self.check_inputs(inp)
         predictions, pre_activations = {}, {}
-        pre_td = self.pre_activation(inp.own_prev, inp.control_input)
+        pre_td = self.pre_activation(inp.own_prev, inp.control_input, inp.modulator_curr)
         if pre_td is not None:
             pre_activations["td"] = pre_td
             instantaneous_td = self.td_act_fn(pre_td)
@@ -467,6 +501,7 @@ class TpchHiddenNode(NodeBase):
     has_skip_bu: bool = eqx.field(static=True, default=False) # same for bu pathway
     alpha: Optional[AlphaSpec] = eqx.field(static=True, default=None)  # tPC-E leak rate (scalar or per-unit tuple); None = disabled
     is_modulated: bool = eqx.field(static=True, default=False)
+    has_modulator: bool = eqx.field(static=True, default=False)
     mod_mode: str = eqx.field(static=True, default="basis")
     mod_channels: Tuple[str, ...] = eqx.field(static=True, default=())
     mod_source: Optional[str] = eqx.field(static=True, default=None)
@@ -487,6 +522,7 @@ class TpchHiddenNode(NodeBase):
         skip_mode_td: str = "auto",               # how the skip source is mapped onto this node (see nodes/skip.py)
         skip_mode_bu: str = "auto",
         skip_seed: int = 0,                       # only used by the frozen "random" skip mode
+        modulator_size: Optional[int] = None,
         num_bases: int = 1,
         mod_mode: str = "basis",
         mod_rank: int = 4,
@@ -506,7 +542,11 @@ class TpchHiddenNode(NodeBase):
             raise ValueError("bidirectional=True requires nonzero child_size")
         if skip_shape_bu and not bidirectional:
             raise ValueError("skip_shape_bu requires bidirectional=True")
+        if modulator_size is not None and modulator_size <= 0:
+            raise ValueError(f"modulator_size must be positive when set, got {modulator_size}")
 
+        has_modulator = (modulator_size is not None)
+        allowed_srcs = (("modulator",) if has_modulator else ()) + ("parents_curr", "parents_prev", "own_prev")
         is_mod, resolved_mode, resolved_chans, resolved_src, resolved_norm = _resolve_mod_config(
             num_bases=num_bases,
             mod_mode=mod_mode,
@@ -515,8 +555,9 @@ class TpchHiddenNode(NodeBase):
             mod_source=mod_source,
             mod_norm=mod_norm,
             allowed_channels=("rec", "parents_prev", "parents_curr"),
-            allowed_sources=("parents_curr", "parents_prev", "own_prev"),
-            default_source="parents_curr",
+            allowed_sources=allowed_srcs,
+            default_source="modulator" if has_modulator else "parents_curr",
+            force_enable=has_modulator,
         )
 
         k_rec, k_parent_prev, k_parent_curr, k_bu = jr.split(key, 4)
@@ -526,6 +567,7 @@ class TpchHiddenNode(NodeBase):
         self.bu_act_fn = bu_act_fn
         self.alpha = canonicalise_alpha(alpha, expected_size=own_size)
         self.is_modulated = is_mod
+        self.has_modulator = (resolved_src == "modulator")
         self.mod_mode = resolved_mode
         self.mod_channels = resolved_chans
         self.mod_source = resolved_src
@@ -548,7 +590,12 @@ class TpchHiddenNode(NodeBase):
             self.op_bu = None
 
         if is_mod:
-            src_dim = own_size if resolved_src == "own_prev" else parent_size
+            if resolved_src == "modulator":
+                src_dim = modulator_size
+            elif resolved_src == "own_prev":
+                src_dim = own_size
+            else:
+                src_dim = parent_size
             k_mod = jr.fold_in(key, 7)
             if resolved_mode == "gain":
                 chan_dims = {"rec": own_size, "parents_prev": parent_size, "parents_curr": parent_size}
@@ -585,6 +632,7 @@ class TpchHiddenNode(NodeBase):
             "children_curr": (child_size,)  if self.op_bu is not None else None,
             "skip_parents_curr":  tuple(skip_shape_td) if self.has_skip_td else None,       # outer skips: opt-in via the scope
             "skip_children_curr": tuple(skip_shape_bu) if self.has_skip_bu else None,
+            "modulator_curr": (modulator_size,) if self.has_modulator else None,
         })
 
     @property
@@ -629,11 +677,25 @@ class TpchHiddenNode(NodeBase):
         return self.has_skip_bu
 
     @property
+    def needs_modulator_curr(self) -> bool:
+        return self.has_modulator
+
+    @property
     def supports_trace(self) -> bool:
         return self.alpha is not None
 
-    def _mod_source_vec(self, own_prev: Array, parents_prev: Array, parents_curr: Array) -> Array:
+    def _mod_source_vec(
+        self,
+        own_prev: Array,
+        parents_prev: Array,
+        parents_curr: Array,
+        modulator_curr: Optional[Array] = None,
+    ) -> Array:
         """Select the 1-D vector feeding this node's modulation hypernetwork."""
+        if self.mod_source == "modulator":
+            if modulator_curr is None:
+                raise ValueError("TpchHiddenNode mod_source='modulator' requires modulator_curr")
+            return apply_affine(self.activity_norms, "modulator_curr", modulator_curr)
         if self.mod_source == "parents_curr":
             return apply_affine(self.activity_norms, "parents_curr", parents_curr)
         if self.mod_source == "parents_prev":
@@ -646,7 +708,7 @@ class TpchHiddenNode(NodeBase):
         """Compute per-channel modulation weights `{channel: w}` (empty if unmodulated)."""
         if not self.is_modulated:
             return {}
-        src = self._mod_source_vec(inp.own_prev, inp.parents_prev, inp.parents_curr)
+        src = self._mod_source_vec(inp.own_prev, inp.parents_prev, inp.parents_curr, inp.modulator_curr)
         if self.mod_mode == "gain":
             return {c: self.mod_gain_nets[c](src) for c in self.mod_channels}
         w = self.mod_net(src)
@@ -689,10 +751,16 @@ class TpchHiddenNode(NodeBase):
 
     def td_pre_activation(self, inp: NodeInputs) -> Array:
         self.check_inputs(inp)
-        return self.pre_activation(inp.own_prev, inp.parents_prev, inp.parents_curr)
+        return self.pre_activation(inp.own_prev, inp.parents_prev, inp.parents_curr, inp.modulator_curr)
 
     # top down only
-    def pre_activation(self, own_prev: Array, parents_prev: Array, parents_curr: Array) -> Array:
+    def pre_activation(
+        self,
+        own_prev: Array,
+        parents_prev: Array,
+        parents_curr: Array,
+        modulator_curr: Optional[Array] = None,
+    ) -> Array:
         """P @ z_{t-1} + Q @ s_{t-1} + R @ s_t (with optional modulation) -- see
         `TpchControlNode.pre_activation` for why this is exposed."""
         x_rec = apply_affine(self.activity_norms, "own_prev", own_prev)
@@ -701,7 +769,7 @@ class TpchHiddenNode(NodeBase):
 
         w_shared = None
         if self.is_modulated:
-            src = self._mod_source_vec(own_prev, parents_prev, parents_curr)
+            src = self._mod_source_vec(own_prev, parents_prev, parents_curr, modulator_curr)
             if self.mod_mode != "gain":
                 w_shared = self.mod_net(src)
 
@@ -719,7 +787,7 @@ class TpchHiddenNode(NodeBase):
     def predict(self, inp: NodeInputs) -> NodePrediction:
         self.check_inputs(inp)
         predictions, pre_activations = {}, {}
-        pre_td = self.pre_activation(inp.own_prev, inp.parents_prev, inp.parents_curr)
+        pre_td = self.pre_activation(inp.own_prev, inp.parents_prev, inp.parents_curr, inp.modulator_curr)
         if pre_td is not None:
             pre_activations["td"] = pre_td
             instantaneous_td = self.td_act_fn(pre_td)

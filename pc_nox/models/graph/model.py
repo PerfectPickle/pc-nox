@@ -197,6 +197,7 @@ class GraphModel(eqx.Module, ModelBase):
         curr: Mapping[str, Array],
         control_input: Optional[Array],
         zero_fill: Optional[str] = None,
+        modulator_gates: Optional[Mapping[str, Array]] = None,
     ) -> NodeInputs:
         """Build the `NodeInputs` a node declared it needs. `curr` holds the
         current values of every node known so far (inferred states plus
@@ -261,6 +262,10 @@ class GraphModel(eqx.Module, ModelBase):
                     return jnp.zeros(self.config.spec(c).shape)
                 raise KeyError(f"node {spec.name!r} needs the current state of skip child {c!r}, which was not provided")
             fields["skip_children_curr"] = gather("skip_children_curr", [kid(c) for c in spec.skip_children], "per_source")
+        if node.needs_modulator_curr:
+            fields["modulator_curr"] = gather("modulator_curr", [cur(m) for m in spec.modulator_parents])
+        if node.supports_adaptive_gate and modulator_gates is not None and spec.name in modulator_gates:
+            fields["surprise_gate"] = modulator_gates[spec.name]
         return NodeInputs(**fields)
 
     # ------------------------------------------------------------------ #
@@ -273,6 +278,7 @@ class GraphModel(eqx.Module, ModelBase):
         states_curr: States,
         control_input: Optional[Array] = None,
         observation: Optional[Mapping[str, Array]] = None,
+        modulator_gates: Optional[Mapping[str, Array]] = None,
     ) -> Tuple[Dict[str, NodePrediction], Dict[str, Array]]:
         """Run every node's `predict` once.
 
@@ -285,7 +291,10 @@ class GraphModel(eqx.Module, ModelBase):
         curr = {**states_curr, **(observation or {})}
         predictions = {
             spec.name: self.nodes[spec.name].predict(
-                self._inputs(spec, self.nodes[spec.name], states_prev, curr, control_input))
+                self._inputs(
+                    spec, self.nodes[spec.name], states_prev, curr, control_input,
+                    modulator_gates=modulator_gates,
+                ))
             for spec in self.config.node_specs
         }
         y_hat = {s.name: predictions[s.name].predictions["td"] for s in self.config.clamped
@@ -305,6 +314,7 @@ class GraphModel(eqx.Module, ModelBase):
         control_input: Optional[Array] = None,
         observation: Optional[Mapping[str, Array]] = None,
         direction: Optional[str] = None,
+        modulator_gates: Optional[Mapping[str, Array]] = None,
     ) -> States:
         """Amortised initialisation sweep: each inferred node starts at its own
         prediction in the sweep direction, so settling begins from a good guess.
@@ -332,8 +342,11 @@ class GraphModel(eqx.Module, ModelBase):
             if direction not in node.prediction_keys:
                 value = jnp.zeros(spec.shape)
             else:
-                inp = self._inputs(spec, node, states_prev, known, control_input,
-                                   zero_fill="children" if direction == "td" else "parents")
+                inp = self._inputs(
+                    spec, node, states_prev, known, control_input,
+                    zero_fill="children" if direction == "td" else "parents",
+                    modulator_gates=modulator_gates,
+                )
                 value = node.predict(inp).predictions[direction]
             states_curr[spec.name] = value
             known[spec.name] = value
@@ -394,13 +407,14 @@ class GraphModel(eqx.Module, ModelBase):
         obs: Optional[Mapping[str, Array]], # observation
         control_input: Optional[Array],
         frozen: Optional[Mapping[str, object]] = None,
-        highway_matrices: Optional[Mapping[Tuple[str, str], Array]] = None, 
+        highway_matrices: Optional[Mapping[Tuple[str, str], Array]] = None,
+        modulator_gates: Optional[Mapping[str, Array]] = None,
     ) -> List[Array]:
         """Each node's precision-weighted energy, in canonical order. This
         is the ONE place energy strategies are called. `frozen` is the
         per-settle context from `frozen_context`; it is passed to each node's
         strategy (and required by those that declare an `init_frozen` hook)."""
-        predictions, _ = self.predict(states_prev, states_curr, control_input, obs)
+        predictions, _ = self.predict(states_prev, states_curr, control_input, obs, modulator_gates=modulator_gates)
         curr = {**states_curr, **(obs or {})}
         energies = []
 
@@ -428,8 +442,12 @@ class GraphModel(eqx.Module, ModelBase):
                 energies.append(jnp.asarray(0.0))
                 continue
             strategy = ENERGY_REGISTRY[self.config.get(spec, "energy")]
-            # pathway weighting, td vs bu
-            weights = {"td": self.config.get(spec, "td_precision"), "bu": self.config.get(spec, "bu_precision")}
+            # pathway weighting, td vs bu (with optional adaptive precision relaxation on DPC modulators)
+            td_prec = self.config.get(spec, "td_precision")
+            node_obj = self.nodes[spec.name]
+            if node_obj.supports_adaptive_gate and modulator_gates is not None and spec.name in modulator_gates:
+                td_prec = td_prec * node_obj.effective_td_precision_scale(modulator_gates[spec.name])
+            weights = {"td": td_prec, "bu": self.config.get(spec, "bu_precision")}
 
             node_frozen = None if frozen is None else frozen.get(spec.name)
             if strategy.init_frozen is not None and node_frozen is None:
@@ -622,7 +640,8 @@ class GraphModel(eqx.Module, ModelBase):
         weight_reg_total: Optional[Array] = None,
         return_layerwise: bool = False,
         frozen: Optional[Mapping[str, object]] = None,
-        highway_matrices: Optional[Mapping[Tuple[str, str], Array]] = None, 
+        highway_matrices: Optional[Mapping[Tuple[str, str], Array]] = None,
+        modulator_gates: Optional[Mapping[str, Array]] = None,
     ) -> Array:
         """Total free energy: every node's precision-weighted energy, plus
         weight and activity regularisation.
@@ -641,7 +660,10 @@ class GraphModel(eqx.Module, ModelBase):
         """
         if highway_matrices is None:
             highway_matrices = self._highway_matrices()
-        node_energies = jnp.stack(self._node_energies(states_prev, states_curr, observation, control_input, frozen, highway_matrices))
+        node_energies = jnp.stack(self._node_energies(
+            states_prev, states_curr, observation, control_input, frozen, highway_matrices,
+            modulator_gates=modulator_gates,
+        ))
         activity = self._activity_reg_by_node(states_curr)
         if return_layerwise:
             return node_energies + self._weight_reg_by_node() + activity
@@ -653,7 +675,7 @@ class GraphModel(eqx.Module, ModelBase):
     # Inference
     # ------------------------------------------------------------------ #
 
-    def _energy_closures(self, states_prev, observation, control_input, frozen=None):
+    def _energy_closures(self, states_prev, observation, control_input, frozen=None, modulator_gates=None):
         """(energy(s), layerwise_energy(s)) closed over one trajectory, with
         the weight regularisation computed once and frozen, and the per-settle
         `frozen` context (if any) closed over so it is constant while the
@@ -661,9 +683,11 @@ class GraphModel(eqx.Module, ModelBase):
         weight_reg_total = jnp.sum(self._weight_reg_by_node())
         highway_matrices = self._highway_matrices()
         energy = lambda s: self.energy_fn(
-            states_prev, s, observation, control_input, weight_reg_total=weight_reg_total, frozen=frozen, highway_matrices=highway_matrices)
+            states_prev, s, observation, control_input, weight_reg_total=weight_reg_total,
+            frozen=frozen, highway_matrices=highway_matrices, modulator_gates=modulator_gates)
         layerwise = lambda s: self.energy_fn(
-            states_prev, s, observation, control_input, return_layerwise=True, frozen=frozen, highway_matrices=highway_matrices)
+            states_prev, s, observation, control_input, return_layerwise=True,
+            frozen=frozen, highway_matrices=highway_matrices, modulator_gates=modulator_gates)
         return energy, layerwise
 
     def make_activity_step(
@@ -673,10 +697,11 @@ class GraphModel(eqx.Module, ModelBase):
         observation: Mapping[str, Array],
         control_input: Optional[Array] = None,
         frozen: Optional[Mapping[str, object]] = None,
+        modulator_gates: Optional[Mapping[str, Array]] = None,
     ):
         """A scan body running ONE inference update. carry:
         `(states_curr, activity_opt_state)`; output: `states_curr`."""
-        energy, _ = self._energy_closures(states_prev, observation, control_input, frozen)
+        energy, _ = self._energy_closures(states_prev, observation, control_input, frozen, modulator_gates=modulator_gates)
 
         def activity_step(carry, _):
             states_curr, opt_state = carry
@@ -697,6 +722,7 @@ class GraphModel(eqx.Module, ModelBase):
         return_layerwise: bool = False,
         init_direction: Optional[str] = None,
         states_init: Optional[States] = None,
+        modulator_gates: Optional[Mapping[str, Array]] = None,
     ):
         """Feedforward init, then `n_steps` of optax-driven relaxation as one
         `jax.lax.scan`. With `return_layerwise`, also returns the
@@ -707,14 +733,15 @@ class GraphModel(eqx.Module, ModelBase):
         $z^{(0)}$) and held constant for all `n_steps`. `states_init` lets a
         caller that already ran the init sweep pass it in to avoid repeating it."""
         states_curr0 = states_init if states_init is not None else self.init_activities(
-            states_prev, control_input, observation, init_direction)
+            states_prev, control_input, observation, init_direction, modulator_gates=modulator_gates)
         frozen = self.frozen_context(states_prev, states_curr0, observation, control_input)
         opt_state0 = activity_optim.init(states_curr0)
-        step = self.make_activity_step(activity_optim, states_prev, observation, control_input, frozen)
+        step = self.make_activity_step(
+            activity_optim, states_prev, observation, control_input, frozen, modulator_gates=modulator_gates)
         (states_curr, _), states_hist = jax.lax.scan(step, (states_curr0, opt_state0), xs=None, length=n_steps)
         if not return_layerwise:
             return states_curr
-        _, layerwise = self._energy_closures(states_prev, observation, control_input, frozen)
+        _, layerwise = self._energy_closures(states_prev, observation, control_input, frozen, modulator_gates=modulator_gates)
         return states_curr, jax.vmap(layerwise)(states_hist)
 
     def make_vector_field(self, states_prev: States, observation: Mapping[str, Array], control_input: Optional[Array] = None,
@@ -787,6 +814,7 @@ class GraphModel(eqx.Module, ModelBase):
         observation: Mapping[str, Array],
         control_input: Optional[Array] = None,
         states_init: Optional[States] = None,
+        modulator_gates: Optional[Mapping[str, Array]] = None,
     ) -> PyTree:
         """dE/d(weights) at the settled states. `eqx.filter_grad` ignores
         the static, non-array node metadata.
@@ -802,7 +830,10 @@ class GraphModel(eqx.Module, ModelBase):
             frozen = None
             if states_init is not None:
                 frozen = m.frozen_context(states_prev, states_init, observation, control_input, learning=True)
-            return m.energy_fn(states_prev, states_curr, observation, control_input, frozen=frozen)
+            return m.energy_fn(
+                states_prev, states_curr, observation, control_input,
+                frozen=frozen, modulator_gates=modulator_gates,
+            )
         return eqx.filter_grad(energy_of_weights)(self)
 
     def update_params(self, grads: PyTree, optim: optax.GradientTransformation, opt_state: optax.OptState):
@@ -991,6 +1022,7 @@ class GraphModel(eqx.Module, ModelBase):
         states_curr: States,
         observation: Optional[Mapping[str, Array]],
         control_input: Optional[Array] = None,
+        modulator_gates: Optional[Mapping[str, Array]] = None,
     ) -> PyTree:
         r"""Weight gradient using eligibility traces for every leaky (`supports_trace`)
         node's top-down parameters, in the same descent sign convention as `param_grad`.
@@ -1030,10 +1062,13 @@ class GraphModel(eqx.Module, ModelBase):
             lambda m: m.energy_fn(
                 states_prev, states_curr, observation, control_input,
                 weight_reg_total=jnp.asarray(0.0),
+                modulator_gates=modulator_gates,
             )
         )(self)
 
-        predictions, _ = self.predict(states_prev, states_curr, control_input, observation)
+        predictions, _ = self.predict(
+            states_prev, states_curr, control_input, observation, modulator_gates=modulator_gates
+        )
 
         where_fns = []
         replacements = []

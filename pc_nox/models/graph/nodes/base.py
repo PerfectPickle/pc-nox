@@ -51,6 +51,9 @@ class NodeInputs(NamedTuple):
         control_input: External input x_t. Control-type nodes only.
         skip_parents_curr: State of top-down skip connection source/s at the current time step.
         skip_children_curr: State of bottom-up skip connection source/s at the current time step.
+        modulator_curr: Combined current state of orthogonal DPC modulator parent(s).
+        surprise_gate: Optional scalar surprise gate $g_t \\in [0, 1]$ supplied to
+            adaptive `DpcModulatorNode`s by an online surprise tracker.
     """
     own_prev: Optional[Array] = None
     parents_prev: Optional[Array] = None
@@ -59,6 +62,8 @@ class NodeInputs(NamedTuple):
     control_input: Optional[Array] = None
     skip_parents_curr: Optional[Array] = None
     skip_children_curr: Optional[Array] = None
+    modulator_curr: Optional[Array] = None
+    surprise_gate: Optional[Array] = None
 
 
 class NodePrediction(NamedTuple):
@@ -291,6 +296,17 @@ class NodeBase(eqx.Module):
         spec's `skip_children` (bottom-up outer-skip sources; see `NodeSpec`)."""
         return False
 
+    @property
+    def needs_modulator_curr(self) -> bool:
+        """Whether `predict` reads `inp.modulator_curr`: the combined current state of
+        the spec's `modulator_parents` (orthogonal DPC modulators)."""
+        return False
+
+    @property
+    def supports_adaptive_gate(self) -> bool:
+        """Whether this node accepts an online `surprise_gate` $g_t \\in [0, 1]$."""
+        return False
+
     # ------------------------------------------------------------------ #
     # Concrete helpers
     # ------------------------------------------------------------------ #
@@ -308,6 +324,7 @@ class NodeBase(eqx.Module):
             "control_input": self.needs_control_input,
             "skip_parents_curr": self.needs_skip_parents_curr,
             "skip_children_curr": self.needs_skip_children_curr,
+            "modulator_curr": self.needs_modulator_curr,
         }
         missing = [f for f, need in required.items() if need and getattr(inp, f) is None]
         if missing:

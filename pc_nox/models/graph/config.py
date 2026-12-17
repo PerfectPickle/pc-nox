@@ -49,7 +49,15 @@ _WEIGHT_NORMS = ("none", "variance")     # see weight_norm.py
 # they are opt-in (not in the default scope) and always normalised per source, whatever `activity_norm_mode` says, because a
 # concatenation of independent skip sources has no meaningful joint statistic. An INNER skip is an ordinary parent and
 # follows "parents_curr" and the configured mode.
-_NORM_INPUTS = ("own_prev", "parents_prev", "parents_curr", "children_curr", "skip_parents_curr", "skip_children_curr")
+_NORM_INPUTS = (
+    "own_prev",
+    "parents_prev",
+    "parents_curr",
+    "children_curr",
+    "skip_parents_curr",
+    "skip_children_curr",
+    "modulator_curr",
+)
 _NORM_MODES = ("joint", "per_source")
 
 def _freeze(v: Any) -> Any:
@@ -138,6 +146,7 @@ class NodeSpec:
     highway_from_bu: Tuple[str, ...] = ()   # clamped, observed sources whose BOTTOM-UP prediction error nudges this node's state
     skip_parents: Tuple[str, ...] = ()  # parents used for 'outer' skip connections (where skip lives outside activation function, i.e. y = F(x) + x)
     skip_children: Tuple[str, ...] = () # as above, but for bottom up pathway
+    modulator_parents: Tuple[str, ...] = () # orthogonal DPC modulator parent(s) driving multiplicative transition modulation
     weight_norm: Optional[str] = None
     
     weight_decay: Optional[float] = None
@@ -152,6 +161,7 @@ class NodeSpec:
         object.__setattr__(self, "parents", tuple(self.parents))
         object.__setattr__(self, "skip_parents", tuple(self.skip_parents))
         object.__setattr__(self, "skip_children", tuple(self.skip_children))     # JSON gives a list
+        object.__setattr__(self, "modulator_parents", tuple(self.modulator_parents))
         object.__setattr__(self, "highway_from_td", tuple(self.highway_from_td))
         object.__setattr__(self, "highway_from_bu", tuple(self.highway_from_bu))
 
@@ -178,12 +188,17 @@ class NodeSpec:
         overlap = set(self.parents) & set(self.skip_parents)
         if overlap:
             errs.append(f"skip_parents overlaps with parents: {sorted(overlap)}")
-        for field in ("skip_parents", "skip_children"):
+        mod_overlap = set(self.modulator_parents) & (set(self.parents) | set(self.skip_parents))
+        if mod_overlap:
+            errs.append(f"modulator_parents overlaps with parents/skip_parents: {sorted(mod_overlap)}")
+        for field in ("skip_parents", "skip_children", "modulator_parents"):
             srcs = getattr(self, field)
             if not all(isinstance(n, str) for n in srcs):
                 errs.append(f"{field} must be node names (strings), got {srcs}")
             if self.name in srcs:
                 errs.append(f"{field} lists the node itself ({self.name!r})")
+        if len(set(self.modulator_parents)) != len(self.modulator_parents):
+            errs.append(f"duplicate modulator_parents {self.modulator_parents}")
         if len(set(self.skip_children)) != len(self.skip_children):
             errs.append(f"duplicate skip_children {self.skip_children}")
         if self.skip_children and self.bidirectional is False:
@@ -244,7 +259,7 @@ class NodeSpec:
 
     @property
     def all_parents(self): 
-        return self.parents + self.skip_parents 
+        return self.parents + self.skip_parents + self.modulator_parents 
 
     @property
     def highway_sources(self) -> Tuple[Tuple[str, str], ...]:
@@ -510,15 +525,24 @@ class GraphModelConfig:
         """name -> names of nodes that list it as a PARENT (the inverse of
         `parents`), in canonical order.
 
-        Skip edges are deliberately NOT included. This is what the model gathers
-        into a node's `children_curr` (its bottom-up input), and a top-down aux
-        node is a copy of its source: as a regular child it would let the source's
-        bottom-up path predict itself from that copy. Skip edges are read directly
-        from `skip_parents` / `skip_children`, and only matter for level resolution."""
+        Skip edges and modulator edges are deliberately NOT included. This is what
+        the model gathers into a node's `children_curr` (its bottom-up input), and
+        a top-down aux node is a copy of its source: as a regular child it would
+        let the source's bottom-up path predict itself from that copy. Skip and
+        modulator edges are read directly from `skip_parents` / `skip_children` /
+        `modulator_parents`, and only matter for level resolution."""
         out: Dict[str, List[str]] = {s.name: [] for s in self.node_specs}
         for s in self.node_specs:
             for p in s.parents:
                 out[p].append(s.name)
+        return {k: tuple(v) for k, v in out.items()}
+
+    def modulated_targets(self) -> Dict[str, Tuple[str, ...]]:
+        """name -> names of nodes that list it in `modulator_parents`, in canonical order."""
+        out: Dict[str, List[str]] = {s.name: [] for s in self.node_specs}
+        for s in self.node_specs:
+            for m in s.modulator_parents:
+                out[m].append(s.name)
         return {k: tuple(v) for k, v in out.items()}
 
     def get(self, spec: NodeSpec, field: str) -> Any:

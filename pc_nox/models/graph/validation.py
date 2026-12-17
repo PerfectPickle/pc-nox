@@ -80,6 +80,10 @@ def validate_pairings(
             errors.append(f"{where}: spec lists skip_children {spec.skip_children} but this node has no bottom-up skip path")
         if node.needs_skip_children_curr and not spec.skip_children:
             errors.append(f"{where}: has a bottom-up skip path but the spec lists no skip_children")
+        if spec.modulator_parents and not node.needs_modulator_curr:
+            errors.append(f"{where}: spec lists modulator_parents {spec.modulator_parents} but this node ignores modulator inputs")
+        if node.needs_modulator_curr and not spec.modulator_parents:
+            errors.append(f"{where}: needs modulator inputs but the spec lists no modulator_parents")
         if node.needs_parents_prev:
             for p in spec.parents:
                 if config.spec(p).clamped:

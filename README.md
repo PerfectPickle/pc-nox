@@ -43,11 +43,9 @@ A level-ordered, named graph of predictive-coding nodes supporting multi-tail br
 
 ## Planned Extensions
 
-1. Further eligibility trace extensions (e.g. gated/adaptive multi-timescale mechanisms building on Stage 1 fixed log-spaced per-unit traces).
-2. Action and policy solutions (action nodes, task-augmented free energy, multi-horizon free energy prediction).
-3. Associative memory addons for static and temporal (sub-)networks.
-4. Explicit uncertainty representations.
-5. Predictive Brain Network and Dynamic Predictive Coding.
+1. Action and policy solutions (action nodes, task-augmented free energy, multi-horizon free energy prediction).
+2. Explicit uncertainty representations.
+3. Predictive Brain Networks.
 
 ---
 

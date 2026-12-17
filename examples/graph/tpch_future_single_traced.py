@@ -61,7 +61,7 @@ OBS_WIDTH = ENV_WIDTH * ENV_HEIGHT * ENV_COLOUR_CHANNELS
 SPAWN_INTERVAL = 23
 
 # ---- Training schedule ------------------------------------------------------------------
-NUM_INFERENCE_STEPS = 30
+NUM_INFERENCE_STEPS = 60
 N_TRAIN_ITERS = 8000
 CHECKPOINT_INTERVAL = 1000
 RECORD_ENERGIES = True

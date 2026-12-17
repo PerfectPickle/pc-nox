@@ -18,3 +18,4 @@
   - [Bidirectional tPC-H, Depth Scaling & Delayed Multi-Horizon Forecasting](experimental_fusions/bidirectional_tpch_and_depth_fusions.md)
   - [DPC-Modulated $K$-Basis Transitions in tPC-H](experimental_fusions/dpc_k_bases.md)
   - [Orthogonal DPC Modulators & Adaptive Surprise-Gated Dynamics](experimental_fusions/orthogonal_dpc.md)
+  - [Automatic Modern-Hopfield Episodic Memory for Orthogonal DPC + tPC-H](experimental_fusions/dpc_episodic_memory.md)

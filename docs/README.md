@@ -10,6 +10,7 @@
 - [Depth Scaling: HEP, RMSNorm & Auxiliary Skip Neurons](depth_scaling.md) — Highway Error Propagation (Mohammadi & Ororbia, 2026), RMS activity normalisation, and synchronised residual skip connections (Qi et al., 2025).
 - [Meta-PCN & Variance Weight Normalisation](meta_pcn.md) — Meta-prediction-error inference (`"meta"`, `"meta_ce"`) and variance-based spectral control (Ha et al., ICLR 2026).
 - [Temporal Predictive Coding & Forecasting](temporal_pc.md) — tPC-H, tPC-E eligibility traces (Ng-Kee-Kwong et al., 2026), and multi-horizon open-loop forecast training (`future_runners.py`).
+- [Practical Design Guidelines for Deep & Temporal PC](temporal_design_guidelines.md) — Empirically verified pitfalls and defaults for temporal networks (`orthogonal_penalty`, why `RMSNorm` hurts sparse temporal memory, `skip_placement="inner"` on leaky layers, fast bottom layers, `tanh` vs `silu`, and settling budget vs depth).
 
 ### Experimental Fusions
 - [Experimental Fusions Overview](experimental_fusions/README.md)

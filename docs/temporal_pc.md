@@ -23,7 +23,7 @@ Setting `alpha` on temporal nodes (`tpch_control`, `tpch_hidden`) blends the ins
 
 $$\hat{z}_t = (1 - \boldsymbol{\alpha}) \odot z_{t-1} + \boldsymbol{\alpha} \odot \phi(\text{pre}_t)$$
 
-where $\boldsymbol{\alpha}$ may be either a uniform scalar in $(0, 1]$ or a fixed per-unit vector tuple (e.g. `log_spaced_alphas(width, max_delay=20)` spanning $[1/T_{\max}, 1.0]$ with zero new trainable parameters). Both `GraphModel` and `TpchModel` pair leaky nodes with `zero_eligibility_state`, `update_eligibility_state`, `param_grad_traced`, and traced scan runners (`pc_nox.models.graph.runners.make_train_step_traced` / `make_train_run_traced`, and `runners_temporal.make_train_step_traced` / `make_train_run_traced`). See [tPC-H + tPC-E](experimental_fusions/tpch_tpce.md) for `"readout"` vs `"accumulate"` trace modes and Stage 1 hierarchical separation (`make_tpch_config(..., leaky_top_layers=1, max_delay=20)`).
+where $\boldsymbol{\alpha}$ may be either a uniform scalar in $(0, 1]$ or a fixed per-unit vector tuple (e.g. `log_spaced_alphas(width, max_delay=20)` spanning $[1/T_{\max}, 1.0]$ with zero new trainable parameters). Both `GraphModel` and `TpchModel` pair leaky nodes with `zero_eligibility_state`, `update_eligibility_state`, `param_grad_traced`, and traced scan runners (`pc_nox.models.graph.runners.make_train_step_traced` / `make_train_run_traced`, and `runners_temporal.make_train_step_traced` / `make_train_run_traced`). See [tPC-H + tPC-E](experimental_fusions/tpch_tpce.md) for `"readout"` vs `"accumulate"` trace modes and [Practical Design Guidelines for Deep & Temporal PC](temporal_design_guidelines.md) for critical configuration defaults (`orthogonal_penalty`, inner skips, `activity_norm="none"`, and `tanh`).
 
 ---
 

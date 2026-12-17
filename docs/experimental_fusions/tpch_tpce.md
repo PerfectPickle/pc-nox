@@ -62,6 +62,8 @@ To avoid state smearing in sensory layers, collapsing learned gates, and retroac
 - Non-temporal / clamped nodes (`pcn`, `pcn_conv`, `tpch_obs`, `input`, `aux`) reject `alpha` at build time and in `validate_pairings`.
 - Eligibility-traced methods (`zero_eligibility_state`, `update_eligibility_state`, `param_grad_traced`) require squared-error `"pc"` energy on leaky nodes and reject frozen-context Meta-PCN energies (`"meta"`, `"meta_ce"`).
 
+See [Practical Design Guidelines for Deep & Temporal PC](../temporal_design_guidelines.md) for empirically verified configuration defaults (recurrent `orthogonal_penalty`, `skip_placement="inner"` on leaky layers, avoiding `activity_norm="rms"` on sparse/blank-gap temporal tasks, and using bounded `tanh`).
+
 ---
 
 ## 4. How-To Example

@@ -379,6 +379,56 @@ def set_hierarchical_log_spaced_alphas(
     return tuple(out)
 
 
+def add_k_bases(
+    specs: Sequence[NodeSpec],
+    where: Selector,
+    num_bases: int = 4,
+    *,
+    mod_mode: str = "basis",
+    mod_rank: int = 4,
+    mod_channels: Tuple[str, ...] = ("rec",),
+    mod_source: Optional[str] = None,
+    mod_norm: Optional[str] = None,
+    mod_hidden: Optional[int] = None,
+    mod_temperature: float = 1.0,
+) -> Tuple[NodeSpec, ...]:
+    """Attach DPC-style modulated $K$-basis (or low-rank / gain) transitions to
+    selected temporal nodes (`tpch_hidden` / `tpch_control`).
+
+    Args:
+        specs: Sequence of `NodeSpec`s.
+        where: Node selector (name, iterable of names, or predicate on `NodeSpec`).
+        num_bases: Number of learnable basis matrices $K \\ge 1$.
+        mod_mode: `"basis"` ($K$ full matrices), `"low_rank"` ($V_0 + \\sum w_k A_k B_k$),
+            or `"gain"` (per-unit multiplicative gain modulation).
+        mod_rank: Factor rank $r$ when `mod_mode="low_rank"`.
+        mod_channels: Channels on each node to modulate (default `("rec",)`).
+        mod_source: Modulation source (`None` uses the node's default: `"parents_curr"`
+            on `tpch_hidden`, `"own_prev"` on `tpch_control`).
+        mod_norm: Normalisation on hypernetwork output (`None` uses mode default:
+            `"softmax"` for basis/low_rank, `"gain_tanh"` for gain).
+        mod_hidden: Optional MLP hidden width for the hypernetwork (`None` = linear).
+        mod_temperature: Softmax temperature when `mod_norm="softmax"`.
+
+    Returns:
+        Updated tuple of `NodeSpec`s with modulation options merged into selected nodes.
+    """
+    opts = {
+        "num_bases": int(num_bases),
+        "mod_mode": mod_mode,
+        "mod_rank": int(mod_rank),
+        "mod_channels": tuple(mod_channels),
+        "mod_temperature": float(mod_temperature),
+    }
+    if mod_source is not None:
+        opts["mod_source"] = mod_source
+    if mod_norm is not None:
+        opts["mod_norm"] = mod_norm
+    if mod_hidden is not None:
+        opts["mod_hidden"] = int(mod_hidden)
+    return replace_specs(specs, where, options=opts)
+
+
 def _split_source(src: str) -> Tuple[str, str]:
     name, _, path = src.partition(":")
     path = path or "td"

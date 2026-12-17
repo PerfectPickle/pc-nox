@@ -909,6 +909,26 @@ def _resolve_layer_alpha(
     return spec_val
 
 
+def auto_mod_dim(width: int) -> int:
+    """Heuristic default orthogonal DPC modulator width scaled to layer width."""
+    return max(4, min(32, int(width) // 4))
+
+
+def auto_mod_rank(width: int) -> int:
+    """Heuristic default low-rank modulation factor rank scaled to layer width."""
+    return max(4, min(16, int(width) // 4))
+
+
+def auto_n_infer_steps(num_hidden: int) -> int:
+    """Recommended minimum PC settling steps scaled to temporal hierarchy depth.
+
+    Local PC errors travel ~1 hop per settling step (`docs/temporal_design_guidelines.md`),
+    so deep hierarchies need `>= num_hidden + 6` steps (floored at 15) so upper
+    eligibility traces and modulators receive sensory error signal.
+    """
+    return max(15, int(num_hidden) + 6)
+
+
 def make_tpch_specs(
     obs_dim: int,
     num_hidden: int,
@@ -940,6 +960,13 @@ def make_tpch_specs(
     alpha_max: float = 1.0,
     max_delay: Optional[float] = None,
     max_delay_bottom: Optional[float] = None,
+    dpc_modulator: bool = False,
+    dpc_mod_dim: Optional[int] = None,
+    dpc_mod_mode: str = "gain",
+    dpc_dynamics_mode: str = "adaptive",
+    dpc_num_bases: int = 4,
+    dpc_mod_rank: Optional[int] = None,
+    control_mod: bool = False,
 ) -> Tuple[NodeSpec, ...]:
     """Builds a one-tail tPC-H network: a control core, a chain of hidden nodes, and a clamped observation node.
 
@@ -1171,8 +1198,43 @@ def make_tpch_specs(
         )
     skip_kwargs = dict(every=skip_every, via=skip_via, bu_via=bu_skip_via, mode=skip_mode, bu_mode=bu_skip_mode,
                        aux_wiring=aux_wiring, placement=skip_placement, bu_placement=bu_skip_placement)
-    return _apply_features(base_specs, hidden.names, hidden.names, obs.last,
-                           highway_every, highway_offset, skip_span, skip_kwargs)
+    specs = _apply_features(base_specs, hidden.names, hidden.names, obs.last,
+                            highway_every, highway_offset, skip_span, skip_kwargs)
+    if dpc_modulator:
+        fast_hidden = [s.name for s in specs if s.kind == "tpch_hidden" and s.alpha is None]
+        if not fast_hidden:
+            fast_hidden = [s.name for s in specs if s.kind == "tpch_hidden"]
+        resolved_mod_dim = auto_mod_dim(min_width) if dpc_mod_dim is None else dpc_mod_dim
+        resolved_rank = auto_mod_rank(min_width) if dpc_mod_rank is None else dpc_mod_rank
+        mod_kw = (
+            {"num_bases": 1, "mod_mode": "gain"}
+            if dpc_mod_mode == "gain"
+            else {"num_bases": dpc_num_bases, "mod_mode": dpc_mod_mode, "mod_rank": resolved_rank}
+        )
+        specs = add_dpc_modulator(
+            specs,
+            fast_hidden,
+            name="dpc_mod",
+            dim=resolved_mod_dim,
+            dynamics_mode=dpc_dynamics_mode,
+            alpha_min=0.02,
+            alpha_max=0.85,
+            min_precision_scale=0.05,
+            td_precision=0.3,
+            **mod_kw,
+        )
+    if control_mod:
+        resolved_rank = auto_mod_rank(min_width) if dpc_mod_rank is None else dpc_mod_rank
+        specs = add_k_bases(
+            specs,
+            list(core.names),
+            num_bases=max(2, dpc_num_bases),
+            mod_mode="low_rank",
+            mod_rank=resolved_rank,
+            mod_channels=("rec",),
+            mod_source="control_input",
+        )
+    return specs
 
 
 def make_pcn_classifier_specs(

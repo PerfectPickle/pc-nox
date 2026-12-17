@@ -1,9 +1,11 @@
 r"""memory/hierarchy.py
 
-Unified 3-Tier Memory Hierarchy for `pc-nox` (`GraphModel`).
+Unified 3-Tier Memory Hierarchy & Plug-'n-Play Temporal System for `pc-nox`
+(`GraphModel`).
 
 Integrates the full Complementary Learning Systems + Nested Learning memory
-hierarchy into a single zero-boilerplate online interface:
+hierarchy into a single zero-boilerplate online interface with shape-aware
+automatic defaults and full checkpointing support:
 
 1. **Tier 1 — Slow Neocortex (`tPC-H` + Single Global Orthogonal `DpcModulatorNode`):**
    Learns smooth, noise-robust, compositionally generalising dynamics online
@@ -15,21 +17,25 @@ hierarchy into a single zero-boilerplate online interface:
    similar queries while resisting catastrophic forgetting across task switches.
 3. **Tier 3 — Fast 1-Shot Episodic Sequence Tape (Upgraded `WhitenedSequenceMemoryState`):**
    Whitened Modern Continuous Asymmetric Hopfield Network (W-MCAHN) with
-   surprise-gated keyframe writes, branch-aware multimodal recall, automatic
-   $\mathcal{O}(D \cdot r)$ Woodbury whitening for high-dimensional latents,
-   and observation-anchor drift refresh — delivering instant 1-shot verbatim
-   and aliased sequence recall.
+   surprise-gated / residual-error-gated writes, branch-aware multimodal recall,
+   automatic $\mathcal{O}(D \cdot r)$ Woodbury whitening for high-dimensional
+   latents, and observation-anchor drift refresh.
 
-On every incoming frame, `make_memory_hierarchy_step` automatically computes
-online surprise gates (driving adaptive DPC modulators without manual plumbing),
-arbitrates across all three tiers by confidence and running accuracy, injects
-soft `external_priors` into `GraphModel.settle_scan`, and updates all active
-tiers in one `eqx.filter_jit` call.
+Shape-Aware Automatic Defaults (when left as `None` / `"auto"`):
+  - `mod_dim`: `clamp(min_width // 4, 4, 32)`
+  - `mod_rank`: `clamp(min_width // 4, 4, 16)`
+  - `n_infer_steps`: `max(15, num_hidden + 6)` (prevents upper-layer trace starvation)
+  - `TitansHopeConfig.hidden_dim`: `clamp(2 * latent_dim, 32, 256)`
+  - `WhitenedSequenceMemoryConfig.whiten_mode`: `"sherman_morrison"` ($D \le 256$)
+    or `"low_rank_diag"` ($D > 256$)
+  - `WhitenedSequenceMemoryConfig.whiten_rank`: `min(D, clamp(D // 16, 8, 32))`
 """
 
-from dataclasses import dataclass, replace
+import json
+from dataclasses import asdict, dataclass, replace
 from math import prod
-from typing import Mapping, Optional, Sequence, Tuple
+from pathlib import Path
+from typing import Any, Callable, Dict, Mapping, NamedTuple, Optional, Sequence, Tuple, Union
 
 import equinox as eqx
 import jax
@@ -44,6 +50,7 @@ from pc_nox.memory.titans_hope import (
     TitansHopeMemoryState,
     init_titans_hope_memory,
     query_titans_hope_memory,
+    resolve_titans_config,
     update_titans_hope_memory,
 )
 from pc_nox.memory.whitened_sequence import (
@@ -56,6 +63,7 @@ from pc_nox.memory.whitened_sequence import (
     query_whitened_sequence_memory,
     reconsolidate_whitened_sequence_memory,
     refresh_whitened_sequence_memory,
+    resolve_wmcahn_config,
     write_whitened_sequence_memory,
 )
 from pc_nox.models.graph.adaptive_dpc import (
@@ -66,7 +74,13 @@ from pc_nox.models.graph.adaptive_dpc import (
 )
 from pc_nox.models.graph.model import GraphModel, States
 from pc_nox.models.graph.optim_utils import grouped_optimiser
-from pc_nox.utils.node_specs import add_dpc_modulator, add_k_bases, make_config, make_tpch_specs
+from pc_nox.utils.node_specs import (
+    auto_mod_dim,
+    auto_mod_rank,
+    auto_n_infer_steps,
+    make_config,
+    make_tpch_specs,
+)
 
 
 @dataclass(frozen=True)
@@ -79,8 +93,8 @@ class MemoryHierarchyConfig:
         capacity=512,
         beta=25.0,
         similarity="whitened_cosine",
-        whiten_mode="sherman_morrison",
-        whiten_rank=16,
+        whiten_mode="auto",
+        whiten_rank=None,
         whiten_ridge=1e-2,
         recall_mode="branch_aware",
         branch_entropy_threshold=0.5,
@@ -117,6 +131,27 @@ class MemoryHierarchyState(eqx.Module):
     steps: Array
 
 
+class TemporalSystem(NamedTuple):
+    """Plug-'n-play bundle returned by `build_temporal_system`."""
+    model: GraphModel
+    activity_optim: optax.GradientTransformation
+    hier_state: MemoryHierarchyState
+    step_fn: Callable
+    latent_nodes: Tuple[str, ...]
+    hier_config: MemoryHierarchyConfig
+    metadata: Dict[str, Any]
+
+
+class LoadedHierarchyCheckpoint(NamedTuple):
+    """Restored state returned by `load_hierarchy_checkpoint`."""
+    model: GraphModel
+    hier_state: MemoryHierarchyState
+    latent_nodes: Tuple[str, ...]
+    hier_config: MemoryHierarchyConfig
+    metadata: Dict[str, Any]
+    opt_state: Any
+
+
 def default_latent_nodes(model: GraphModel) -> Tuple[str, ...]:
     """Select the default `tPC-H` hidden latent slice for memory indexing.
 
@@ -137,81 +172,134 @@ def default_latent_nodes(model: GraphModel) -> Tuple[str, ...]:
     return nodes
 
 
+def recommended_n_infer_steps(model: GraphModel) -> int:
+    """Compute recommended PC settling steps from `model`'s temporal depth."""
+    n_hidden = sum(1 for s in model.config.node_specs if s.kind == "tpch_hidden")
+    if n_hidden == 0:
+        n_hidden = sum(1 for s in model.config.node_specs if not s.clamped and s.kind != "dpc_modulator")
+    return auto_n_infer_steps(n_hidden)
+
+
+def _json_safe(obj: Any) -> Any:
+    """Convert dataclasses/tuples into plain JSON-serialisable Python objects."""
+    if isinstance(obj, tuple):
+        return [_json_safe(x) for x in obj]
+    if isinstance(obj, dict):
+        return {str(k): _json_safe(v) for k, v in obj.items()}
+    if isinstance(obj, list):
+        return [_json_safe(x) for x in obj]
+    return obj
+
+
+def hierarchy_metadata(
+    model: GraphModel,
+    latent_nodes: Sequence[str],
+    config: MemoryHierarchyConfig,
+    *,
+    obs_node: str = "obs",
+    n_infer_steps: Optional[int] = None,
+    activity_lr: Optional[float] = None,
+    modulator_lr_scale: Optional[float] = None,
+    extra: Optional[Mapping[str, Any]] = None,
+) -> Dict[str, Any]:
+    """Build a JSON-serialisable metadata dict capturing all resolved model and
+    memory-hierarchy defaults, ready for `save_checkpoint(..., metadata=...)`."""
+    nodes = tuple(latent_nodes)
+    dim = context_dim(model, nodes)
+    mod_specs = [s for s in model.config.node_specs if s.kind == "dpc_modulator"]
+    meta: Dict[str, Any] = {
+        "obs_node": obs_node,
+        "obs_shape": list(model.config.spec(obs_node).shape),
+        "input_size": int(model.config.input_size),
+        "num_hidden": sum(1 for s in model.config.node_specs if s.kind == "tpch_hidden"),
+        "recommended_n_infer_steps": int(recommended_n_infer_steps(model) if n_infer_steps is None else n_infer_steps),
+        "dpc_modulators": [
+            {
+                "name": s.name,
+                "dim": int(prod(s.shape)),
+                "dynamics_mode": s.opts.get("dynamics_mode", "adaptive"),
+            }
+            for s in mod_specs
+        ],
+        "latent_nodes": list(nodes),
+        "latent_dim": int(dim),
+        "memory_hierarchy": _json_safe(asdict(config)),
+    }
+    if activity_lr is not None:
+        meta["activity_lr"] = float(activity_lr)
+    if modulator_lr_scale is not None:
+        meta["modulator_lr_scale"] = float(modulator_lr_scale)
+    if extra:
+        meta.update(_json_safe(dict(extra)))
+    return meta
+
+
 def make_recommended_temporal_model(
     obs_dim: int,
     *,
     num_hidden: int = 2,
     min_width: int = 32,
+    width_profile: str = "linear",
     leaky_top_layers: int = 1,
     max_delay: int = 15,
-    mod_dim: int = 8,
+    enable_dpc_modulator: bool = True,
+    mod_dim: Optional[int] = None,
     mod_mode: str = "gain",
     num_bases: int = 4,
-    mod_rank: int = 4,
+    mod_rank: Optional[int] = None,
     dynamics_mode: str = "adaptive",
     action_dim: int = 0,
+    bidirectional: Optional[bool] = None,
+    skip_span: Optional[int] = None,
+    highway_every: Optional[int] = None,
+    highway_alpha: float = 0.0,
     orthogonal_penalty: float = 0.05,
     activity_lr: float = 0.15,
     modulator_lr_scale: float = 2.0,
+    return_metadata: bool = False,
     key: PRNGKeyArray = jr.PRNGKey(0),
-) -> Tuple[GraphModel, optax.GradientTransformation]:
+):
     """Construct the recommended Tier-1 neocortical temporal backbone:
     Stage-1 `tPC-H` + single global orthogonal `DpcModulatorNode` (modulating
     fast lower hidden layers while leaving leaky traced `core` unmodulated),
     with optional multiplicative `control_input` action modulation on `core`.
 
+    Shape-dependent defaults (`mod_dim`, `mod_rank`, `recommended_n_infer_steps`)
+    are computed automatically from `min_width` and `num_hidden` when omitted.
+
     Returns:
-        `(model, activity_optim)` ready for `init_memory_hierarchy` and
-        `make_memory_hierarchy_step`.
+        `(model, activity_optim)` by default, or `(model, activity_optim, metadata)`
+        when `return_metadata=True`.
     """
+    resolved_mod_dim = auto_mod_dim(min_width) if mod_dim is None else int(mod_dim)
+    resolved_rank = auto_mod_rank(min_width) if mod_rank is None else int(mod_rank)
+    resolved_highway_alpha = highway_alpha if highway_every is None else (highway_alpha if highway_alpha > 0.0 else 0.1)
+
     specs = make_tpch_specs(
         obs_dim=obs_dim,
         num_hidden=num_hidden,
         min_width=min_width,
+        width_profile=width_profile,
+        bidirectional=bidirectional,
         leaky_top_layers=leaky_top_layers,
         max_delay=max_delay,
+        skip_span=skip_span,
+        skip_placement="inner" if skip_span is not None else "outer",
+        highway_every=highway_every,
+        dpc_modulator=enable_dpc_modulator,
+        dpc_mod_dim=resolved_mod_dim,
+        dpc_mod_mode=mod_mode,
+        dpc_dynamics_mode=dynamics_mode,
+        dpc_num_bases=num_bases,
+        dpc_mod_rank=resolved_rank,
+        control_mod=(action_dim > 0),
     )
-    fast_hidden = [
-        s.name for s in specs
-        if s.kind == "tpch_hidden" and s.alpha is None
-    ]
-    if not fast_hidden:
-        fast_hidden = [s.name for s in specs if s.kind == "tpch_hidden"]
-
-    mod_kw = (
-        {"num_bases": 1, "mod_mode": "gain"}
-        if mod_mode == "gain"
-        else {"num_bases": num_bases, "mod_mode": mod_mode, "mod_rank": mod_rank}
-    )
-    if fast_hidden:
-        specs = add_dpc_modulator(
-            specs,
-            fast_hidden,
-            name="dpc_mod",
-            dim=mod_dim,
-            dynamics_mode=dynamics_mode,
-            alpha_min=0.02,
-            alpha_max=0.85,
-            min_precision_scale=0.05,
-            td_precision=0.3,
-            **mod_kw,
-        )
-    if action_dim > 0:
-        core_names = [s.name for s in specs if s.kind == "tpch_control"]
-        if core_names:
-            specs = add_k_bases(
-                specs,
-                core_names,
-                num_bases=max(2, num_bases),
-                mod_mode="low_rank",
-                mod_rank=mod_rank,
-                mod_channels=("rec",),
-                mod_source="control_input",
-            )
 
     cfg = make_config(
         specs,
         input_size=action_dim,
+        bidirectional=bool(bidirectional) if bidirectional is not None else False,
+        highway_alpha=resolved_highway_alpha,
         td_act_fn="tanh",
         orthogonal_penalty=orthogonal_penalty,
         orthogonal_scope="rec",
@@ -221,7 +309,28 @@ def make_recommended_temporal_model(
     a_opt = grouped_optimiser(
         cfg, optax.sgd, activity_lr, {"kind:dpc_modulator": modulator_lr_scale}, target="states"
     )
-    return model, a_opt
+    if not return_metadata:
+        return model, a_opt
+
+    meta = {
+        "obs_dim": int(obs_dim),
+        "num_hidden": int(num_hidden),
+        "min_width": int(min_width),
+        "width_profile": width_profile,
+        "leaky_top_layers": int(leaky_top_layers),
+        "max_delay": int(max_delay),
+        "enable_dpc_modulator": bool(enable_dpc_modulator),
+        "mod_dim": int(resolved_mod_dim),
+        "mod_mode": mod_mode,
+        "mod_rank": int(resolved_rank),
+        "dynamics_mode": dynamics_mode,
+        "action_dim": int(action_dim),
+        "orthogonal_penalty": float(orthogonal_penalty),
+        "activity_lr": float(activity_lr),
+        "modulator_lr_scale": float(modulator_lr_scale),
+        "recommended_n_infer_steps": int(auto_n_infer_steps(num_hidden)),
+    }
+    return model, a_opt, meta
 
 
 def init_memory_hierarchy(
@@ -234,10 +343,14 @@ def init_memory_hierarchy(
 ) -> Tuple[MemoryHierarchyState, Tuple[str, ...], MemoryHierarchyConfig]:
     """Initialise the unified 3-tier `MemoryHierarchyState` for `model`.
 
-    Automatically selects `default_latent_nodes(model)` if `latent_nodes` is
-    omitted, and automatically switches W-MCAHN to $\\mathcal{O}(D \\cdot r)$
-    `whiten_mode="low_rank_diag"` whenever packed latent dimension exceeds
-    `config.auto_low_rank_dim_threshold`.
+    Automatically resolves all shape-dependent defaults:
+      - `latent_nodes`: `default_latent_nodes(model)` when `None`.
+      - `TitansHopeConfig.hidden_dim`: `clamp(2 * D, 32, 256)` when `None`.
+      - `WhitenedSequenceMemoryConfig.whiten_mode`: `"low_rank_diag"` when
+        `D > auto_low_rank_dim_threshold` (if `"auto"` or `"sherman_morrison"`),
+        else `"sherman_morrison"`.
+      - `WhitenedSequenceMemoryConfig.whiten_rank`: `min(D, clamp(D // 16, 8, 32))`
+        when `None`.
 
     Returns:
         `(hier_state, resolved_latent_nodes, resolved_config)`.
@@ -247,10 +360,13 @@ def init_memory_hierarchy(
     obs_shape = model.config.spec(obs_node).shape
     obs_dim = prod(obs_shape)
 
-    wm_cfg = config.wmcahn_config
+    titans_cfg = resolve_titans_config(dim, config.titans_config)
+    wm_cfg = resolve_wmcahn_config(
+        dim, config.wmcahn_config, low_rank_threshold=config.auto_low_rank_dim_threshold,
+    )
     if dim > config.auto_low_rank_dim_threshold and wm_cfg.whiten_mode == "sherman_morrison":
         wm_cfg = replace(wm_cfg, whiten_mode="low_rank_diag")
-    resolved_cfg = replace(config, wmcahn_config=wm_cfg)
+    resolved_cfg = replace(config, titans_config=titans_cfg, wmcahn_config=wm_cfg)
 
     titans_state = init_titans_hope_memory(dim, resolved_cfg.titans_config, key=key)
     wmcahn_state = init_whitened_sequence_memory(
@@ -275,6 +391,175 @@ def init_memory_hierarchy(
     return hier_state, nodes, resolved_cfg
 
 
+def build_temporal_system(
+    obs_dim: int,
+    *,
+    num_hidden: int = 2,
+    min_width: int = 32,
+    width_profile: str = "linear",
+    leaky_top_layers: int = 1,
+    max_delay: int = 15,
+    enable_dpc_modulator: bool = True,
+    enable_titans_hope: bool = True,
+    enable_wmcahn: bool = True,
+    mod_dim: Optional[int] = None,
+    mod_mode: str = "gain",
+    dynamics_mode: str = "adaptive",
+    action_dim: int = 0,
+    bidirectional: Optional[bool] = None,
+    skip_span: Optional[int] = None,
+    highway_every: Optional[int] = None,
+    param_optim: Optional[optax.GradientTransformation] = None,
+    n_infer_steps: Optional[int] = None,
+    activity_lr: float = 0.15,
+    modulator_lr_scale: float = 2.0,
+    hier_config: Optional[MemoryHierarchyConfig] = None,
+    latent_nodes: Optional[Sequence[str]] = None,
+    key: PRNGKeyArray = jr.PRNGKey(0),
+) -> TemporalSystem:
+    """One-call plug-'n-play builder for the recommended 3-tier temporal system.
+
+    Only `obs_dim` is required; all shape-dependent hyperparameters (`mod_dim`,
+    `mod_rank`, `n_infer_steps`, `TitansHopeConfig.hidden_dim`,
+    `WhitenedSequenceMemoryConfig.whiten_mode`/`whiten_rank`) are resolved
+    automatically and captured in `system.metadata` for checkpointing.
+
+    Each tier can be toggled independently via `enable_dpc_modulator`,
+    `enable_titans_hope`, and `enable_wmcahn`.
+    """
+    k_model, k_hier = jr.split(key)
+    model, a_opt, model_meta = make_recommended_temporal_model(
+        obs_dim=obs_dim,
+        num_hidden=num_hidden,
+        min_width=min_width,
+        width_profile=width_profile,
+        leaky_top_layers=leaky_top_layers,
+        max_delay=max_delay,
+        enable_dpc_modulator=enable_dpc_modulator,
+        mod_dim=mod_dim,
+        mod_mode=mod_mode,
+        dynamics_mode=dynamics_mode,
+        action_dim=action_dim,
+        bidirectional=bidirectional,
+        skip_span=skip_span,
+        highway_every=highway_every,
+        activity_lr=activity_lr,
+        modulator_lr_scale=modulator_lr_scale,
+        return_metadata=True,
+        key=k_model,
+    )
+    base_hcfg = MemoryHierarchyConfig() if hier_config is None else hier_config
+    base_hcfg = replace(
+        base_hcfg,
+        enable_titans_hope=enable_titans_hope,
+        enable_wmcahn=enable_wmcahn,
+    )
+    hier_state, nodes, resolved_hcfg = init_memory_hierarchy(
+        model, latent_nodes=latent_nodes, config=base_hcfg, key=k_hier,
+    )
+    steps_eff = recommended_n_infer_steps(model) if n_infer_steps is None else int(n_infer_steps)
+    step_fn = make_memory_hierarchy_step(
+        a_opt, nodes, resolved_hcfg, param_optim=param_optim, n_infer_steps=steps_eff,
+    )
+    meta = hierarchy_metadata(
+        model,
+        nodes,
+        resolved_hcfg,
+        n_infer_steps=steps_eff,
+        activity_lr=activity_lr,
+        modulator_lr_scale=modulator_lr_scale,
+        extra={"model_defaults": model_meta},
+    )
+    return TemporalSystem(
+        model=model,
+        activity_optim=a_opt,
+        hier_state=hier_state,
+        step_fn=step_fn,
+        latent_nodes=nodes,
+        hier_config=resolved_hcfg,
+        metadata=meta,
+    )
+
+
+def save_hierarchy_checkpoint(
+    model: GraphModel,
+    hier_state: MemoryHierarchyState,
+    latent_nodes: Sequence[str],
+    hier_config: MemoryHierarchyConfig,
+    *,
+    path: Optional[Union[str, Path]] = None,
+    root: Optional[Union[str, Path]] = None,
+    metadata: Optional[Mapping[str, Any]] = None,
+    opt_state: Any = None,
+    obs_node: str = "obs",
+) -> Path:
+    """Save a complete 3-tier checkpoint (GraphModel + opt_state + MemoryHierarchyState
+    + resolved JSON metadata) into one checkpoint directory.
+
+    The saved directory remains 100% compatible with `GraphModel.load_checkpoint`
+    while also storing `memory_hierarchy.json` and `memory_hierarchy.eqx` for
+    lossless resumption via `load_hierarchy_checkpoint`.
+    """
+    nodes = tuple(latent_nodes)
+    auto_meta = hierarchy_metadata(model, nodes, hier_config, obs_node=obs_node)
+    merged_meta = {**auto_meta, **(dict(metadata) if metadata else {})}
+
+    ckpt_dir = model.save_checkpoint(
+        path=path,
+        root=root,
+        metadata=merged_meta,
+        opt_state=opt_state,
+        activities=hier_state.states,
+    )
+    hier_meta = {
+        "latent_nodes": list(nodes),
+        "obs_node": obs_node,
+        "config": _json_safe(asdict(hier_config)),
+    }
+    (ckpt_dir / "memory_hierarchy.json").write_text(json.dumps(hier_meta, indent=4))
+    eqx.tree_serialise_leaves(ckpt_dir / "memory_hierarchy.eqx", hier_state)
+    return ckpt_dir
+
+
+def _reconstruct_hierarchy_config(raw: Mapping[str, Any]) -> MemoryHierarchyConfig:
+    """Reconstruct a hashable `MemoryHierarchyConfig` from its JSON dict."""
+    t_raw = dict(raw["titans_config"])
+    t_raw["chunk_periods"] = tuple(int(c) for c in t_raw["chunk_periods"])
+    w_raw = dict(raw["wmcahn_config"])
+    top = dict(raw)
+    top["titans_config"] = TitansHopeConfig(**t_raw)
+    top["wmcahn_config"] = WhitenedSequenceMemoryConfig(**w_raw)
+    return MemoryHierarchyConfig(**top)
+
+
+def load_hierarchy_checkpoint(
+    path: Union[str, Path],
+    *,
+    optim: Optional[optax.GradientTransformation] = None,
+    key: Optional[PRNGKeyArray] = None,
+) -> LoadedHierarchyCheckpoint:
+    """Restore a complete 3-tier checkpoint saved by `save_hierarchy_checkpoint`."""
+    ckpt_dir = Path(path)
+    loaded = GraphModel.load_checkpoint(ckpt_dir, key=key, optim=optim)
+    hier_json = json.loads((ckpt_dir / "memory_hierarchy.json").read_text())
+    nodes = tuple(hier_json["latent_nodes"])
+    obs_node = hier_json.get("obs_node", "obs")
+    hcfg = _reconstruct_hierarchy_config(hier_json["config"])
+
+    skeleton, _, resolved_hcfg = init_memory_hierarchy(
+        loaded.model, latent_nodes=nodes, config=hcfg, obs_node=obs_node, key=key or jr.PRNGKey(0),
+    )
+    hier_state = eqx.tree_deserialise_leaves(ckpt_dir / "memory_hierarchy.eqx", skeleton)
+    return LoadedHierarchyCheckpoint(
+        model=loaded.model,
+        hier_state=hier_state,
+        latent_nodes=nodes,
+        hier_config=resolved_hcfg,
+        metadata=loaded.metadata,
+        opt_state=loaded.opt_state,
+    )
+
+
 def reset_hierarchy_trajectory(hier_state: MemoryHierarchyState, model: GraphModel) -> MemoryHierarchyState:
     """Reset transient per-episode hidden states (`states`, `has_prev`) while
     preserving all learned Tier-2 (Titans/HOPE) and Tier-3 (W-MCAHN) memories."""
@@ -292,10 +577,11 @@ def refresh_memory_hierarchy(
     config: MemoryHierarchyConfig = MemoryHierarchyConfig(),
     *,
     activity_optim: Optional[optax.GradientTransformation] = None,
-    n_infer_steps: int = 15,
+    n_infer_steps: Optional[int] = None,
     obs_node: str = "obs",
 ) -> MemoryHierarchyState:
     """Re-encode Tier-3 W-MCAHN observation anchors through updated `model` weights."""
+    steps_eff = recommended_n_infer_steps(model) if n_infer_steps is None else int(n_infer_steps)
     closed_gates = {
         s.name: jnp.asarray(0.0, dtype=jnp.float32)
         for s in model.config.node_specs
@@ -307,7 +593,7 @@ def refresh_memory_hierarchy(
         latent_nodes,
         mem_config=config.wmcahn_config,
         activity_optim=activity_optim,
-        n_infer_steps=n_infer_steps,
+        n_infer_steps=steps_eff,
         obs_node=obs_node,
         modulator_gates=closed_gates,
     )
@@ -320,22 +606,13 @@ def make_memory_hierarchy_step(
     config: MemoryHierarchyConfig = MemoryHierarchyConfig(),
     *,
     param_optim: Optional[optax.GradientTransformation] = None,
-    n_infer_steps: int = 15,
+    n_infer_steps: Optional[int] = None,
     obs_node: str = "obs",
 ):
     """Build a single JIT-compiled online step executing the full 3-tier hierarchy.
 
-    On each frame $t$:
-      1. Runs Tier 1 (`tPC-H` + Orthogonal DPC) unassisted prior and computes
-         online normalised surprise gates $g_t$ (automatically driving adaptive
-         `DpcModulatorNode`s with zero manual gate plumbing).
-      2. Queries Tier 2 (Titans/HOPE CMS) and Tier 3 (W-MCAHN, branch-aware).
-      3. Arbitrates prediction & soft `external_priors` across tiers:
-         Tier 3 (1-shot confident hit) > Tier 2 (if warmed up & beating Tier 1)
-         > Tier 1 (smooth neocortical world model).
-      4. Settles $\\hat{z}_t$, optionally updates Tier-1 weights (`param_optim`),
-         updates Tier 2 (Titans momentum + HOPE multi-frequency CMS chunks),
-         and updates Tier 3 (surprise-gated write + reconsolidation + TTL decay).
+    When `n_infer_steps` is `None`, automatically scales settling iterations to
+    `model`'s temporal depth (`max(15, num_hidden + 6)`).
     """
     nodes = tuple(latent_nodes)
 
@@ -349,6 +626,7 @@ def make_memory_hierarchy_step(
         control_input: Optional[Array] = None,
         key: Optional[PRNGKeyArray] = None,
     ):
+        steps_eff = recommended_n_infer_steps(model) if n_infer_steps is None else int(n_infer_steps)
         states_prev = hier_state.states
         has_prev = hier_state.has_prev
         obs_curr = observation[obs_node]
@@ -380,7 +658,7 @@ def make_memory_hierarchy_step(
         )
         tier2_mse = jnp.mean((obs_curr - y_hat_t2) ** 2)
 
-        # 3. Query Tier 3 (Upgraded W-MCAHN) using residual lower-tier error (what neither T1 nor T2 predicted!)
+        # 3. Query Tier 3 (Upgraded W-MCAHN) using residual lower-tier error
         best_lower_mse = jnp.minimum(
             tier1_mse,
             jnp.where(jnp.asarray(config.enable_titans_hope) & t2_res.ready, tier2_mse, tier1_mse),
@@ -408,7 +686,10 @@ def make_memory_hierarchy_step(
         use_t3 = t3_hit
         use_t2 = (~use_t3) & t2_beats_t1
 
-        active_tier = jnp.where(use_t3, jnp.asarray(2, dtype=jnp.int32), jnp.where(use_t2, jnp.asarray(1, dtype=jnp.int32), jnp.asarray(0, dtype=jnp.int32)))
+        active_tier = jnp.where(
+            use_t3, jnp.asarray(2, dtype=jnp.int32),
+            jnp.where(use_t2, jnp.asarray(1, dtype=jnp.int32), jnp.asarray(0, dtype=jnp.int32)),
+        )
         y_hat_combined = jnp.where(use_t3, y_hat_t3, jnp.where(use_t2, y_hat_t2, y_hat_t1[obs_node]))
         combined_mse = jnp.where(use_t3, tier3_mse, jnp.where(use_t2, tier2_mse, tier1_mse))
 
@@ -428,7 +709,7 @@ def make_memory_hierarchy_step(
         # 5. Settle Tier-1 GraphModel states
         states_curr = model.settle_scan(
             activity_optim, states_prev, observation, control_input,
-            n_steps=n_infer_steps, modulator_gates=mod_gates, external_priors=ext_priors,
+            n_steps=steps_eff, modulator_gates=mod_gates, external_priors=ext_priors,
         )
         z_curr = pack_context(states_curr, nodes)
 
@@ -442,7 +723,6 @@ def make_memory_hierarchy_step(
 
         # 7. Update Tier 2 (Titans/HOPE CMS) online with surprise signal
         if config.enable_titans_hope:
-            # Blend adaptive DPC gate with W-MCAHN surprise z-score into [0, 1]
             surp_sig = jnp.maximum(max_gate, jax.nn.sigmoid(surprise_z - 1.0))
             titans_next, t2_lat_mse = update_titans_hope_memory(
                 hier_state.titans, z_prev, z_curr, config.titans_config,
@@ -452,7 +732,7 @@ def make_memory_hierarchy_step(
             titans_next = hier_state.titans
             t2_lat_mse = jnp.asarray(0.0, dtype=jnp.float32)
 
-        # 8. Update Tier 3 (W-MCAHN: reconsolidate, surprise-gated write, TTL decay)
+        # 8. Update Tier 3 (W-MCAHN: reconsolidate, residual-gated write, TTL decay)
         if config.enable_wmcahn:
             t3_improved = t3_hit & (tier3_mse < best_lower_mse * 0.98)
             wm_state = reconsolidate_whitened_sequence_memory(

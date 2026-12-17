@@ -83,7 +83,7 @@ class TitansHopeConfig:
             into `GraphModel.settle_scan`.
         warmup_steps: Minimum updates before the memory reports `confident=True`.
     """
-    hidden_dim: int = 64
+    hidden_dim: Optional[int] = None
     num_layers: int = 2
     chunk_periods: Tuple[int, ...] = (1, 4, 16)
     agg_mode: str = "precision_weighted"
@@ -106,7 +106,7 @@ class TitansHopeConfig:
         object.__setattr__(self, "chunk_periods", tuple(int(c) for c in self.chunk_periods))
         if self.num_layers not in (1, 2):
             raise ValueError(f"num_layers must be 1 or 2, got {self.num_layers}")
-        if self.hidden_dim < 1:
+        if self.hidden_dim is not None and self.hidden_dim < 1:
             raise ValueError(f"hidden_dim must be >= 1, got {self.hidden_dim}")
         if not self.chunk_periods or any(c < 1 for c in self.chunk_periods):
             raise ValueError(f"chunk_periods must be non-empty positive ints, got {self.chunk_periods}")
@@ -166,6 +166,19 @@ class TitansHopeMemoryState(eqx.Module):
 # Pure-JAX Titans + HOPE CMS Primitives
 # --------------------------------------------------------------------------- #
 
+def auto_titans_hidden_dim(dim: int) -> int:
+    """Scale Titans/HOPE MLP hidden width to packed latent dimension `dim`."""
+    return max(32, min(256, 2 * int(dim)))
+
+
+def resolve_titans_config(dim: int, config: TitansHopeConfig = TitansHopeConfig()) -> TitansHopeConfig:
+    """Return a concrete `TitansHopeConfig` with `hidden_dim` resolved from `dim`."""
+    if config.hidden_dim is not None:
+        return config
+    from dataclasses import replace
+    return replace(config, hidden_dim=auto_titans_hidden_dim(dim))
+
+
 def _init_block(dim: int, config: TitansHopeConfig, key: PRNGKeyArray) -> NeuralMemoryBlock:
     k1, k2 = jr.split(key)
     if config.num_layers == 1:
@@ -176,7 +189,7 @@ def _init_block(dim: int, config: TitansHopeConfig, key: PRNGKeyArray) -> Neural
             normalize_keys=config.normalize_keys,
             residual_scale=config.residual_scale,
         )
-    H = config.hidden_dim
+    H = auto_titans_hidden_dim(dim) if config.hidden_dim is None else config.hidden_dim
     # Standard Kaiming/He scale on input projection, near-zero output projection so t=0 starts clean
     w1 = jr.normal(k1, (H, dim), dtype=jnp.float32) * (1.0 / jnp.sqrt(float(dim)))
     b1 = jnp.zeros((H,), dtype=jnp.float32)

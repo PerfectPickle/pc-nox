@@ -52,7 +52,7 @@ from pc_nox.models.graph.model import GraphModel, States
 
 _HI = jax.lax.Precision.HIGHEST
 
-WHITEN_MODES = ("sherman_morrison", "low_rank_diag", "exact", "none")
+WHITEN_MODES = ("sherman_morrison", "low_rank_diag", "exact", "none", "auto")
 RECALL_MODES = ("softmax", "top1", "sample", "branch_aware")
 
 
@@ -72,8 +72,8 @@ class WhitenedSequenceMemoryConfig:
     capacity: int = 512
     beta: float = 20.0
     similarity: str = "whitened_cosine"    # "whitened_cosine" | "whitened_dot" | "cosine" | "dot"
-    whiten_mode: str = "sherman_morrison"  # "sherman_morrison" | "low_rank_diag" | "exact" | "none"
-    whiten_rank: int = 16                  # rank r for "low_rank_diag" (O(D*r) scaling)
+    whiten_mode: str = "sherman_morrison"  # "sherman_morrison" | "low_rank_diag" | "exact" | "none" | "auto"
+    whiten_rank: Optional[int] = None      # rank r for "low_rank_diag"; None -> auto-scaled from D
     whiten_ridge: float = 1e-2             # ridge regularisation lambda > 0
     whiten_center: bool = False            # False = tPC second-moment whitening; True = centered covariance
     cov_ewma_decay: float = 0.0            # 0.0 = exact cumulative; >0 = EWMA forgetting
@@ -108,7 +108,7 @@ class WhitenedSequenceMemoryConfig:
             )
         if self.whiten_mode not in WHITEN_MODES:
             raise ValueError(f"whiten_mode must be one of {WHITEN_MODES}, got {self.whiten_mode!r}")
-        if self.whiten_rank < 1:
+        if self.whiten_rank is not None and self.whiten_rank < 1:
             raise ValueError(f"whiten_rank must be >= 1, got {self.whiten_rank}")
         if self.whiten_ridge <= 0.0:
             raise ValueError(f"whiten_ridge must be > 0, got {self.whiten_ridge}")
@@ -148,6 +148,28 @@ class WhitenedSequenceMemoryState(eqx.Module):
 # Online Whitening (Sherman-Morrison, Low-Rank+Diag Woodbury, Exact) & W-MCAHN
 # --------------------------------------------------------------------------- #
 
+def auto_whiten_rank(dim: int) -> int:
+    """Scale low-rank Woodbury whitening rank `r` to packed latent dimension `dim`."""
+    return min(int(dim), max(8, min(32, int(dim) // 16)))
+
+
+def resolve_wmcahn_config(
+    dim: int,
+    config: WhitenedSequenceMemoryConfig = WhitenedSequenceMemoryConfig(),
+    *,
+    low_rank_threshold: int = 256,
+) -> WhitenedSequenceMemoryConfig:
+    """Resolve `"auto"` `whiten_mode` and `None` `whiten_rank` from latent dimension `dim`."""
+    from dataclasses import replace
+    mode = config.whiten_mode
+    if mode == "auto":
+        mode = "low_rank_diag" if dim > low_rank_threshold else "sherman_morrison"
+    rank = auto_whiten_rank(dim) if config.whiten_rank is None else min(int(config.whiten_rank), dim)
+    if mode == config.whiten_mode and rank == config.whiten_rank:
+        return config
+    return replace(config, whiten_mode=mode, whiten_rank=rank)
+
+
 def init_whitened_sequence_memory(
     dim: int,
     config: WhitenedSequenceMemoryConfig = WhitenedSequenceMemoryConfig(),
@@ -163,16 +185,17 @@ def init_whitened_sequence_memory(
             `(obs_{t-1}, obs_t)` per slot for drift-resistant key refresh via
             `refresh_whitened_sequence_memory`. Set `0` (default) to disable.
     """
-    C = config.capacity
-    inv_ridge = jnp.asarray(1.0 / config.whiten_ridge, dtype=jnp.float32)
+    cfg = resolve_wmcahn_config(dim, config)
+    C = cfg.capacity
+    inv_ridge = jnp.asarray(1.0 / cfg.whiten_ridge, dtype=jnp.float32)
     # Avoid allocating a D x D matrix when using O(D*r) low_rank_diag or unwhitened modes
-    if config.whiten_mode == "sherman_morrison":
+    if cfg.whiten_mode == "sherman_morrison":
         precision = jnp.eye(dim, dtype=jnp.float32) * inv_ridge
     else:
         precision = jnp.ones((1, 1), dtype=jnp.float32)
 
-    r = min(config.whiten_rank, dim) if config.whiten_mode == "low_rank_diag" else 1
-    lr_diag = jnp.full((dim,), config.whiten_ridge, dtype=jnp.float32)
+    r = min(int(cfg.whiten_rank), dim) if cfg.whiten_mode == "low_rank_diag" else 1
+    lr_diag = jnp.full((dim,), cfg.whiten_ridge, dtype=jnp.float32)
     lr_factors = jnp.zeros((dim, r), dtype=jnp.float32)
 
     return WhitenedSequenceMemoryState(

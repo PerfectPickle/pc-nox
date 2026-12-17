@@ -16,3 +16,4 @@
 - [Experimental Fusions Overview](experimental_fusions/README.md)
   - [tPC-H + tPC-E (Nonlinear Hierarchical Eligibility Traces)](experimental_fusions/tpch_tpce.md)
   - [Bidirectional tPC-H, Depth Scaling & Delayed Multi-Horizon Forecasting](experimental_fusions/bidirectional_tpch_and_depth_fusions.md)
+  - [DPC-Modulated $K$-Basis Transitions in tPC-H](experimental_fusions/dpc_k_bases.md)

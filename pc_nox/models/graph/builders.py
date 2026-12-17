@@ -45,6 +45,7 @@ from .config import GraphModelConfig, NodeSpec
 from .nodes.base import NodeBase
 from .nodes.conv import PcnConvNode, CONV_OPTION_KEYS
 from .nodes.input import InputNode
+from .nodes.modulation import MOD_OPTION_KEYS
 from .nodes.pcn import PcnNode
 from .nodes.aux import AuxNode
 # nodes/tpch.py is the ONLY file that imports the tPC-H layers from the tpch package
@@ -201,10 +202,15 @@ def _skip_kwargs(ctx: BuildContext) -> dict:
                 skip_seed=zlib.crc32(f"skip:{ctx.spec.name}".encode()) & 0x7FFFFFFF)
 
 
+def _mod_kwargs(ctx: BuildContext) -> dict:
+    """Extract DPC modulation constructor kwargs from `spec.options`."""
+    return {k: v for k, v in ctx.spec.opts.items() if k in MOD_OPTION_KEYS}
+
+
 @register_node("tpch_control", input_layout="flat")
 def _build_tpch_control(ctx: BuildContext) -> NodeBase:
     s = ctx.spec
-    _no_options(s, SKIP_OPTION_KEYS)
+    _no_options(s, SKIP_OPTION_KEYS | MOD_OPTION_KEYS)
     _require(not s.parents, s, "a control node has no parents")
     _require(len(s.shape) == 1, s, f"shape must be 1-D, got {s.shape}")
     bi = bool(s.bidirectional)
@@ -220,13 +226,14 @@ def _build_tpch_control(ctx: BuildContext) -> NodeBase:
         skip_shape_td=ctx.skip_parents_shape,
         skip_shape_bu=ctx.skip_children_shape if bi else None,
         **_skip_kwargs(ctx),
+        **_mod_kwargs(ctx),
     )
 
 
 @register_node("tpch_hidden", input_layout="flat")
 def _build_tpch_hidden(ctx: BuildContext) -> NodeBase:
     s = ctx.spec
-    _no_options(s, SKIP_OPTION_KEYS)
+    _no_options(s, SKIP_OPTION_KEYS | MOD_OPTION_KEYS)
     _require(bool(s.parents), s, "a hidden node needs at least one parent")
     _require(len(s.shape) == 1, s, f"shape must be 1-D, got {s.shape}")
     bi = bool(s.bidirectional)
@@ -243,6 +250,7 @@ def _build_tpch_hidden(ctx: BuildContext) -> NodeBase:
         skip_shape_td=ctx.skip_parents_shape,
         skip_shape_bu=ctx.skip_children_shape if bi else None,
         **_skip_kwargs(ctx),
+        **_mod_kwargs(ctx),
     )
 
 

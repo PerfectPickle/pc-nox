@@ -4,3 +4,4 @@
 
 - [tPC-H + tPC-E (Nonlinear Hierarchical Eligibility Traces)](tpch_tpce.md) — Generalising tPC-E's leaky integration and eligibility traces from a single linear layer to deep nonlinear tPC-H hierarchies (`"readout"` vs `"accumulate"` trace modes).
 - [Bidirectional tPC-H & Depth-Scaling Fusions](bidirectional_tpch_and_depth_fusions.md) — Combining tPC-H temporal nodes with bPC bottom-up pathways, bidirectional Highway Error Propagation, dual-pathway Auxiliary Skip Neurons, RMSNorm, Meta-PCN, and delayed multi-horizon forecasting.
+- [DPC-Modulated $K$-Basis Transitions in tPC-H](dpc_k_bases.md) — Multiplicative $K$-basis, low-rank, and gain-modulated recurrent transitions (`op_rec`) on `TpchHiddenNode` / `TpchControlNode`, compatible with tPC-E eligibility traces and all depth-scaling features.

@@ -38,7 +38,7 @@ per-node override `NodeSpec.weight_norm`.
 """
 
 import math
-from typing import Callable, List
+from typing import Callable, List, Mapping
 
 import equinox as eqx
 import jax.numpy as jnp
@@ -72,14 +72,20 @@ def tag_in_scope(tag: str, scope: str) -> bool:
 
 def weight_getter(node_name: str, path: str) -> Callable:
     """`f(model) -> the live array at model.nodes[node_name].<path>`, for a
-    dotted `WeightEntry.name` such as "op_td.weight". Used both to read the
-    weight and to tell `eqx.tree_at` where to write the rescaled one."""
+    dotted `WeightEntry.name` such as `'op_td.weight'` or `'op_rec.bases.0'`.
+    Used both to read the weight and to tell `eqx.tree_at` where to write the
+    rescaled one."""
     attrs = path.split(".")
 
     def get(model):
         obj = model.nodes[node_name]
         for a in attrs:
-            obj = getattr(obj, a)
+            if isinstance(obj, Mapping):
+                obj = obj[a]
+            elif a.isdigit():
+                obj = obj[int(a)]
+            else:
+                obj = getattr(obj, a)
         return obj
 
     return get

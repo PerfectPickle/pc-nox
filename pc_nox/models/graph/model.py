@@ -81,9 +81,15 @@ EligibilityTraces = Dict[str, Dict[str, Array]]
 
 
 def _get_attr_path(obj, path: str):
-    """Resolve a dotted attribute path such as `'op_rec.weight'` on `obj`."""
+    """Resolve a dotted attribute/index/key path such as `'op_rec.weight'`,
+    `'op_rec.bases.0'`, or `'mod_gain_nets.rec.op_in.weight'` on `obj`."""
     for part in path.split("."):
-        obj = getattr(obj, part)
+        if isinstance(obj, Mapping):
+            obj = obj[part]
+        elif part.isdigit():
+            obj = obj[int(part)]
+        else:
+            obj = getattr(obj, part)
     return obj
 
 

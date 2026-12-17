@@ -1,4 +1,4 @@
-"""Associative and episodic memory modules for `GraphModel`."""
+"""Associative, episodic, neural continuum, and hierarchical memory modules for `GraphModel`."""
 
 from .episodic import (
     EpisodicMemoryConfig,
@@ -18,6 +18,25 @@ from .episodic import (
     reconsolidate_episodic_memory,
     unpack_context,
     write_episodic_memory,
+)
+from .hierarchy import (
+    MemoryHierarchyConfig,
+    MemoryHierarchyState,
+    default_latent_nodes,
+    init_memory_hierarchy,
+    make_memory_hierarchy_step,
+    make_recommended_temporal_model,
+    refresh_memory_hierarchy,
+    reset_hierarchy_trajectory,
+)
+from .titans_hope import (
+    NeuralMemoryBlock,
+    TitansHopeConfig,
+    TitansHopeMemoryState,
+    TitansRecallResult,
+    init_titans_hope_memory,
+    query_titans_hope_memory,
+    update_titans_hope_memory,
 )
 from .whitened_sequence import (
     BranchRecallResult,
@@ -40,8 +59,14 @@ __all__ = [
     "BranchRecallResult",
     "EpisodicMemoryConfig",
     "EpisodicMemoryState",
+    "MemoryHierarchyConfig",
+    "MemoryHierarchyState",
+    "NeuralMemoryBlock",
     "RecallResult",
     "SegmentTrackerState",
+    "TitansHopeConfig",
+    "TitansHopeMemoryState",
+    "TitansRecallResult",
     "WhitenedSequenceMemoryConfig",
     "WhitenedSequenceMemoryState",
     "compute_whitening_stats",
@@ -50,22 +75,31 @@ __all__ = [
     "cue_dim",
     "decay_episodic_memory",
     "decay_whitened_sequence_memory",
+    "default_latent_nodes",
     "init_episodic_memory",
+    "init_memory_hierarchy",
     "init_segment_tracker",
+    "init_titans_hope_memory",
     "init_whitened_sequence_memory",
     "make_episodic_step",
+    "make_memory_hierarchy_step",
+    "make_recommended_temporal_model",
     "make_sequence_memory_step",
     "memorise_sequence_oneshot",
     "pack_context",
     "query_episodic_memory",
+    "query_titans_hope_memory",
     "query_top_k_branches",
     "query_whitened_sequence_memory",
     "recall_arbitrary_sequence",
     "recall_sequence",
     "reconsolidate_episodic_memory",
     "reconsolidate_whitened_sequence_memory",
+    "refresh_memory_hierarchy",
     "refresh_whitened_sequence_memory",
+    "reset_hierarchy_trajectory",
     "unpack_context",
+    "update_titans_hope_memory",
     "write_episodic_memory",
     "write_whitened_sequence_memory",
 ]

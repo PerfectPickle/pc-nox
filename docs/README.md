@@ -21,3 +21,4 @@
   - [Orthogonal DPC Modulators & Adaptive Surprise-Gated Dynamics](experimental_fusions/orthogonal_dpc.md)
   - [Automatic Modern-Hopfield Episodic Memory for Orthogonal DPC + tPC-H](experimental_fusions/dpc_episodic_memory.md)
   - [1-Shot Arbitrary Sequence Memory for tPC-H (Whitened-MCAHN)](experimental_fusions/whitened_sequence_memory.md)
+  - [Titans / HOPE Continuum Neural Memory & Unified 3-Tier Memory Hierarchy](experimental_fusions/titans_hope_hierarchy.md)

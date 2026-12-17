@@ -81,3 +81,10 @@ opt_state = p_opt.init(eqx.filter(model, eqx.is_array))
 
 train_run = make_train_run_traced_adaptive(p_opt, a_opt, n_infer_steps=15, run_length=50)
 ```
+
+## Practical Assessment & Gotchas
+
+- **Best general-purpose upgrade to `tPC-H`:** Start with a **single global** `DpcModulatorNode` (`dim=4..8`) modulating only the **fast lower hidden layers** (`h0, h1`), leaving Stage-1 leaky/traced `core` unmodulated.
+- **`Gain` vs. `LowRank`:** Use `mod_mode="gain"` (FiLM) as the default for multi-step rollouts and high-dimensional/visual models; use `mod_mode="low_rank"` (`K=4, r=4`) for sharpest 1-step discrete regime switching.
+- **Global vs. Per-Layer:** On compact stacks, a single global modulator beat per-layer modulators on zero-shot compositional rollouts (`0.0761` vs `0.0829`) with lower overhead. Use `add_per_layer_dpc_modulators` only on deep multi-timescale stacks where layer dynamics switch on separate clocks.
+- **`adaptive` gate guard:** Calling `settle_scan` / `settle_diffrax` (or standard runners like `make_train_step` / `make_future_train_step_traced`) on an `adaptive` modulator with observed data and `modulator_gates=None` emits a `UserWarning`, because omitting gates leaves the modulator locked at `alpha_min`. Either use `adaptive_dpc.py` runners, pass `modulator_gates` explicitly, or switch to `dynamics_mode="sticky"` when using standard/future runners. See the [Architecture Selection Guide](../architecture_selection_guide.md).

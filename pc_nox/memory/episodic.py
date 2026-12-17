@@ -493,6 +493,16 @@ def make_episodic_step(
 # Cue-Triggered Open-Loop Sequence Recall (Generalised DPC Fig. 5 / SI Fig. B)
 # --------------------------------------------------------------------------- #
 
+def _const_adaptive_gates(model: GraphModel, value: float) -> Optional[Dict[str, Array]]:
+    """Build constant `{name: value}` gates for all adaptive DPC modulators."""
+    gates = {
+        s.name: jnp.asarray(value, dtype=jnp.float32)
+        for s in model.config.node_specs
+        if model.nodes[s.name].supports_adaptive_gate
+    }
+    return gates or None
+
+
 def recall_sequence(
     model: GraphModel,
     mem: EpisodicMemoryState,
@@ -522,9 +532,14 @@ def recall_sequence(
     """
     a_opt = optax.sgd(0.15) if activity_optim is None else activity_optim
     zeros = GraphModel.zero_activities(model.config)
+    open_gates = _const_adaptive_gates(model, 1.0)
+    closed_gates = _const_adaptive_gates(model, 0.0)
 
     # Settle cue frame to extract onset cue (or directly from obs)
-    st0 = model.settle_scan(a_opt, zeros, cue_observation, control_input, n_steps=n_infer_steps)
+    st0 = model.settle_scan(
+        a_opt, zeros, cue_observation, control_input,
+        n_steps=n_infer_steps, modulator_gates=open_gates,
+    )
     q_key = _extract_cue(cue_node, st0, cue_observation)
     recall = query_episodic_memory(mem, q_key, mem_config)
     recalled_ctx = unpack_context(model, recall.value, context_nodes)
@@ -536,7 +551,8 @@ def recall_sequence(
     ext_priors = {k: (recalled_ctx[k], jnp.asarray(10.0)) for k in context_nodes}
     st_anchor = model.settle_scan(
         a_opt, zeros, cue_observation, control_input,
-        n_steps=n_infer_steps, states_init=st_seed, external_priors=ext_priors,
+        n_steps=n_infer_steps, states_init=st_seed,
+        modulator_gates=closed_gates, external_priors=ext_priors,
     )
     # Pin recalled context cleanly at anchor before open-loop rollout
     st_anchor = {k: (recalled_ctx[k] if k in recalled_ctx else v) for k, v in st_anchor.items()}
@@ -586,6 +602,7 @@ def consolidate_replay(
     top_indices = jnp.argsort(priority)[::-1][:k]
 
     zeros = GraphModel.zero_activities(model.config)
+    closed_gates = _const_adaptive_gates(model, 0.0)
     total_e = jnp.asarray(0.0)
     n_used = 0
 
@@ -601,7 +618,10 @@ def consolidate_replay(
         elif cue_node == obs_node:
             cue_obs = {obs_node: jnp.reshape(mem.keys[idx], model.config.spec(obs_node).shape)}
             ext_priors = {name: (ctx[name], jnp.asarray(10.0)) for name in context_nodes}
-            st = model.settle_scan(a_opt, zeros, cue_obs, n_steps=n_infer_steps, states_init=st, external_priors=ext_priors)
+            st = model.settle_scan(
+                a_opt, zeros, cue_obs, n_steps=n_infer_steps,
+                states_init=st, modulator_gates=closed_gates, external_priors=ext_priors,
+            )
             st = {name: (ctx[name] if name in ctx else val) for name, val in st.items()}
 
         # Generate pseudo-observations open-loop, then consolidate weights with local PC
@@ -610,9 +630,11 @@ def consolidate_replay(
             st_pred = model.init_activities(st_prev, None, None, "td")
             _, y_pseudo = model.predict(st_prev, st_pred, None, None)
             pseudo_obs = {obs_node: jax.lax.stop_gradient(y_pseudo[obs_node])}
-            st_curr = model.settle_scan(a_opt, st_prev, pseudo_obs, n_steps=n_infer_steps)
-            e = model.energy_fn(st_prev, st_curr, pseudo_obs)
-            grads = model.param_grad(st_prev, st_curr, pseudo_obs)
+            st_curr = model.settle_scan(
+                a_opt, st_prev, pseudo_obs, n_steps=n_infer_steps, modulator_gates=closed_gates,
+            )
+            e = model.energy_fn(st_prev, st_curr, pseudo_obs, modulator_gates=closed_gates)
+            grads = model.param_grad(st_prev, st_curr, pseudo_obs, modulator_gates=closed_gates)
             updates, param_opt_state = param_optim.update(grads, param_opt_state, model)
             model = eqx.apply_updates(model, updates).postprocess_params()
             total_e = total_e + e

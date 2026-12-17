@@ -105,3 +105,9 @@ recalled_frames, confidences = recall_arbitrary_sequence(
     mode="offline", mem_config=mem_cfg, activity_optim=a_opt,
 )
 ```
+
+## Capacity, Associative Role & Practical Limits
+
+- **Capacity controls:** Physical storage capacity is set directly by `WhitenedSequenceMemoryConfig.capacity` (number of transition slots $C$). Theoretical separation capacity of Modern Hopfield softmax retrieval grows exponentially with latent dimension $D$ and inverse temperature `beta`, while effective working-memory lifetime is governed by `ttl_base`, `ttl_decay_rate`, `ttl_evict_threshold`, and `ttl_recall_boost`.
+- **Hetero-associative memory:** W-MCAHN is a whitened **hetero-associative** Modern Continuous Hopfield Network mapping arbitrary key vectors $\mathbf{k}_i$ to value vectors $\mathbf{v}_i$; for sequences, $(\mathbf{k}_i, \mathbf{v}_i) = (\hat{\mathbf{z}}_{t-1}, \hat{\mathbf{z}}_t)$.
+- **Dimension & stationarity guidance:** Keep the packed latent dimension $D \le 512$ so the dense $D \times D$ precision matrix $\mathbf{P}$ remains tiny and fast on GPU (attach to upper dense/pooled nodes in convolutional models). For very long non-stationary streams with frequent slot eviction, use `cov_ewma_decay > 0` or `whiten_mode="exact"` so evicted keys fade out of $\mathbf{P}$. See the [Architecture Selection Guide](../architecture_selection_guide.md).

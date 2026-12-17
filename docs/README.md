@@ -5,6 +5,7 @@
 ## Contents
 
 ### Core Guides
+- [Architecture Selection Guide (Recommended Defaults)](architecture_selection_guide.md) — Task-to-architecture decision matrix, the recommended Complementary Learning Systems stack (`Orthogonal DPC tPC-H` + `W-MCAHN`), and an honest guide to what to use vs. skip.
 - [GraphModel Architecture & API](graph_model.md) — `NodeSpec`, `GraphModelConfig`, node kinds, spec builders (`utils/node_specs.py`), runners, grouped optimisers, and checkpointing.
 - [Bidirectional Predictive Coding (bPC)](bidirectional_pc.md) — Top-down and bottom-up pathways, per-path precisions, `release`d modalities, and dual initialisation sweeps (Oliviers et al., ICLR 2026).
 - [Depth Scaling: HEP, RMSNorm & Auxiliary Skip Neurons](depth_scaling.md) — Highway Error Propagation (Mohammadi & Ororbia, 2026), RMS activity normalisation, and synchronised residual skip connections (Qi et al., 2025).

@@ -9,10 +9,12 @@ import optax
 import pytest
 
 from pc_nox.memory import (
+    HierarchyStateHistory,
     MemoryHierarchyConfig,
     TitansHopeConfig,
     WhitenedSequenceMemoryConfig,
     build_temporal_system,
+    default_latent_nodes,
     init_memory_hierarchy,
     init_titans_hope_memory,
     load_hierarchy_checkpoint,
@@ -25,7 +27,7 @@ from pc_nox.memory import (
     update_titans_hope_memory,
 )
 from pc_nox.models.graph import GraphModel
-from pc_nox.utils.node_specs import make_tpch_config
+from pc_nox.utils.node_specs import layer_widths, make_tpch_config
 
 
 # --------------------------------------------------------------------------- #
@@ -294,4 +296,123 @@ def test_build_temporal_system_auto_defaults_and_checkpoint_roundtrip(tmp_path):
     plain = GraphModel.load_checkpoint(ckpt_dir, optim=p_opt)
     assert plain.model.config == model.config
     assert plain.metadata["run_tag"] == "unit_test"
+
+
+def test_constant_width_profile_and_deep_default_latent_nodes():
+    widths = layer_widths(12, 48, 6, profile="constant")
+    assert widths == (12, 12, 12, 12, 12, 48)
+
+    sys = build_temporal_system(
+        obs_dim=20,
+        num_hidden=8,
+        min_width=12,
+        width_profile="constant",
+        fast_bottom_layers=2,
+        max_delay=20,
+        max_delay_bottom=4,
+        highway_every=2,
+        skip_span=3,
+        enable_titans_hope=False,
+        enable_wmcahn=False,
+    )
+    assert sys.model.config.spec("h0").shape == (12,)
+    assert sys.model.config.spec("h7").shape == (12,)
+    assert sys.model.config.spec("obs").shape == (20,)
+    # Deep stack selects (core, mid, bottom) by default
+    nodes = default_latent_nodes(sys.model)
+    assert nodes == ("core", "h3", "h7")
+    assert sys.latent_nodes == ("core", "h3", "h7")
+    # fast_bottom_layers=2 leaves h6, h7 non-leaky and upper layers log-spaced traced
+    assert sys.model.config.spec("h7").alpha is None
+    assert sys.model.config.spec("h6").alpha is None
+    assert isinstance(sys.model.config.spec("core").alpha, tuple)
+    assert sys.model.config.trace_mode == "accumulate"
+
+
+def test_hierarchy_fast_bottom_traced_future_horizons_and_ckpt(tmp_path):
+    p_opt = optax.adamw(1e-3)
+    sys = build_temporal_system(
+        obs_dim=10,
+        num_hidden=4,
+        min_width=12,
+        width_profile="constant",
+        fast_bottom_layers=2,
+        max_delay=12,
+        max_delay_bottom=4,
+        highway_every=2,
+        skip_span=2,
+        enable_dpc_modulator=True,
+        enable_titans_hope=True,
+        enable_wmcahn=True,
+        param_optim=p_opt,
+        activity_optim_fn=optax.adam,
+        activity_lr=1e-2,
+        future_horizons=(3,),
+        pc_weight=1.0,
+        future_weight=1.0,
+        n_infer_steps=10,
+        key=jr.PRNGKey(7),
+    )
+    assert sys.metadata["future_horizons"] == [3]
+    opt_state = p_opt.init(eqx.filter(sys.model, eqx.is_array))
+    model, hier = sys.model, sys.hier_state
+    hist = HierarchyStateHistory(model, horizons=(3,))
+
+    rng = np.random.default_rng(11)
+    infos = []
+    for t in range(6):
+        anchors, valid = hist.anchors()
+        obs = {"obs": jnp.asarray(rng.normal(0.0, 0.5, (10,)).astype(np.float32))}
+        model, opt_state, hier, info = sys.step_fn(
+            model, hier, obs, param_opt_state=opt_state, anchors=anchors, valid=valid, key=jr.PRNGKey(t),
+        )
+        hist.push(hier.states)
+        infos.append(info)
+        assert jnp.isfinite(info["energy_before"])
+        assert jnp.isfinite(info["energy_after"])
+        assert info["y_hat_after"].shape == (10,)
+        assert 3 in info["forecasts"]
+        assert jnp.isfinite(info["future_losses"][3])
+
+    # Before horizon fills (<3), future_losses[3] == 0; at step >=3 it is > 0
+    assert float(infos[0]["future_losses"][3]) == 0.0
+    assert float(infos[4]["future_losses"][3]) > 0.0
+
+    ckpt = save_hierarchy_checkpoint(
+        model, hier, sys.latent_nodes, sys.hier_config,
+        path=tmp_path / "traced_fut_ckpt", opt_state=opt_state,
+    )
+    loaded = load_hierarchy_checkpoint(ckpt, optim=p_opt)
+    for k_tr in hier.eligibility["core"]:
+        assert jnp.allclose(loaded.hier_state.eligibility["core"][k_tr], hier.eligibility["core"][k_tr])
+
+
+def test_barebones_tpch_toggle():
+    p_opt = optax.adamw(1e-3)
+    sys = build_temporal_system(
+        obs_dim=8,
+        num_hidden=4,
+        min_width=8,
+        width_profile="constant",
+        leaky_top_layers=0,
+        fast_bottom_layers=None,
+        enable_dpc_modulator=False,
+        enable_titans_hope=False,
+        enable_wmcahn=False,
+        highway_every=None,
+        skip_span=None,
+        orthogonal_penalty=0.0,
+        param_optim=p_opt,
+        n_infer_steps=8,
+    )
+    assert "dpc_mod" not in sys.model.nodes
+    assert sys.model.config.orthogonal_penalty == 0.0
+    assert sys.model.config.trace_mode == "readout"
+    assert all(s.alpha is None for s in sys.model.config.node_specs if not s.clamped)
+
+    opt_state = p_opt.init(eqx.filter(sys.model, eqx.is_array))
+    obs = {"obs": jnp.ones((8,), dtype=jnp.float32)}
+    m2, o2, h2, info = sys.step_fn(sys.model, sys.hier_state, obs, param_opt_state=opt_state)
+    assert int(info["active_tier"]) == 0
+    assert jnp.isfinite(info["combined_mse"])
 

@@ -78,7 +78,7 @@ from pc_nox.models.graph.config import GraphModelConfig, NodeSpec
 Shape = Union[int, Tuple[int, ...]]
 Selector = Union[str, Iterable[str], Callable[[NodeSpec], bool]]
 
-WIDTH_PROFILES = ("linear", "hourglass", "barrel")
+WIDTH_PROFILES = ("linear", "hourglass", "barrel", "constant")
 SKIP_VIA = ("aux", "direct")
 AUX_WIRING = ("skip", "parents")
 PLACEMENTS = ("outer", "inner")
@@ -103,6 +103,7 @@ def layer_widths(first: int, last: int, num_layers: int, profile: str = "linear"
             "linear"    straight-line interpolation from `first` to `last`.
             "hourglass" the linear value, shrunk smoothly to half in the middle.
             "barrel"    the linear value, grown smoothly to double in the middle.
+            "constant"  uniform width `first` for every non-leaf layer, keeping `last` exact.
         min_width: Floor applied to INTERIOR layers (end layers are never changed).
     """
     if profile not in WIDTH_PROFILES:
@@ -113,6 +114,8 @@ def layer_widths(first: int, last: int, num_layers: int, profile: str = "linear"
         raise ValueError("first, last and min_width must be >= 1")
     if num_layers == 1:
         return (first,)
+    if profile == "constant":
+        return (first,) * (num_layers - 1) + (last,)
     widths: List[int] = []
     for i in range(num_layers):
         t = i / (num_layers - 1)                       # 0 at `first`, 1 at `last`

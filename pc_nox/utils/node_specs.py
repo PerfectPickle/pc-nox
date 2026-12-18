@@ -82,7 +82,7 @@ WIDTH_PROFILES = ("linear", "hourglass", "barrel", "constant")
 SKIP_VIA = ("aux", "direct")
 AUX_WIRING = ("skip", "parents")
 PLACEMENTS = ("outer", "inner")
-_SPATIAL_KINDS = ("pcn_conv",)      # node kinds that join several inputs along channels, so they need a shared H x W
+_SPATIAL_KINDS = ("pcn_conv", "tpch_conv")      # node kinds that join several inputs along channels, so they need a shared H x W
 _RESERVED = ("name", "kind", "shape", "parents")
 
 
@@ -1604,6 +1604,200 @@ def make_conv_classifier_specs(
                            highway_every, highway_offset, skip_span, skip_kwargs)
 
 
+def make_tpch_conv_specs(
+    obs_shape: Tuple[int, int, int],
+    channels: Sequence[int],
+    *,
+    core_dim: Optional[int] = None,
+    core_alpha: Optional[Union[float, Sequence[float], str]] = None,
+    max_delay: float = 30.0,
+    kernel_size: Union[int, Sequence[int]] = 3,
+    rec_kernel_size: Union[int, Sequence[int]] = 3,
+    top_spatial: int = 4,
+    strides: Optional[Sequence[int]] = None,
+    td_act_fn: Optional[str] = None,
+    bu_act_fn: Optional[str] = None,
+    obs_act_fn: str = "identity",
+    obs_energy: str = "pc",
+    bidirectional: Optional[bool] = None,
+    highway_every: Optional[int] = None,
+    highway_offset: int = 0,
+    skip_span: Optional[int] = None,
+    skip_every: Optional[int] = None,
+    skip_via: Optional[str] = "aux",
+    bu_skip_via: Optional[str] = None,
+    skip_mode: str = "auto",
+    bu_skip_mode: str = "auto",
+    aux_wiring: str = "skip",
+    skip_placement: str = "outer",
+    bu_skip_placement: str = "outer",
+) -> Tuple[NodeSpec, ...]:
+    """Build a generative temporal convolutional tPC-H hierarchy for `(C, H, W)` video/frame streams.
+
+    The network runs top-down from coarse spatial features to the clamped image observation:
+
+        [core (tpch_control, optional) ->] c0 -> ... -> c{L-1} (tpch_conv) -> obs (pcn_conv, clamped)
+
+    Geometry is solved automatically for any odd or even `obs_shape = (C, H, W)`:
+      * `channels` is specified top-down (coarsest `c0` first, finest `c{L-1}` closest to `obs`),
+        matching `make_tpch_specs`.
+      * Strides (1 or 2, default computed from `obs_shape` down to `top_spatial`) are planned
+        from `obs_shape` upward via `plan_conv_stack`, then inverted so every top-down upsampling
+        `ConvTranspose2d` has exact `td_output_padding` landing on the child's grid (including
+        odd-sided grids like `(1, 23, 32)`), and every bottom-up `Conv2d` matches when
+        `bidirectional=True`.
+      * Each `tpch_conv` layer has a same-grid stride-1 recurrent `Conv2d` (`rec_kernel_size`,
+        default `3`) providing translation-equivariant local motion dynamics.
+      * Passing `core_dim` places a dense `tpch_control` node above `c0` for global context
+        (optionally leaky via `core_alpha`, e.g. `"log_spaced"` or a float in `(0, 1]`).
+
+    Args:
+        obs_shape: `(C, H, W)` of the clamped image observation `obs`.
+        channels: Channel counts from coarsest `c0` to finest `c{L-1}`.
+        core_dim: Optional width of a dense `tpch_control` root node above `c0`.
+            When `None`, `c0` is a parentless `tpch_conv` temporal root.
+        core_alpha: Optional leak rate for `core` (`None`, float in `(0, 1]`,
+            sequence of length `core_dim`, or `"log_spaced"` using `max_delay`).
+        max_delay: Maximum timescale used when `core_alpha="log_spaced"`.
+        kernel_size: Odd spatial kernel size for top-down/bottom-up inter-layer convs
+            (scalar or per-layer sequence in top-down order `c0..c{L-1}`).
+        rec_kernel_size: Odd kernel size for each `tpch_conv`'s recurrent `op_rec`
+            (scalar or per-layer sequence in top-down order).
+        top_spatial: Target size of the larger spatial side at `c0` when `strides` is None.
+        strides: Optional per-layer stride sequence in top-down order (stride applied between
+            layer `i` and its child; `strides[-1]` is between `c{L-1}` and `obs`).
+        td_act_fn, bu_act_fn: Activation overrides for `core` and `tpch_conv` layers.
+        obs_act_fn: Activation on `obs` (default `"identity"` for linear image readout).
+        obs_energy: Energy name on `obs` (default `"pc"`).
+        bidirectional: Optional per-node override (`None` inherits model-wide default).
+        highway_every, highway_offset: Optional HEP checkpoints targeting `obs`.
+        skip_span, skip_every, skip_via, bu_skip_via, skip_mode, bu_skip_mode,
+        aux_wiring, skip_placement, bu_skip_placement: Optional skips over the `c0..c{L-1}` chain.
+
+    Returns:
+        Tuple of `NodeSpec`: `[core,] c0..c{L-1}, obs` plus any skip aux nodes.
+    """
+    obs_shape = tuple(obs_shape)
+    if len(obs_shape) != 3 or not all(isinstance(d, int) and d > 0 for d in obs_shape):
+        raise ValueError(f"obs_shape must be (C, H, W) of positive ints, got {obs_shape}")
+    channels = list(channels)
+    if not channels or not all(isinstance(c, int) and c > 0 for c in channels):
+        raise ValueError(f"channels must be a non-empty sequence of positive ints, got {channels}")
+    depth = len(channels)
+
+    kernels_td = [kernel_size] * depth if isinstance(kernel_size, int) else list(kernel_size)
+    if len(kernels_td) != depth:
+        raise ValueError(f"kernel_size has {len(kernels_td)} entries for {depth} layers")
+    rec_kernels_td = [rec_kernel_size] * depth if isinstance(rec_kernel_size, int) else list(rec_kernel_size)
+    if len(rec_kernels_td) != depth:
+        raise ValueError(f"rec_kernel_size has {len(rec_kernels_td)} entries for {depth} layers")
+    if any(not isinstance(k, int) or k < 1 or k % 2 == 0 for k in rec_kernels_td):
+        raise ValueError(f"rec_kernel_size entries must be positive odd ints, got {rec_kernels_td}")
+
+    strides_bu = None if strides is None else list(reversed(strides))
+    plan_bu = plan_conv_stack(
+        obs_shape,
+        list(reversed(channels)),
+        kernel_size=list(reversed(kernels_td)),
+        final_spatial=top_spatial,
+        strides=strides_bu,
+    )
+    # Reverse to top-down order: plan_td[0] is c0 (coarsest), plan_td[-1] is c{L-1} (finest).
+    plan_td = list(reversed(plan_bu))
+
+    def _upsample_td_opts(parent_shape: Tuple[int, int, int], child_shape: Tuple[int, int, int],
+                          lp: ConvLayerPlan) -> dict:
+        s, k, p = lp.stride, lp.kernel, lp.padding
+        if s == 1:
+            return {"td_kernel_size": k, "td_stride": 1, "td_padding": p, "td_mode": "conv"}
+        (_, ph, pw), (_, ch, cw) = parent_shape, child_shape
+        return {
+            "td_kernel_size": k,
+            "td_stride": s,
+            "td_padding": p,
+            "td_mode": "transpose",
+            "td_output_padding": (ch - (ph - 1) * s - 1, cw - (pw - 1) * s - 1),
+        }
+
+    def _downsample_bu_opts(lp: ConvLayerPlan) -> dict:
+        return {
+            "bu_kernel_size": lp.kernel,
+            "bu_stride": lp.stride,
+            "bu_padding": lp.padding,
+            "bu_mode": "conv",
+        }
+
+    specs: List[NodeSpec] = []
+    prev_name: Optional[str] = None
+    if core_dim is not None:
+        if not isinstance(core_dim, int) or core_dim < 1:
+            raise ValueError(f"core_dim must be a positive int, got {core_dim!r}")
+        if core_alpha == "log_spaced":
+            resolved_core_alpha = log_spaced_alphas(core_dim, max_delay=max_delay)
+        else:
+            resolved_core_alpha = core_alpha
+        specs.append(NodeSpec(
+            name="core",
+            kind="tpch_control",
+            shape=core_dim,
+            td_act_fn=td_act_fn,
+            bu_act_fn=bu_act_fn,
+            bidirectional=bidirectional,
+            alpha=resolved_core_alpha,
+        ))
+        prev_name = "core"
+    elif core_alpha is not None:
+        raise ValueError("core_alpha requires core_dim to be set")
+
+    conv_specs: List[NodeSpec] = []
+    for i, lp in enumerate(plan_td):
+        opts: dict = {"rec_kernel_size": rec_kernels_td[i]}
+        # Top-down op from spatial parent c_{i-1} -> c_i (when i > 0).
+        # Note: plan_td[i - 1] holds the stride/kernel/padding that maps c_i -> c_{i-1} bottom-up!
+        if i > 0:
+            opts.update(_upsample_td_opts(plan_td[i - 1].shape, lp.shape, plan_td[i - 1]))
+        # Bottom-up op from spatial child (c_{i+1} or obs) -> c_i.
+        opts.update(_downsample_bu_opts(lp))
+        parents = () if prev_name is None else (prev_name,)
+        conv_specs.append(NodeSpec(
+            name=f"c{i}",
+            kind="tpch_conv",
+            shape=lp.shape,
+            parents=parents,
+            td_act_fn=td_act_fn,
+            bu_act_fn=bu_act_fn,
+            bidirectional=bidirectional,
+            options=opts,
+        ))
+        prev_name = f"c{i}"
+
+    # Clamped image observation leaf predicted top-down from c{L-1}
+    obs_opts = _upsample_td_opts(plan_td[-1].shape, obs_shape, plan_td[-1])
+    obs_spec = NodeSpec(
+        name="obs",
+        kind="pcn_conv",
+        shape=obs_shape,
+        parents=(prev_name,),
+        clamped=True,
+        energy=obs_energy,
+        td_act_fn=obs_act_fn,
+        options=obs_opts,
+    )
+
+    all_base = tuple(specs + conv_specs + [obs_spec])
+    conv_names = [s.name for s in conv_specs]
+    highway_pool = ([specs[0].name] if specs else []) + conv_names
+    skip_kwargs = dict(
+        every=skip_every, via=skip_via, bu_via=bu_skip_via,
+        mode=skip_mode, bu_mode=bu_skip_mode, aux_wiring=aux_wiring,
+        placement=skip_placement, bu_placement=bu_skip_placement,
+    )
+    return _apply_features(
+        all_base, conv_names, highway_pool, obs_spec.name,
+        highway_every, highway_offset, skip_span, skip_kwargs,
+    )
+
+
 def make_tpch_config(*, input_size: int = 0, config_kwargs: Optional[dict] = None, warn_unsynced: bool = True,
                      **spec_kwargs) -> GraphModelConfig:
     """`make_tpch_specs(**spec_kwargs)` wrapped in a GraphModelConfig with `input_size` set.
@@ -1617,6 +1811,16 @@ def make_tpch_config(*, input_size: int = 0, config_kwargs: Optional[dict] = Non
     Spec arguments must be passed by keyword: make_tpch_config(obs_dim=128, num_hidden=8, input_size=3).
     """
     specs = make_tpch_specs(**spec_kwargs)
+    cfg_kw = dict(config_kwargs or {})
+    if "trace_mode" not in cfg_kw and any(is_vector_alpha(s.alpha) for s in specs):
+        cfg_kw["trace_mode"] = "accumulate"
+    return make_config(specs, warn_unsynced=warn_unsynced, input_size=input_size, **cfg_kw)
+
+
+def make_tpch_conv_config(*, input_size: int = 0, config_kwargs: Optional[dict] = None, warn_unsynced: bool = True,
+                          **spec_kwargs) -> GraphModelConfig:
+    """`make_tpch_conv_specs(**spec_kwargs)` wrapped in a GraphModelConfig."""
+    specs = make_tpch_conv_specs(**spec_kwargs)
     cfg_kw = dict(config_kwargs or {})
     if "trace_mode" not in cfg_kw and any(is_vector_alpha(s.alpha) for s in specs):
         cfg_kw["trace_mode"] = "accumulate"

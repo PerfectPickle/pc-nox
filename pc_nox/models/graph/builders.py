@@ -43,7 +43,13 @@ from pc_nox.core.activations import ACT_FN_REGISTRY
 
 from .config import GraphModelConfig, NodeSpec
 from .nodes.base import NodeBase
-from .nodes.conv import PcnConvNode, CONV_OPTION_KEYS
+from .nodes.conv import (
+    PcnConvNode,
+    TpchConvNode,
+    CONV_OPTION_KEYS,
+    TPCH_CONV_OPTION_KEYS,
+    TPCH_CONV_MOD_OPTION_KEYS,
+)
 from .nodes.dpc import DpcModulatorNode, DPC_OPTION_KEYS
 from .nodes.input import InputNode
 from .nodes.modulation import MOD_OPTION_KEYS
@@ -365,6 +371,51 @@ def _build_pcn_conv(ctx: BuildContext) -> NodeBase:
     _require(bool(s.parents) or s.bidirectional, s, "a conv node needs at least one parent (or bidirectional=True, for a bottom-up-only data root)")
     _require(s.alpha is None, s, "conv nodes are not leaky (no eligibility traces), alpha must be None")
     return _conv_node(ctx, ctx.parent_shape)
+
+
+@register_node("tpch_conv", input_layout="spatial")
+def _build_tpch_conv(ctx: BuildContext) -> NodeBase:
+    s = ctx.spec
+    _require(not s.clamped, s, "a temporal conv node is recurrent and cannot be clamped=True")
+    _require(len(s.shape) == 3, s, f"shape must be (C, H, W), got {s.shape}")
+    _require(s.alpha is None, s, "conv nodes are not leaky (no eligibility traces), alpha must be None")
+    bi = bool(s.bidirectional)
+    _require(not bi or ctx.child_shape is not None, s, "bidirectional=True but the node has no children")
+    allowed = TPCH_CONV_OPTION_KEYS | SKIP_OPTION_KEYS | MOD_OPTION_KEYS
+    unknown = set(s.opts) - allowed
+    _require(not unknown, s, f"unknown tpch_conv options {sorted(unknown)}; allowed: {sorted(allowed)}")
+    if ctx.modulator_parents_shape is not None:
+        _require(
+            len(ctx.modulator_parents_shape) == 1,
+            s,
+            f"modulator_parents must combine to a 1-D vector, got shape {ctx.modulator_parents_shape}",
+        )
+        mod_mode = s.opts.get("mod_mode", "gain")
+        _require(mod_mode == "gain", s, f"tpch_conv modulation only supports mod_mode='gain' (channel-wise FiLM), got {mod_mode!r}")
+        mod_source = s.opts.get("mod_source", "modulator")
+        _require(mod_source == "modulator", s, f"tpch_conv modulation only supports mod_source='modulator', got {mod_source!r}")
+        mod_channels = s.opts.get("mod_channels", ("rec",))
+        chans = (mod_channels,) if isinstance(mod_channels, str) else tuple(mod_channels)
+        _require(chans == ("rec",), s, f"tpch_conv modulation only supports mod_channels=('rec',), got {mod_channels!r}")
+    conv_opts = {k: v for k, v in s.opts.items() if k in TPCH_CONV_OPTION_KEYS}
+    mod_opts = {k: v for k, v in s.opts.items() if k in TPCH_CONV_MOD_OPTION_KEYS}
+    return TpchConvNode(
+        own_shape=s.shape,
+        parent_shape=ctx.parent_shape,
+        child_shape=ctx.child_shape if bi else None,
+        td_act_fn=ctx.td_act_fn,
+        bu_act_fn=ctx.bu_act_fn,
+        bidirectional=bi,
+        activity_norm=ctx.activity_norm,
+        activity_norm_inputs=ctx.activity_norm_inputs,
+        skip_shape_td=ctx.skip_parents_shape,
+        skip_shape_bu=ctx.skip_children_shape if bi else None,
+        modulator_size=ctx.modulator_parents_shape[0] if ctx.modulator_parents_shape else None,
+        key=ctx.key,
+        **conv_opts,
+        **mod_opts,
+        **_skip_kwargs(ctx),
+    )
 
 
 @register_node("aux", input_layout="spatial")

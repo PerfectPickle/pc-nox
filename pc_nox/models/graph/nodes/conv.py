@@ -55,6 +55,7 @@ from jaxtyping import Array, PRNGKeyArray
 
 from .base import NodeBase, NodeInputs, NodePrediction, WeightEntry
 from .activity_norm import apply_affine, make_activity_norms
+from .modulation import HyperNet, default_mod_norm, validate_mod_norm
 from .skip import make_skip_op, apply_skip
 
 # Keys a NodeSpec.options dict may carry for this node (anything else is
@@ -64,18 +65,92 @@ CONV_OPTION_KEYS = frozenset({
     "bu_kernel_size", "bu_stride", "bu_padding", "bu_output_padding", "bu_mode",
 })
 
+TPCH_CONV_OPTION_KEYS = CONV_OPTION_KEYS | frozenset({
+    "rec_kernel_size", "rec_padding", "use_parents_prev",
+})
+
+TPCH_CONV_MOD_OPTION_KEYS = frozenset({
+    "mod_norm", "mod_hidden", "mod_temperature",
+})
+
 
 _MODES = ("auto", "conv", "transpose")
 
 
 def _resolve_mode(mode: str, src_shape: Tuple[int, ...], own_shape: Tuple[int, ...], which: str) -> str:
     """"transpose" if the op must UPSAMPLE (own is spatially larger than its
-    source), else "conv". Explicit modes pass through."""
+    source on either axis), else "conv". Explicit modes pass through."""
     if mode not in _MODES:
         raise ValueError(f"{which}_mode must be one of {_MODES}, got {mode!r}")
     if mode != "auto":
         return mode
-    return "transpose" if own_shape[1] > src_shape[1] else "conv"
+    return "transpose" if (own_shape[1] > src_shape[1] or own_shape[2] > src_shape[2]) else "conv"
+
+
+def _same_padding(kernel_size: Union[int, Tuple[int, int]], which: str = "rec") -> Union[int, Tuple[int, int]]:
+    """Compute symmetric 'same' padding for an odd kernel size (int or 2-tuple)."""
+    if isinstance(kernel_size, int):
+        if kernel_size < 1 or kernel_size % 2 == 0:
+            raise ValueError(
+                f"{which}_kernel_size must be a positive odd int for automatic 'same' padding, "
+                f"got {kernel_size!r}; pass explicit {which}_padding for even kernels"
+            )
+        return (kernel_size - 1) // 2
+    if isinstance(kernel_size, tuple) and len(kernel_size) == 2 and all(isinstance(k, int) for k in kernel_size):
+        if any(k < 1 or k % 2 == 0 for k in kernel_size):
+            raise ValueError(
+                f"{which}_kernel_size entries must be positive odd ints for automatic 'same' padding, "
+                f"got {kernel_size!r}; pass explicit {which}_padding for even kernels"
+            )
+        return ((kernel_size[0] - 1) // 2, (kernel_size[1] - 1) // 2)
+    raise ValueError(f"{which}_kernel_size must be an int or 2-tuple of ints, got {kernel_size!r}")
+
+
+def _make_spatial_op(
+    src_shape: Tuple[int, ...],
+    own_shape: Tuple[int, int, int],
+    *,
+    kernel_size: Union[int, Tuple[int, int]],
+    stride: Union[int, Tuple[int, int]],
+    padding: Union[str, int, Tuple[int, int]],
+    output_padding: Union[str, int, Tuple[int, int]],
+    mode: str,
+    use_bias: bool,
+    which: str,
+    key: PRNGKeyArray,
+) -> Union[eqx.nn.Linear, eqx.nn.Conv2d, eqx.nn.ConvTranspose2d]:
+    """Construct a dense or spatial (`Conv2d` / `ConvTranspose2d`) op mapping
+    `src_shape` -> `own_shape` and verify its exact output shape."""
+    if len(src_shape) == 1:
+        return eqx.nn.Linear(src_shape[0], prod(own_shape), use_bias=use_bias, key=key)
+    resolved = _resolve_mode(mode, src_shape, own_shape, which)
+    if resolved == "transpose":
+        op = eqx.nn.ConvTranspose2d(
+            in_channels=src_shape[0],
+            out_channels=own_shape[0],
+            kernel_size=kernel_size,
+            stride=stride,
+            padding=padding,
+            output_padding=output_padding,
+            use_bias=use_bias,
+            key=key,
+        )
+    else:
+        if output_padding != 0 and output_padding != (0, 0):
+            raise ValueError(
+                f"{which}_output_padding only applies to a transposed (upsampling) {which} op"
+            )
+        op = eqx.nn.Conv2d(
+            in_channels=src_shape[0],
+            out_channels=own_shape[0],
+            kernel_size=kernel_size,
+            stride=stride,
+            padding=padding,
+            use_bias=use_bias,
+            key=key,
+        )
+    _check_conv_output(op, src_shape, own_shape, which)
+    return op
 
 
 def _check_conv_output(op, in_shape: Tuple[int, ...], expected: Tuple[int, ...], which: str) -> None:
@@ -340,5 +415,357 @@ class PcnConvNode(NodeBase):
         ]
         for name, op in (("op_skip_td", self.op_skip_td), ("op_skip_bu", self.op_skip_bu)):
             if isinstance(op, (eqx.nn.Linear, eqx.nn.Conv2d, eqx.nn.ConvTranspose2d)):    # Gain / pad / random: nothing to regularise
+                entries.append(WeightEntry(f"{name}.weight", "ff", jnp.reshape(op.weight, (op.weight.shape[0], -1))))
+        return entries
+
+
+class TpchConvNode(NodeBase):
+    """Temporal (recurrent) convolutional tPC-H node with top-down ("td")
+    spatial recurrence + hierarchical parent projections, and optional
+    bidirectional bottom-up ("bu") projection.
+
+    Top-down prediction (matching `TpchHiddenNode` on 3-D `(C, H, W)` feature maps):
+
+        pre_td = op_rec(own_prev)
+                 [+ op_parents_prev(parents_prev)]
+                 [+ op_parents_curr(parents_curr)]
+        pred_td = td_act_fn(pre_td) [+ skip_td(skip_parents_curr)]
+
+    Bottom-up prediction (only when `bidirectional=True`, matching `PcnConvNode`):
+
+        pre_bu  = op_bu(children_curr)
+        pred_bu = bu_act_fn(pre_bu) [+ skip_bu(skip_children_curr)]
+
+    Conventions:
+      * State shape is `(C, H, W)` — spatial layout is preserved end-to-end.
+      * `op_rec` is a stride-1 `Conv2d` (`rec_kernel_size`, default `3`) mapping
+        `(C, H, W) -> (C, H, W)`, providing translation-equivariant local
+        spatiotemporal dynamics across the entire feature map.
+      * `parent_shape` may be `None` (temporal conv root driven only by `op_rec`),
+        1-D `(D,)` (dense parent such as a `tpch_control` core projected via
+        `Linear` and reshaped), or 3-D `(C_p, H_p, W_p)` (upsampled via
+        `ConvTranspose2d` or kept/downsampled via `Conv2d`, chosen by `td_mode`).
+      * `child_shape` (when `bidirectional=True`) may be 3-D `(C_c, H_c, W_c)`
+        (downsampled via strided `Conv2d` or upsampled via `ConvTranspose2d`) or
+        1-D `(D,)` (dense child via `Linear`).
+      * Optional 1-D `modulator_parents` (`modulator_size`) applies translation-
+        equivariant per-channel FiLM gain modulation `(C, 1, 1)` to `own_prev`
+        before `op_rec`, enabling Orthogonal DPC modulation over spatial dynamics.
+      * `use_parents_prev=True` (default) includes the `Q s_{t-1}` term matching
+        `TpchHiddenNode`; set `use_parents_prev=False` if attaching directly to a
+        clamped parent (which keeps no previous state).
+      * Not leaky (`supports_trace` stays False, matching `PcnConvNode`).
+    """
+
+    activity_norms: Dict[str, eqx.Module]
+
+    op_rec: eqx.nn.Conv2d
+    op_parents_prev: Optional[Union[eqx.nn.Linear, eqx.nn.ConvTranspose2d, eqx.nn.Conv2d]]
+    op_parents_curr: Optional[Union[eqx.nn.Linear, eqx.nn.ConvTranspose2d, eqx.nn.Conv2d]]
+    op_bu: Optional[Union[eqx.nn.Conv2d, eqx.nn.ConvTranspose2d, eqx.nn.Linear]]
+    op_skip_td: Optional[eqx.Module]
+    op_skip_bu: Optional[eqx.Module]
+    mod_gain_net: Optional[HyperNet]
+
+    own_shape: Tuple[int, int, int] = eqx.field(static=True)
+    has_parent: bool = eqx.field(static=True)
+    use_parents_prev: bool = eqx.field(static=True)
+    is_td_dense: bool = eqx.field(static=True)
+    is_bu_dense: bool = eqx.field(static=True)
+    bidirectional: bool = eqx.field(static=True)
+    has_skip_td: bool = eqx.field(static=True)
+    has_skip_bu: bool = eqx.field(static=True)
+    has_modulator: bool = eqx.field(static=True)
+    td_act_fn: Callable = eqx.field(static=True)
+    bu_act_fn: Callable = eqx.field(static=True)
+
+    def __init__(
+        self,
+        own_shape: Tuple[int, int, int],
+        parent_shape: Optional[Tuple[int, ...]] = None,
+        child_shape: Optional[Tuple[int, ...]] = None,
+        # --- Recurrent (spatial t-1 -> t) config ---
+        rec_kernel_size: Union[int, Tuple[int, int]] = 3,
+        rec_padding: Optional[Union[str, int, Tuple[int, int]]] = None,
+        use_parents_prev: bool = True,
+        # --- Parent (top-down) config ---
+        td_kernel_size: Union[int, Tuple[int, int]] = 3,
+        td_stride: Union[int, Tuple[int, int]] = 2,
+        td_padding: Union[str, int, Tuple[int, int]] = 1,
+        td_output_padding: Union[str, int, Tuple[int, int]] = 0,
+        td_mode: str = "auto",
+        # --- Child (bottom-up) config ---
+        bu_kernel_size: Union[int, Tuple[int, int]] = 3,
+        bu_stride: Union[int, Tuple[int, int]] = 2,
+        bu_padding: Union[str, int, Tuple[int, int]] = 1,
+        bu_output_padding: Union[str, int, Tuple[int, int]] = 0,
+        bu_mode: str = "auto",
+        td_act_fn: Callable = jnp.tanh,
+        bu_act_fn: Callable = jnp.tanh,
+        bidirectional: bool = False,
+        activity_norm: Optional[str] = None,
+        activity_norm_inputs: Optional[Tuple[str, ...]] = None,
+        skip_shape_td: Optional[Tuple[int, ...]] = None,
+        skip_shape_bu: Optional[Tuple[int, ...]] = None,
+        skip_mode_td: str = "auto",
+        skip_mode_bu: str = "auto",
+        skip_seed: int = 0,
+        modulator_size: Optional[int] = None,
+        mod_norm: Optional[str] = None,
+        mod_hidden: Optional[int] = None,
+        mod_temperature: float = 1.0,
+        *,
+        key: PRNGKeyArray,
+    ):
+        parent_shape = None if parent_shape is None else tuple(parent_shape)
+        own_shape = tuple(own_shape)
+        if len(own_shape) != 3 or any(not isinstance(d, int) or d <= 0 for d in own_shape):
+            raise ValueError(f"own_shape must be (C, H, W) of positive ints, got {own_shape}")
+        if parent_shape is not None and len(parent_shape) not in (1, 3):
+            raise ValueError(f"parent_shape must be (D,) or (C, H, W), got {parent_shape}")
+        if bidirectional:
+            if child_shape is None:
+                raise ValueError("bidirectional=True requires child_shape")
+            child_shape = tuple(child_shape)
+            if len(child_shape) not in (1, 3):
+                raise ValueError(f"child_shape must be (D,) or (C, H, W), got {child_shape}")
+        if skip_shape_bu is not None and not bidirectional:
+            raise ValueError("skip_shape_bu requires bidirectional=True")
+        if modulator_size is not None and modulator_size <= 0:
+            raise ValueError(f"modulator_size must be positive when set, got {modulator_size}")
+
+        k_rec, k_pp, k_pc, k_bu, k_skip_td, k_skip_bu, k_mod = jr.split(key, 7)
+
+        self.own_shape = own_shape
+        self.has_parent = parent_shape is not None
+        self.use_parents_prev = bool(use_parents_prev) and self.has_parent
+        self.is_td_dense = self.has_parent and len(parent_shape) == 1
+        self.bidirectional = bool(bidirectional)
+        self.td_act_fn = td_act_fn
+        self.bu_act_fn = bu_act_fn
+
+        # 1. RECURRENT PROJECTION (same-grid spatial Conv2d)
+        resolved_rec_pad = _same_padding(rec_kernel_size, "rec") if rec_padding is None else rec_padding
+        self.op_rec = eqx.nn.Conv2d(
+            in_channels=own_shape[0],
+            out_channels=own_shape[0],
+            kernel_size=rec_kernel_size,
+            stride=1,
+            padding=resolved_rec_pad,
+            use_bias=not self.has_parent,
+            key=k_rec,
+        )
+        _check_conv_output(self.op_rec, own_shape, own_shape, "recurrent")
+
+        # 2. PARENT PROJECTIONS (top-down: parents_prev + parents_curr)
+        if self.has_parent:
+            self.op_parents_curr = _make_spatial_op(
+                parent_shape,
+                own_shape,
+                kernel_size=td_kernel_size,
+                stride=td_stride,
+                padding=td_padding,
+                output_padding=td_output_padding,
+                mode=td_mode,
+                use_bias=True,
+                which="td",
+                key=k_pc,
+            )
+            if self.use_parents_prev:
+                self.op_parents_prev = _make_spatial_op(
+                    parent_shape,
+                    own_shape,
+                    kernel_size=td_kernel_size,
+                    stride=td_stride,
+                    padding=td_padding,
+                    output_padding=td_output_padding,
+                    mode=td_mode,
+                    use_bias=False,
+                    which="td",
+                    key=k_pp,
+                )
+            else:
+                self.op_parents_prev = None
+        else:
+            self.op_parents_curr = None
+            self.op_parents_prev = None
+
+        # 3. CHILD PROJECTION (bottom-up)
+        self.is_bu_dense = False
+        self.op_bu = None
+        if self.bidirectional:
+            self.is_bu_dense = len(child_shape) == 1
+            self.op_bu = _make_spatial_op(
+                child_shape,
+                own_shape,
+                kernel_size=bu_kernel_size,
+                stride=bu_stride,
+                padding=bu_padding,
+                output_padding=bu_output_padding,
+                mode=bu_mode,
+                use_bias=True,
+                which="bu",
+                key=k_bu,
+            )
+
+        # 4. OPTIONAL CHANNEL-WISE FiLM GAIN MODULATION (Orthogonal DPC)
+        self.has_modulator = modulator_size is not None
+        if self.has_modulator:
+            resolved_norm = default_mod_norm("gain") if mod_norm is None else mod_norm
+            validate_mod_norm("gain", resolved_norm)
+            self.mod_gain_net = HyperNet(
+                modulator_size,
+                own_shape[0],
+                hidden_dim=mod_hidden,
+                norm=resolved_norm,
+                temperature=mod_temperature,
+                key=k_mod,
+            )
+        else:
+            self.mod_gain_net = None
+
+        # 5. OUTER SKIP PROJECTIONS
+        self.has_skip_td = skip_shape_td is not None
+        self.op_skip_td = (
+            make_skip_op(skip_shape_td, own_shape, k_skip_td, mode=skip_mode_td, seed=skip_seed)
+            if self.has_skip_td else None
+        )
+        self.has_skip_bu = skip_shape_bu is not None
+        self.op_skip_bu = (
+            make_skip_op(skip_shape_bu, own_shape, k_skip_bu, mode=skip_mode_bu, seed=skip_seed + 1)
+            if self.has_skip_bu else None
+        )
+
+        # 6. ACTIVITY NORMALISATION (per-channel Gain on spatial tensors, per-unit on 1-D)
+        self.activity_norms = make_activity_norms(activity_norm, activity_norm_inputs, {
+            "own_prev":           own_shape,
+            "parents_prev":       parent_shape if self.op_parents_prev is not None else None,
+            "parents_curr":       parent_shape if self.op_parents_curr is not None else None,
+            "children_curr":      child_shape  if self.op_bu is not None else None,
+            "skip_parents_curr":  tuple(skip_shape_td) if self.has_skip_td else None,
+            "skip_children_curr": tuple(skip_shape_bu) if self.has_skip_bu else None,
+            "modulator_curr":     (modulator_size,) if self.has_modulator else None,
+        })
+
+    # ------------------------------------------------------------------ #
+    # NodeBase interface
+    # ------------------------------------------------------------------ #
+
+    @property
+    def state_shape(self) -> Tuple[int, ...]:
+        return self.own_shape
+
+    @property
+    def prediction_keys(self) -> Tuple[str, ...]:
+        return ("td", "bu") if self.bidirectional else ("td",)
+
+    @property
+    def needs_own_prev(self) -> bool:
+        return True
+
+    @property
+    def needs_parents_prev(self) -> bool:
+        return self.use_parents_prev
+
+    @property
+    def needs_parents_curr(self) -> bool:
+        return self.has_parent
+
+    @property
+    def needs_children(self) -> bool:
+        return self.bidirectional
+
+    @property
+    def supports_bottom_up(self) -> bool:
+        return True
+
+    @property
+    def provides_pre_activations(self) -> bool:
+        return True
+
+    @property
+    def normed_inputs(self):
+        return tuple(self.activity_norms)
+
+    @property
+    def needs_skip_parents_curr(self) -> bool:
+        return self.has_skip_td
+
+    @property
+    def needs_skip_children_curr(self) -> bool:
+        return self.has_skip_bu
+
+    @property
+    def needs_modulator_curr(self) -> bool:
+        return self.has_modulator
+
+    def _project(self, op, x: Array, is_dense: bool) -> Array:
+        pre = op(x)
+        return jnp.reshape(pre, self.own_shape) if is_dense else pre
+
+    def predict(self, inp: NodeInputs) -> NodePrediction:
+        """Top-down recurrent + hierarchical prediction, plus bottom-up
+        prediction from `inp.children_curr` when `bidirectional=True`."""
+        self.check_inputs(inp)
+
+        predictions, pre_activations = {}, {}
+
+        x_rec = apply_affine(self.activity_norms, "own_prev", inp.own_prev)
+        if self.has_modulator:
+            m = apply_affine(self.activity_norms, "modulator_curr", inp.modulator_curr)
+            gain = jnp.reshape(self.mod_gain_net(m), (-1, 1, 1))
+            x_rec = gain * x_rec
+
+        pre_td = self.op_rec(x_rec)
+        if self.op_parents_prev is not None:
+            x_pp = apply_affine(self.activity_norms, "parents_prev", inp.parents_prev)
+            pre_td = pre_td + self._project(self.op_parents_prev, x_pp, self.is_td_dense)
+        if self.op_parents_curr is not None:
+            x_pc = apply_affine(self.activity_norms, "parents_curr", inp.parents_curr)
+            pre_td = pre_td + self._project(self.op_parents_curr, x_pc, self.is_td_dense)
+
+        pre_activations["td"] = pre_td
+        pred_td = self.td_act_fn(pre_td)
+        if self.has_skip_td:
+            pred_td = pred_td + apply_skip(
+                self.op_skip_td,
+                apply_affine(self.activity_norms, "skip_parents_curr", inp.skip_parents_curr),
+                self.state_shape,
+            )
+        predictions["td"] = pred_td
+
+        if self.bidirectional:
+            x_bu = apply_affine(self.activity_norms, "children_curr", inp.children_curr)
+            pre_bu = self._project(self.op_bu, x_bu, self.is_bu_dense)
+            pre_activations["bu"] = pre_bu
+            pred_bu = self.bu_act_fn(pre_bu)
+            if self.has_skip_bu:
+                pred_bu = pred_bu + apply_skip(
+                    self.op_skip_bu,
+                    apply_affine(self.activity_norms, "skip_children_curr", inp.skip_children_curr),
+                    self.state_shape,
+                )
+            predictions["bu"] = pred_bu
+
+        return NodePrediction(predictions, pre_activations)
+
+    def weight_entries(self) -> List[WeightEntry]:
+        """Return 2-D `(out, -1)` weight views: `op_rec` tagged `"rec"`,
+        feedforward/bottom-up/skip projections tagged `"ff"`, plus any
+        channel-wise modulator weights."""
+        entries = [
+            WeightEntry("op_rec.weight", "rec", jnp.reshape(self.op_rec.weight, (self.op_rec.weight.shape[0], -1))),
+        ]
+        for name, op in (
+            ("op_parents_prev", self.op_parents_prev),
+            ("op_parents_curr", self.op_parents_curr),
+            ("op_bu", self.op_bu),
+        ):
+            if op is not None:
+                entries.append(WeightEntry(f"{name}.weight", "ff", jnp.reshape(op.weight, (op.weight.shape[0], -1))))
+        if self.mod_gain_net is not None:
+            entries.extend(self.mod_gain_net.weight_entries("mod_gain_net"))
+        for name, op in (("op_skip_td", self.op_skip_td), ("op_skip_bu", self.op_skip_bu)):
+            if isinstance(op, (eqx.nn.Linear, eqx.nn.Conv2d, eqx.nn.ConvTranspose2d)):
                 entries.append(WeightEntry(f"{name}.weight", "ff", jnp.reshape(op.weight, (op.weight.shape[0], -1))))
         return entries

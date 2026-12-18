@@ -559,6 +559,158 @@ def add_per_layer_dpc_modulators(
     return out
 
 
+def add_heteroscedastic_precision(
+    specs: Sequence[NodeSpec],
+    targets: Selector,
+    *,
+    sources: Union[str, Sequence[str]] = "parents",
+    paths: Sequence[str] = ("td",),
+    granularity: Optional[str] = None,
+    precision_min: Optional[float] = None,
+    precision_max: Optional[float] = None,
+    precision_hidden: Optional[int] = None,
+    precision_stop_grad_to_source: Optional[bool] = None,
+) -> Tuple[NodeSpec, ...]:
+    """Enable heteroscedastic (or static learned) Gaussian VFE precision on `targets`.
+
+    Sets `energy="heteroscedastic_pc"` and wires `precision_parents` /
+    `precision_paths` onto every selected target node.
+
+    Args:
+        specs: Existing `NodeSpec` tuple.
+        targets: Target node selector (name, iterable of names, or predicate).
+        sources: How to choose `precision_parents` for each target:
+            - `"parents"`: use each target node's own regular `parents`
+              (intrinsic heteroscedastic decoder $p(z | p) = \\mathcal{N}(\\mu(p), \\Pi(p)^{-1})$).
+            - `()` (empty tuple/list): static learnable per-unit/channel/scalar
+              bounded precision (`in_dim=0`, homoscedastic).
+            - A node name string or sequence of node names: drive precision from
+              those upstream nodes (which may be an orthogonal `pcn`, `tpch_control`,
+              `tpch_hidden`, `dpc_modulator`, or any other lower-level node).
+        paths: Prediction paths to equip with learned precision (e.g. `("td",)`
+            or `("td", "bu")`).
+        granularity: Optional `"unit"`, `"channel"`, or `"scalar"` override.
+        precision_min, precision_max: Optional per-node relative precision bounds.
+        precision_hidden: Optional hidden width for a 2-layer `PrecisionHead` MLP.
+        precision_stop_grad_to_source: Optional flag blocking precision VFE
+            gradients from updating the upstream `precision_parents` states.
+
+    Returns:
+        Updated tuple of `NodeSpec`s.
+    """
+    chosen = _select(specs, targets)
+    if not chosen:
+        raise ValueError("add_heteroscedastic_precision matched no target nodes")
+    resolved_paths = tuple(paths)
+    if not resolved_paths:
+        raise ValueError("paths must be non-empty (e.g. ('td',) or ('td', 'bu'))")
+
+    out = []
+    for s in specs:
+        if s.name not in chosen:
+            out.append(s)
+            continue
+        if sources == "parents":
+            if not s.parents:
+                raise ValueError(
+                    f"node {s.name!r} has no parents for sources='parents'; pass explicit "
+                    "sources=('...',) or sources=() for static learned precision"
+                )
+            prec_parents = tuple(dict.fromkeys(s.precision_parents + s.parents))
+        elif isinstance(sources, str):
+            prec_parents = tuple(dict.fromkeys(s.precision_parents + (sources,)))
+        else:
+            prec_parents = tuple(dict.fromkeys(s.precision_parents + tuple(sources)))
+
+        new_paths = tuple(dict.fromkeys(s.precision_paths + resolved_paths))
+        changes = dict(
+            energy="heteroscedastic_pc",
+            precision_parents=prec_parents,
+            precision_paths=new_paths,
+        )
+        if granularity is not None:
+            changes["precision_granularity"] = granularity
+        if precision_min is not None:
+            changes["precision_min"] = precision_min
+        if precision_max is not None:
+            changes["precision_max"] = precision_max
+        if precision_hidden is not None:
+            changes["precision_hidden"] = precision_hidden
+        if precision_stop_grad_to_source is not None:
+            changes["precision_stop_grad_to_source"] = precision_stop_grad_to_source
+        out.append(replace(s, **changes))
+    return tuple(out)
+
+
+def add_precision_modulator(
+    specs: Sequence[NodeSpec],
+    targets: Selector,
+    *,
+    name: str = "prec_mod",
+    kind: str = "pcn",
+    dim: int = 8,
+    parents: Tuple[str, ...] = (),
+    paths: Sequence[str] = ("td",),
+    granularity: Optional[str] = None,
+    precision_min: Optional[float] = None,
+    precision_max: Optional[float] = None,
+    precision_hidden: Optional[int] = None,
+    precision_stop_grad_to_source: Optional[bool] = None,
+    td_precision: float = 0.5,
+    activity_decay: Optional[float] = None,
+    alpha=None,
+    options: Optional[dict] = None,
+) -> Tuple[NodeSpec, ...]:
+    """Attach an orthogonal precision-modulator node of ANY kind (`"pcn"`,
+    `"tpch_control"`, `"tpch_hidden"`, or `"dpc_modulator"`) driving
+    heteroscedastic/attentional precision on `targets`.
+
+    Unlike transition-dynamics modulation (which specifically uses
+    `DpcModulatorNode`), precision modulation does not require a specialised
+    node type:
+      * `kind="pcn"` (default): lightweight static Gaussian-prior context node.
+      * `kind="tpch_control"` / `"tpch_hidden"`: recurrent temporal precision
+        context (supports log-spaced `alpha` and tPC-E eligibility traces).
+      * `kind="dpc_modulator"`: sticky/adaptive surprise-gated regime modulator
+        (useful when sensory noise regimes switch discontinuously).
+
+    The new node settles and learns directly from the Heteroscedastic Gaussian
+    VFE (`energy="heteroscedastic_pc"`) of its target perception nodes.
+    """
+    existing = {s.name for s in specs}
+    if name in existing:
+        raise ValueError(f"precision modulator name {name!r} already exists in specs")
+    if dim < 1:
+        raise ValueError(f"dim must be >= 1, got {dim}")
+    chosen = _select(specs, targets)
+    if not chosen:
+        raise ValueError("add_precision_modulator matched no target nodes")
+
+    mod_spec = NodeSpec(
+        name=name,
+        kind=kind,
+        shape=int(dim),
+        parents=tuple(parents),
+        bidirectional=False,
+        td_precision=td_precision,
+        activity_decay=activity_decay,
+        alpha=alpha,
+        options=dict(options or {}),
+    )
+    updated = add_heteroscedastic_precision(
+        specs,
+        targets,
+        sources=(name,),
+        paths=paths,
+        granularity=granularity,
+        precision_min=precision_min,
+        precision_max=precision_max,
+        precision_hidden=precision_hidden,
+        precision_stop_grad_to_source=precision_stop_grad_to_source,
+    )
+    return (mod_spec,) + updated
+
+
 def _split_source(src: str) -> Tuple[str, str]:
     name, _, path = src.partition(":")
     path = path or "td"

@@ -12,6 +12,10 @@ Fully realised convolutional `tPC-H` pyramid (`TpchConvNode` + global `core`):
       1. Orthogonal DPC modulator (channel-wise FiLM `gain`, `adaptive`) on `c0..c3`
       2. Titans + HOPE multi-frequency Continuum Memory System (`(1, 4, 16)`)
       3. Upgraded Whitened-MCAHN (`branch_aware`, `whiten_mode="auto"`, obs anchor refresh)
+  - Perception-relevant uncertainty pillars (no action/EFE on pure-perception bounce):
+      1. Heteroscedastic & attentional precision modulator on `obs` (`energy="heteroscedastic_pc"`)
+      2. Online conjugate Bayesian epistemic head on settled `core` transitions (`param_ig`, epistemic/aleatoric split)
+      3. Periodic post-settle Hutchinson GGN Laplace state uncertainty & open-loop particle rollout NLL calibration
 """
 
 from pathlib import Path
@@ -31,6 +35,11 @@ def main() -> None:
         seed=args.seed,
         bidirectional=False,
         future_horizons=(),
+        enable_precision_modulator=not args.no_precision_mod,
+        precision_mod_kind=args.precision_kind,
+        precision_granularity=args.precision_granularity,
+        enable_bayesian_head=not args.no_bayesian_head,
+        enable_laplace_uncertainty=not args.no_laplace,
         output_root=args.output_root,
         save_visuals=not args.no_visuals,
         checkpoint_interval=ckpt_interval,

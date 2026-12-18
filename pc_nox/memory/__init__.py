@@ -20,6 +20,7 @@ from .episodic import (
     write_episodic_memory,
 )
 from .hierarchy import (
+    HierarchyStateHistory,
     LoadedHierarchyCheckpoint,
     MemoryHierarchyConfig,
     MemoryHierarchyState,
@@ -70,6 +71,7 @@ __all__ = [
     "BranchRecallResult",
     "EpisodicMemoryConfig",
     "EpisodicMemoryState",
+    "HierarchyStateHistory",
     "LoadedHierarchyCheckpoint",
     "MemoryHierarchyConfig",
     "MemoryHierarchyState",

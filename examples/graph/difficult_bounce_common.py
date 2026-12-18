@@ -1,0 +1,539 @@
+"""Shared environment, model defaults, training runner, and structured logging for
+the `DVDBounceEnv` difficult-bounce examples and ablation sweep.
+
+Import `chronopix` before JAX modules here to avoid `os.fork()` warnings.
+"""
+
+from __future__ import annotations
+
+import argparse
+import json
+import os
+import time
+import warnings
+from pathlib import Path
+from typing import Any, Dict, Optional, Sequence, Tuple
+
+from chronopix.engine import run_discrete
+from chronopix.envs.bounce import DVDBounceEnv
+
+warnings.filterwarnings("ignore", category=RuntimeWarning, message=".*os.fork.*")
+
+# Guard against JAX 0.6.0 XLA GPU Triton GEMM miscompilation / NaNs on deep 32-layer graphs
+# (must be set before importing jax).
+_existing_xla = os.environ.get("XLA_FLAGS", "")
+_safe_xla_flags = ["--xla_gpu_autotune_level=0", "--xla_gpu_enable_triton_gemm=false"]
+_missing_flags = [f for f in _safe_xla_flags if f.split("=")[0] not in _existing_xla]
+if _missing_flags:
+    os.environ["XLA_FLAGS"] = (_existing_xla + " " + " ".join(_missing_flags)).strip()
+
+import equinox as eqx
+import jax
+import jax.numpy as jnp
+import jax.random as jr
+import numpy as np
+import optax
+
+from pc_nox.memory import (
+    HierarchyStateHistory,
+    MemoryHierarchyConfig,
+    TitansHopeConfig,
+    WhitenedSequenceMemoryConfig,
+    build_temporal_system,
+    refresh_memory_hierarchy,
+    save_hierarchy_checkpoint,
+)
+from pc_nox.models.graph.future_runners import HorizonRecorders, replay_all_horizons
+from pc_nox.utils.visualisation import (
+    PredictionRecorder,
+    compile_videos_from_frames,
+    replay_recordings,
+)
+
+# ---- Environment geometry ---------------------------------------------------
+ENV_WIDTH = 32
+ENV_HEIGHT = 23
+OBS_WIDTH = ENV_WIDTH * ENV_HEIGHT  # 736 grayscale pixels
+
+# ---- Default 32-layer hierarchy & training hyperparameters --------------------
+# 1 control core + 30 hidden layers (h0..h29) + 1 observation node = 32 layers total.
+NUM_HIDDEN = 30
+HIDDEN_WIDTH = 64
+WIDTH_PROFILE = "constant"
+NUM_INFERENCE_STEPS = 40  # >= NUM_HIDDEN + 6 (= 36) so sensory errors reach core & traces
+FAST_BOTTOM_LAYERS = 2    # h28, h29 (+ obs) remain fast/non-leaky; h27..core carry log-spaced traces
+MAX_DELAY_TOP = 30
+MAX_DELAY_BOTTOM = 4
+HIGHWAY_EVERY = 4         # HEP checkpoints along hidden chain + core
+HIGHWAY_ALPHA = 0.1
+SKIP_SPAN = 5             # Inner synchronised auxiliary skip blocks along hidden chain
+ORTHOGONAL_PENALTY = 0.05
+PARAM_LR = 1e-3
+ACTIVITY_LR = 1e-2
+MODULATOR_LR_SCALE = 2.0
+REFRESH_INTERVAL = 1000   # Refresh W-MCAHN obs anchors periodically while Tier 1 weights train
+
+
+def make_difficult_bounce_env(seed: int = 0) -> DVDBounceEnv:
+    """Create the difficult 4-box DVDBounceEnv with collisions, occlusion,
+    floor-impact reversal counter, and freeze-sweep lines."""
+    return DVDBounceEnv(
+        width=ENV_WIDTH,
+        height=ENV_HEIGHT,
+        block_size=3,                     # overridden by box_sizes below
+        pixels_per_tick=1.0,              # smooth 1 px/frame motion
+        channels=3,
+        colour_shift_on_bounce=False,
+        diagonal_only=True,
+
+        # (0) Multiple boxes + box-box collisions
+        n_boxes=4,
+        box_sizes=[1, 1, 2, 2],
+        box_box_collisions=True,
+
+        # (2) Hidden global floor-impact counter -> full reversal
+        floor_reversal_enabled=True,
+        floor_reversal_threshold=7,
+
+        # (1) Partial visual occlusion
+        occlusion_enabled=True,
+        occlusion_interval_range=(22, 42),
+        occlusion_size_range=(5, 10),
+        occlusion_delay_range=(0, 3),
+        occlusion_directions=None,
+        occlusion_pause_prob=0.5,
+        occlusion_pause_duration_range=(4, 12),
+        occlusion_colour=(85, 85, 85),
+        occlusion_max_concurrent=4,
+
+        # (3) Sweeping freeze-line
+        sweep_enabled=True,
+        sweep_interval_range=(18, 36),
+        sweep_freeze_duration_range=(3, 14),
+        sweep_direction="random",
+        sweep_colour=(170, 170, 170),
+        sweep_max_concurrent=1,
+
+        seed=seed,
+    )
+
+
+def generate_bounce_frames(n_steps: int, seed: int = 0) -> np.ndarray:
+    """Generate `(n_steps, OBS_WIDTH)` float32 grayscale frames in `[0, 1]`."""
+    env = make_difficult_bounce_env(seed=seed)
+    raw_frames = run_discrete(env, n_steps=n_steps)
+    frames = np.stack(raw_frames[:n_steps])
+    if frames.ndim == 4 and frames.shape[-1] in (3, 4):
+        frames = np.mean(frames[..., :3], axis=-1)
+    frames = (frames.astype(np.float32) / 255.0).reshape(frames.shape[0], -1)
+    return frames
+
+
+def parse_bounce_cli(description: str, default_steps: int) -> argparse.Namespace:
+    parser = argparse.ArgumentParser(description=description)
+    parser.add_argument("--steps", type=int, default=default_steps, help=f"Training steps (default: {default_steps})")
+    parser.add_argument("--seed", type=int, default=0, help="Environment & model PRNG seed (default: 0)")
+    parser.add_argument("--no-visuals", action="store_true", help="Disable saving visual prediction frames/videos")
+    parser.add_argument("--checkpoint-interval", type=int, default=None, help="Override checkpoint save interval (0=off)")
+    parser.add_argument("--output-root", type=str, default="outputs/difficult_bounce", help="Root directory for outputs")
+    return parser.parse_args()
+
+
+def run_bounce_experiment(
+    run_name: str,
+    *,
+    frames_np: Optional[np.ndarray] = None,
+    n_train_iters: int = 8000,
+    seed: int = 0,
+    # Core architectural toggles (defaults = Variant 1 "Full Monte")
+    num_hidden: int = NUM_HIDDEN,
+    hidden_width: int = HIDDEN_WIDTH,
+    width_profile: str = WIDTH_PROFILE,
+    fast_bottom_layers: Optional[int] = FAST_BOTTOM_LAYERS,
+    leaky_top_layers: Optional[int] = None,
+    max_delay_top: Optional[float] = MAX_DELAY_TOP,
+    max_delay_bottom: Optional[float] = MAX_DELAY_BOTTOM,
+    highway_every: Optional[int] = HIGHWAY_EVERY,
+    core_highway: bool = True,
+    highway_alpha: float = HIGHWAY_ALPHA,
+    skip_span: Optional[int] = SKIP_SPAN,
+    orthogonal_penalty: float = ORTHOGONAL_PENALTY,
+    bidirectional: bool = False,
+    td_precision: float = 1.0,
+    bu_precision: float = 0.001,
+    # 3-Tier Memory Hierarchy toggles
+    enable_dpc_modulator: bool = True,
+    mod_mode: str = "gain",
+    dynamics_mode: str = "adaptive",
+    enable_titans_hope: bool = True,
+    enable_wmcahn: bool = True,
+    wmcahn_capacity: int = 512,
+    wmcahn_surprise_gated: bool = False,
+    # Future forecasting objective
+    future_horizons: Sequence[int] = (),
+    pc_weight: float = 1.0,
+    future_weight: float = 1.0,
+    # Inference / Optimisers
+    n_infer_steps: int = NUM_INFERENCE_STEPS,
+    param_lr: float = PARAM_LR,
+    activity_lr: float = ACTIVITY_LR,
+    modulator_lr_scale: float = MODULATOR_LR_SCALE,
+    refresh_interval: int = REFRESH_INTERVAL,
+    # IO / Logging
+    output_root: str | Path = "outputs/difficult_bounce",
+    flat_log_dir: bool = False,
+    save_visuals: bool = True,
+    save_videos: bool = True,
+    checkpoint_interval: int = 1000,
+    log_interval: int = 500,
+) -> Dict[str, Any]:
+    """Run one complete difficult-bounce training + logging experiment.
+
+    Saves:
+      - `<log_dir>/summary.json` (aggregate metrics, windowed MSEs, speed, resolved metadata)
+      - `<log_dir>/metrics.npz` (per-step MSEs, active tiers, W-MCAHN stats, VFEs, timings)
+      - Periodic checkpoints (when `checkpoint_interval > 0`)
+      - Visual predictions & mp4s (when `save_visuals=True`)
+    """
+    if frames_np is None:
+        frames_np = generate_bounce_frames(n_steps=n_train_iters, seed=seed)
+    else:
+        frames_np = np.asarray(frames_np[:n_train_iters], dtype=np.float32)
+    n_steps = int(frames_np.shape[0])
+
+    out_base = Path(output_root) / run_name
+    log_dir = out_base if flat_log_dir else (out_base / "logs")
+    ckpt_root = out_base / "checkpoints"
+    vis_raw_dir = out_base / "visual_predictions_raw"
+    vis_dir = out_base / "visual_predictions"
+    log_dir.mkdir(parents=True, exist_ok=True)
+
+    param_optim = optax.adamw(learning_rate=param_lr)
+    hier_cfg = MemoryHierarchyConfig(
+        enable_titans_hope=enable_titans_hope,
+        enable_wmcahn=enable_wmcahn,
+        titans_config=TitansHopeConfig(
+            hidden_dim=None,  # auto-sized from resolved latent dim
+            num_layers=2,
+            chunk_periods=(1, 4, 16),
+            agg_mode="precision_weighted",
+            base_lr=0.15,     # balanced for continuous D~192 visual latents
+            forget_base=0.015,
+            prior_precision=0.35,
+            warmup_steps=5,
+        ),
+        wmcahn_config=WhitenedSequenceMemoryConfig(
+            capacity=wmcahn_capacity,
+            beta=25.0,
+            similarity="whitened_cosine",
+            whiten_mode="auto",  # auto -> sherman_morrison (<=256) or low_rank_diag (>256)
+            whiten_rank=None,
+            whiten_ridge=1e-2,
+            recall_mode="branch_aware",
+            branch_entropy_threshold=0.5,
+            similarity_threshold=0.80,
+            dedup_threshold=0.97,
+            min_write_surprise=0.005,
+            surprise_gated_writes=wmcahn_surprise_gated,
+            write_z_threshold=0.75,
+            ttl_base=60.0,
+            ttl_surprise_scale=120.0,
+            ttl_decay_rate=0.997,
+            ttl_recall_boost=50.0,
+            prior_precision=0.35,
+        ),
+        cache_obs_anchors=True,
+    )
+
+    system = build_temporal_system(
+        obs_dim=OBS_WIDTH,
+        num_hidden=num_hidden,
+        min_width=hidden_width,
+        width_profile=width_profile,
+        leaky_top_layers=leaky_top_layers,
+        fast_bottom_layers=fast_bottom_layers,
+        max_delay=max_delay_top,
+        max_delay_bottom=max_delay_bottom,
+        enable_dpc_modulator=enable_dpc_modulator,
+        mod_mode=mod_mode,
+        dynamics_mode=dynamics_mode,
+        enable_titans_hope=enable_titans_hope,
+        enable_wmcahn=enable_wmcahn,
+        bidirectional=bidirectional,
+        td_precision=td_precision,
+        bu_precision=bu_precision,
+        skip_span=skip_span,
+        highway_every=highway_every,
+        core_highway=core_highway,
+        highway_alpha=highway_alpha,
+        orthogonal_penalty=orthogonal_penalty,
+        param_optim=param_optim,
+        activity_optim_fn=optax.adam,
+        activity_lr=activity_lr,
+        modulator_lr_scale=modulator_lr_scale,
+        n_infer_steps=n_infer_steps,
+        future_horizons=future_horizons,
+        pc_weight=pc_weight,
+        future_weight=future_weight,
+        hier_config=hier_cfg,
+        key=jr.PRNGKey(seed),
+    )
+
+    model = system.model
+    hier = system.hier_state
+    opt_state = param_optim.init(eqx.filter(model, eqx.is_array))
+    horizons = tuple(sorted({int(h) for h in future_horizons}))
+    history = HierarchyStateHistory(model, horizons) if horizons else None
+
+    leaky_count = sum(1 for s in model.config.node_specs if isinstance(s.alpha, tuple))
+    fast_hidden = [s.name for s in model.config.node_specs if s.kind == "tpch_hidden" and s.alpha is None]
+    param_count = sum(int(x.size) for x in jax.tree_util.tree_leaves(eqx.filter(model, eqx.is_array)))
+
+    print(
+        f"\n[{run_name}] {len(model.config.node_specs)} nodes ({param_count:,} params) | "
+        f"leaky={leaky_count}, fast_hidden={fast_hidden}, bidir={bidirectional}, horizons={horizons} | "
+        f"DPC={enable_dpc_modulator}({mod_mode}), TitansHOPE={enable_titans_hope}, W-MCAHN={enable_wmcahn} "
+        f"(latent_nodes={system.latent_nodes}, dim={system.metadata['latent_dim']}, whiten={system.hier_config.wmcahn_config.whiten_mode})"
+    )
+
+    # Visual recorders
+    pred_recorder = None
+    horizon_recorders = None
+    if save_visuals:
+        if horizons:
+            horizon_recorders = HorizonRecorders(horizons, str(vis_raw_dir), n_infer_steps)
+        else:
+            pred_recorder = PredictionRecorder(output_dir=str(vis_raw_dir))
+
+    # Metric buffers
+    m_tier1 = np.zeros(n_steps, dtype=np.float32)
+    m_tier2 = np.zeros(n_steps, dtype=np.float32)
+    m_tier3 = np.zeros(n_steps, dtype=np.float32)
+    m_comb = np.zeros(n_steps, dtype=np.float32)
+    m_pers = np.zeros(n_steps, dtype=np.float32)
+    m_ebef = np.zeros(n_steps, dtype=np.float32)
+    m_eaft = np.zeros(n_steps, dtype=np.float32)
+    m_tier = np.zeros(n_steps, dtype=np.int32)
+    m_hit = np.zeros(n_steps, dtype=np.bool_)
+    m_conf = np.zeros(n_steps, dtype=np.float32)
+    m_slots = np.zeros(n_steps, dtype=np.int32)
+    m_gate = np.zeros(n_steps, dtype=np.float32)
+    m_ms = np.zeros(n_steps, dtype=np.float32)
+    fut_mses: Dict[int, np.ndarray] = {h: np.zeros(n_steps, dtype=np.float32) for h in horizons}
+    fut_pers: Dict[int, np.ndarray] = {h: np.zeros(n_steps, dtype=np.float32) for h in horizons}
+
+    frames_jnp = jnp.asarray(frames_np)
+    t_start = time.perf_counter()
+
+    for i in range(n_steps):
+        t0 = time.perf_counter()
+        obs_t = {"obs": frames_jnp[i]}
+        step_key = jr.fold_in(jr.PRNGKey(seed), i)
+
+        if history is not None:
+            anchors, valid = history.anchors()
+            model, opt_state, hier, info = system.step_fn(
+                model, hier, obs_t,
+                param_opt_state=opt_state,
+                key=step_key,
+                anchors=anchors,
+                valid=valid,
+            )
+            history.push(hier.states)
+        else:
+            model, opt_state, hier, info = system.step_fn(
+                model, hier, obs_t,
+                param_opt_state=opt_state,
+                key=step_key,
+            )
+
+        dt_ms = (time.perf_counter() - t0) * 1000.0
+        m_tier1[i] = float(info["tier1_mse"])
+        m_tier2[i] = float(info["tier2_mse"])
+        m_tier3[i] = float(info["tier3_mse"])
+        m_comb[i] = float(info["combined_mse"])
+        m_pers[i] = float(np.mean((frames_np[i] - frames_np[max(0, i - 1)]) ** 2))
+        m_ebef[i] = float(info["energy_before"])
+        m_eaft[i] = float(info["energy_after"])
+        m_tier[i] = int(info["active_tier"])
+        m_hit[i] = bool(info["tier3_hit"])
+        m_conf[i] = float(info["tier3_confidence"])
+        m_slots[i] = int(jnp.sum(hier.wmcahn.valid))
+        m_gate[i] = float(info["max_gate"])
+        m_ms[i] = float(dt_ms)
+
+        for h in horizons:
+            if i >= h:
+                pred_h = np.asarray(info["forecasts"][h]["obs"])
+                fut_mses[h][i] = float(np.mean((frames_np[i] - pred_h) ** 2))
+                fut_pers[h][i] = float(np.mean((frames_np[i] - frames_np[i - h]) ** 2))
+
+        if pred_recorder is not None:
+            pred_recorder.append(
+                y=frames_np[i],
+                prior_pred=info["y_hat_combined"],
+                posterior_pred=info["y_hat_after"],
+                inference_steps_made=n_infer_steps,
+                frame_number=i,
+            )
+        elif horizon_recorders is not None:
+            horizon_recorders.append(
+                frame_number=i,
+                y=frames_np[i],
+                forecasts=info["forecasts"],
+                posterior=info["y_hat_after"],
+            )
+
+        # Periodic W-MCAHN observation-anchor refresh to prevent representational drift
+        if enable_wmcahn and refresh_interval > 0 and i > 0 and (i % refresh_interval == 0):
+            hier = refresh_memory_hierarchy(
+                model, hier, system.latent_nodes, system.hier_config,
+                activity_optim=system.activity_optim, n_infer_steps=n_infer_steps,
+            )
+
+        if log_interval > 0 and (i % log_interval == 0 or i == n_steps - 1):
+            w = slice(0, 1) if i == 0 else slice(max(1, i - 199), i + 1)
+            msg = (
+                f"  step {i:4d}/{n_steps} | comb={np.mean(m_comb[w]):.5f} "
+                f"(T1={np.mean(m_tier1[w]):.5f}, T2={np.mean(m_tier2[w]):.5f}, persist={np.mean(m_pers[w]):.5f}) | "
+                f"hits={int(np.sum(m_hit[w]))}/{len(m_hit[w])} slots={m_slots[i]} | "
+                f"VFE {m_ebef[i]:.1f}->{m_eaft[i]:.1f} | {dt_ms:.1f}ms"
+            )
+            for h in horizons:
+                if i >= h:
+                    hw = slice(max(h, i - 199), i + 1)
+                    msg += f" | t+{h}={np.mean(fut_mses[h][hw]):.5f} (p={np.mean(fut_pers[h][hw]):.5f})"
+            print(msg)
+
+        if checkpoint_interval > 0 and ((i > 0 and i % checkpoint_interval == 0) or i == n_steps - 1):
+            save_hierarchy_checkpoint(
+                model,
+                hier,
+                system.latent_nodes,
+                system.hier_config,
+                root=ckpt_root,
+                opt_state=opt_state,
+                metadata={**system.metadata, "run_name": run_name, "last_frame_processed": i},
+            )
+        if pred_recorder is not None and ((checkpoint_interval > 0 and i % checkpoint_interval == 0) or i == n_steps - 1):
+            pred_recorder.flush()
+        if horizon_recorders is not None and ((checkpoint_interval > 0 and i % checkpoint_interval == 0) or i == n_steps - 1):
+            horizon_recorders.flush()
+
+    elapsed = time.perf_counter() - t_start
+    # Compute steady/windowed statistics excluding t=0 cold-start
+    valid_slice = slice(1, n_steps) if n_steps > 1 else slice(0, n_steps)
+    q = max(1, (n_steps - 1) // 4)
+    tail_n = min(500, max(1, n_steps - 1))
+
+    # Tier fractions over valid frames
+    t_arr = m_tier[valid_slice]
+    total_valid = max(1, len(t_arr))
+    summary: Dict[str, Any] = {
+        "run_name": run_name,
+        "n_steps": n_steps,
+        "seed": seed,
+        "param_count": param_count,
+        "elapsed_sec": float(elapsed),
+        "ms_per_frame_avg": float((elapsed / max(1, n_steps)) * 1000.0),
+        "ms_per_frame_steady": float(np.mean(m_ms[min(2, n_steps - 1):])),
+        "fps": float(n_steps / max(elapsed, 1e-6)),
+        "mean_mse": float(np.mean(m_comb[valid_slice])),
+        "mean_tier1_mse": float(np.mean(m_tier1[valid_slice])),
+        "mean_tier2_mse": float(np.mean(m_tier2[valid_slice])),
+        "mean_persistence_mse": float(np.mean(m_pers[valid_slice])),
+        "q1_mse": float(np.mean(m_comb[1 : 1 + q])),
+        "q2_mse": float(np.mean(m_comb[1 + q : 1 + 2 * q])),
+        "q3_mse": float(np.mean(m_comb[1 + 2 * q : 1 + 3 * q])),
+        "q4_mse": float(np.mean(m_comb[1 + 3 * q :])),
+        "q4_persistence_mse": float(np.mean(m_pers[1 + 3 * q :])),
+        "final500_mse": float(np.mean(m_comb[-tail_n:])),
+        "final500_tier1_mse": float(np.mean(m_tier1[-tail_n:])),
+        "final500_persistence_mse": float(np.mean(m_pers[-tail_n:])),
+        "final500_vfe_before": float(np.mean(m_ebef[-tail_n:])),
+        "final500_vfe_after": float(np.mean(m_eaft[-tail_n:])),
+        "tier1_frac": float(np.sum(t_arr == 0) / total_valid),
+        "tier2_frac": float(np.sum(t_arr == 1) / total_valid),
+        "tier3_frac": float(np.sum(t_arr == 2) / total_valid),
+        "wmcahn_hit_rate": float(np.mean(m_hit[valid_slice])),
+        "wmcahn_final_slots": int(m_slots[-1]) if n_steps else 0,
+        "mean_gate": float(np.mean(m_gate[valid_slice])),
+        "future_horizons": list(horizons),
+        "future_summary": {
+            str(h): {
+                "mean_mse": float(np.mean(fut_mses[h][h:])) if n_steps > h else 0.0,
+                "q4_mse": float(np.mean(fut_mses[h][max(h, 1 + 3 * q):])) if n_steps > h else 0.0,
+                "final500_mse": float(np.mean(fut_mses[h][max(h, n_steps - tail_n):])) if n_steps > h else 0.0,
+                "final500_persistence_mse": float(np.mean(fut_pers[h][max(h, n_steps - tail_n):])) if n_steps > h else 0.0,
+            }
+            for h in horizons
+        },
+        "config_toggles": {
+            "num_hidden": num_hidden,
+            "hidden_width": hidden_width,
+            "fast_bottom_layers": fast_bottom_layers,
+            "leaky_top_layers": leaky_top_layers,
+            "highway_every": highway_every,
+            "skip_span": skip_span,
+            "orthogonal_penalty": orthogonal_penalty,
+            "bidirectional": bidirectional,
+            "enable_dpc_modulator": enable_dpc_modulator,
+            "mod_mode": mod_mode,
+            "dynamics_mode": dynamics_mode,
+            "enable_titans_hope": enable_titans_hope,
+            "enable_wmcahn": enable_wmcahn,
+            "future_horizons": list(horizons),
+        },
+        "metadata": system.metadata,
+    }
+
+    npz_payload: Dict[str, Any] = {
+        "tier1_mse": m_tier1,
+        "tier2_mse": m_tier2,
+        "tier3_mse": m_tier3,
+        "combined_mse": m_comb,
+        "persistence_mse": m_pers,
+        "energy_before": m_ebef,
+        "energy_after": m_eaft,
+        "active_tier": m_tier,
+        "tier3_hit": m_hit,
+        "tier3_confidence": m_conf,
+        "tier3_slots": m_slots,
+        "max_gate": m_gate,
+        "step_ms": m_ms,
+    }
+    for h in horizons:
+        npz_payload[f"future_{h}_mse"] = fut_mses[h]
+        npz_payload[f"future_{h}_persistence_mse"] = fut_pers[h]
+
+    np.savez_compressed(log_dir / "metrics.npz", **npz_payload)
+    (log_dir / "summary.json").write_text(json.dumps(summary, indent=2))
+    print(
+        f"[{run_name}] DONE in {elapsed:.1f}s ({summary['fps']:.2f} FPS) | "
+        f"mean={summary['mean_mse']:.5f}, final500={summary['final500_mse']:.5f}, persist500={summary['final500_persistence_mse']:.5f}"
+    )
+
+    if save_visuals:
+        print(f"[{run_name}] Replaying visual predictions -> {vis_dir}")
+        if horizons:
+            replay_all_horizons(
+                raw_root=str(vis_raw_dir),
+                out_root=str(vis_dir),
+                horizons=horizons,
+                output_shape=(ENV_HEIGHT, ENV_WIDTH),
+                total_frames=n_steps,
+                save_separate=False,
+                make_videos=save_videos,
+            )
+        else:
+            replay_recordings(
+                recordings_dir=str(vis_raw_dir),
+                output_shape=(ENV_HEIGHT, ENV_WIDTH),
+                output_dir=str(vis_dir),
+                total_frames=n_steps,
+                save_separate=False,
+            )
+            if save_videos:
+                compile_videos_from_frames(output_dir=str(vis_dir))
+
+    return summary

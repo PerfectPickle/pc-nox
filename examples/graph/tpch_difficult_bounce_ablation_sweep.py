@@ -1,5 +1,6 @@
-r"""Comprehensive 4,000-Step Ablation Sweep across All Recommended `tPC-H` Features
-on `DVDBounceEnv` (32-layer hierarchy, no slow visuals, detailed structured logs).
+r"""Comprehensive 4,000-Step Convolutional Ablation Sweep across All Recommended
+`tPC-H` Features on `DVDBounceEnv` (`TpchConvNode` pyramid, no slow visuals,
+detailed structured logs including per-object box/sweep/occluder MSE).
 
 Generates one shared `DVDBounceEnv` trajectory so every ablation sees the exact
 same frame sequence, disables slow visual plotting (`save_visuals=False`) and
@@ -7,17 +8,17 @@ heavy periodic checkpoints (`checkpoint_interval=0`), and saves per-run
 `summary.json` + `metrics.npz` for `analyze_difficult_bounce_ablations.py`.
 
 Included Ablations (strictly recommended features — omits situational addons):
-  01_barebones               : Plain 32-layer tPC-H baseline
-  02_plus_orth_rec           : + recurrent orthogonal regularisation (0.05)
-  03_plus_skips_hep          : + inner aux skips (span=5) + HEP (every=4 + core)
-  04_plus_tpce_traces        : + heterogeneous fast_bottom=2 eligibility traces (accumulate)
-  05_plus_orth_dpc_gain      : + Orthogonal DPC modulator (Gain/FiLM, adaptive)  [Full Tier 1]
-  06_plus_orth_dpc_lowrank   : + Orthogonal DPC modulator (LowRank K=4, adaptive)
-  07_tier1_plus_titans_hope  : Tier 1 (Gain) + Tier 2 Titans/HOPE CMS (1, 4, 16)
-  08_tier1_plus_wmcahn       : Tier 1 (Gain) + Tier 3 Upgraded W-MCAHN
-  09_full_3tier_nextstep     : Full Monte 3-Tier Hierarchy (Variant 1)
-  10_full_3tier_bidirectional: Full Monte + Bidirectional (Variant 2)
-  11_full_3tier_future5      : Full Monte + Future Horizon t+5 (Variant 3)
+  01_barebones                : Plain 4-conv + core tPC-H baseline (unidirectional)
+  02_barebones_bidirectional  : Plain 4-conv + core tPC-H + Bidirectional (bu_p=0.05)
+  03_plus_orth_rec            : 01 + mild recurrent orth reg (0.005)
+  04_plus_skips_hep           : 03 + outer aux skips (span=2) + HEP (every=2 + core)
+  05_plus_tpce_core           : 04 + log-spaced tPC-E eligibility traces on core
+  06_plus_orth_dpc_film       : 05 + Orthogonal DPC (channel-wise FiLM gain, adaptive) [Tier 1]
+  07_tier1_plus_titans_hope   : Tier 1 + Tier 2 Titans/HOPE CMS (1, 4, 16)
+  08_tier1_plus_wmcahn        : Tier 1 + Tier 3 Upgraded W-MCAHN
+  09_full_3tier_nextstep      : Full Monte 3-Tier Conv Hierarchy (Variant 1, uni)
+  10_full_3tier_bidirectional : Full Monte 3-Tier Conv + Bidirectional (Variant 2, bi)
+  11_full_3tier_future5       : Full Monte 3-Tier Conv + Future Horizon t+5 (Variant 3)
 """
 
 from __future__ import annotations
@@ -25,7 +26,6 @@ from __future__ import annotations
 import argparse
 import gc
 import json
-import os
 import sys
 import time
 from pathlib import Path
@@ -34,10 +34,9 @@ from typing import Any, Dict, List, Tuple
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 
 from difficult_bounce_common import (
-    FAST_BOTTOM_LAYERS,
+    BU_PRECISION,
     HIGHWAY_ALPHA,
     HIGHWAY_EVERY,
-    MAX_DELAY_BOTTOM,
     MAX_DELAY_TOP,
     ORTHOGONAL_PENALTY,
     SKIP_SPAN,
@@ -46,16 +45,13 @@ from difficult_bounce_common import (
 )
 
 DEFAULT_SWEEP_STEPS = 4000
-DEFAULT_OUT_DIR = "outputs/difficult_bounce/ablations"
+DEFAULT_OUT_DIR = "outputs/difficult_bounce_conv/ablations"
 
 
 def build_ablation_suite() -> List[Tuple[str, Dict[str, Any]]]:
-    """Return ordered list of `(run_name, kwargs)` spanning the ablation ladder."""
+    """Return ordered list of `(run_name, kwargs)` spanning the conv ablation ladder."""
     bare = dict(
-        fast_bottom_layers=None,
-        leaky_top_layers=0,
-        max_delay_top=None,
-        max_delay_bottom=None,
+        core_alpha=None,
         highway_every=None,
         core_highway=False,
         highway_alpha=0.0,
@@ -76,64 +72,51 @@ def build_ablation_suite() -> List[Tuple[str, Dict[str, Any]]]:
     )
     traced_base = dict(
         **depth_ops,
-        fast_bottom_layers=FAST_BOTTOM_LAYERS,
-        leaky_top_layers=None,
+        core_alpha="log_spaced",
         max_delay_top=MAX_DELAY_TOP,
-        max_delay_bottom=MAX_DELAY_BOTTOM,
         bidirectional=False,
         future_horizons=(),
     )
 
     return [
         ("01_barebones", {**bare}),
-        ("02_plus_orth_rec", {**bare, "orthogonal_penalty": ORTHOGONAL_PENALTY}),
-        ("03_plus_skips_hep", {**bare, **depth_ops}),
-        ("04_plus_tpce_traces", dict(
+        ("02_barebones_bidirectional", {**bare, "bidirectional": True, "bu_precision": BU_PRECISION}),
+        ("03_plus_orth_rec", {**bare, "orthogonal_penalty": ORTHOGONAL_PENALTY}),
+        ("04_plus_skips_hep", {**bare, **depth_ops}),
+        ("05_plus_tpce_core", dict(
             **traced_base,
             enable_dpc_modulator=False,
             enable_titans_hope=False,
             enable_wmcahn=False,
         )),
-        ("05_plus_orth_dpc_gain", dict(
+        ("06_plus_orth_dpc_film", dict(
             **traced_base,
             enable_dpc_modulator=True,
-            mod_mode="gain",
-            enable_titans_hope=False,
-            enable_wmcahn=False,
-        )),
-        ("06_plus_orth_dpc_lowrank", dict(
-            **traced_base,
-            enable_dpc_modulator=True,
-            mod_mode="low_rank",
             enable_titans_hope=False,
             enable_wmcahn=False,
         )),
         ("07_tier1_plus_titans_hope", dict(
             **traced_base,
             enable_dpc_modulator=True,
-            mod_mode="gain",
             enable_titans_hope=True,
             enable_wmcahn=False,
         )),
         ("08_tier1_plus_wmcahn", dict(
             **traced_base,
             enable_dpc_modulator=True,
-            mod_mode="gain",
             enable_titans_hope=False,
             enable_wmcahn=True,
         )),
         ("09_full_3tier_nextstep", dict(
             **traced_base,
             enable_dpc_modulator=True,
-            mod_mode="gain",
             enable_titans_hope=True,
             enable_wmcahn=True,
         )),
         ("10_full_3tier_bidirectional", dict(
             **{**traced_base, "bidirectional": True},
-            bu_precision=0.001,
+            bu_precision=BU_PRECISION,
             enable_dpc_modulator=True,
-            mod_mode="gain",
             enable_titans_hope=True,
             enable_wmcahn=True,
         )),
@@ -142,7 +125,6 @@ def build_ablation_suite() -> List[Tuple[str, Dict[str, Any]]]:
             pc_weight=1.0,
             future_weight=1.0,
             enable_dpc_modulator=True,
-            mod_mode="gain",
             enable_titans_hope=True,
             enable_wmcahn=True,
         )),
@@ -150,7 +132,7 @@ def build_ablation_suite() -> List[Tuple[str, Dict[str, Any]]]:
 
 
 def main() -> None:
-    parser = argparse.ArgumentParser(description="4000-step Ablation Sweep on 32-layer DVDBounceEnv")
+    parser = argparse.ArgumentParser(description="4000-step Conv Ablation Sweep on DVDBounceEnv")
     parser.add_argument("--steps", type=int, default=DEFAULT_SWEEP_STEPS, help="Steps per run (default: 4000)")
     parser.add_argument("--seed", type=int, default=0, help="Shared env + model seed (default: 0)")
     parser.add_argument("--out-dir", type=str, default=DEFAULT_OUT_DIR, help="Output directory for ablation logs")

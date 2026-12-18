@@ -7,8 +7,8 @@
 ## Core Design
 
 1. **Nodes (`pc_nox/models/graph/nodes/`)** own parameters and map `NodeInputs -> NodePrediction(predictions, pre_activations)`. They know nothing about node names or graph topology.
-2. **Energies (`pc_nox/models/graph/energies.py`)** score a node's state against its `NodePrediction` (`"pc"`, `"ce"`, `"meta"`, `"meta_ce"`).
-3. **`GraphModel` (`pc_nox/models/graph/model.py`)** gathers each node's inputs by name, sums precision-weighted per-node energies plus regularisation and highway terms, settles states (`settle_scan` or `settle_diffrax`), computes `param_grad`, and runs `postprocess_params` (e.g. variance weight normalisation).
+2. **Energies (`pc_nox/models/graph/energies.py`)** score a node's state against its `NodePrediction` (`"pc"`, `"heteroscedastic_pc"`, `"ce"`, `"meta"`, `"meta_ce"`).
+3. **`GraphModel` (`pc_nox/models/graph/model.py`)** gathers each node's inputs by name, evaluates optional `PrecisionHead`s (`precision.py`), sums precision-weighted per-node energies plus regularisation and highway terms, settles states (`settle_scan` or `settle_diffrax`), computes `param_grad` / `param_grad_traced`, and runs `postprocess_params` (e.g. variance weight normalisation). Paired uncertainty modules (`bayesian_heads.py`, `uncertainty.py`) add decoupled epistemic parameter heads, post-settle diagonal Laplace state uncertainty, and multi-particle Active Inference EFE rollouts.
 4. **Two-stage validation**: Stage 1 (`GraphModelConfig.__post_init__`) checks names, shapes, DAG acyclicity, strict level increase, and config fields. Stage 2 (`validation.validate_pairings`) checks built node capabilities against energy and wiring requirements before JIT tracing.
 
 ### Built-in Node Kinds

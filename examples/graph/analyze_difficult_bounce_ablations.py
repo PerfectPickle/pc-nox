@@ -79,8 +79,8 @@ def build_tables_and_report(
         "# Difficult-Bounce Ablation & Architecture Comparison Report\n",
         f"Total runs analysed: **{len(runs)}**\n",
         "## 1. Accuracy & Windowed Progression\n",
-        "| Run | Steps | Mean MSE | Q1 | Q2 | Q3 | Q4 | Final-500 | vs Persist | vs Barebones | Future t+5 (Final-500) |",
-        "| :--- | :---: | :---: | :---: | :---: | :---: | :---: | :---: | :---: | :---: | :---: |",
+        "| Run | Steps | Mean MSE | Q1 | Q2 | Q3 | Q4 | Final-500 | Box (Prior/Post) | vs Persist | vs Barebones | Future t+5 (Final-500) |",
+        "| :--- | :---: | :---: | :---: | :---: | :---: | :---: | :---: | :---: | :---: | :---: | :---: |",
     ]
     csv_rows: List[Dict[str, Any]] = []
 
@@ -91,11 +91,14 @@ def build_tables_and_report(
             f5_str = f"{fs['final500_mse']:.5f} (p={fs['final500_persistence_mse']:.5f})"
         vs_pers = _pct_delta(s["final500_mse"], s["final500_persistence_mse"])
         vs_bare = _pct_delta(s["final500_mse"], bare["final500_mse"]) if bare else "—"
+        bp = s.get("final500_box_prior_mse")
+        ba = s.get("final500_box_post_mse")
+        box_str = f"{bp:.3f} / {ba:.4f}" if (bp is not None and ba is not None and np.isfinite(bp) and np.isfinite(ba)) else "—"
 
         lines.append(
             f"| `{s['run_name']}` | {s['n_steps']} | {s['mean_mse']:.5f} | {s['q1_mse']:.5f} | "
             f"{s['q2_mse']:.5f} | {s['q3_mse']:.5f} | {s['q4_mse']:.5f} | **{s['final500_mse']:.5f}** | "
-            f"{vs_pers} | {vs_bare} | {f5_str} |"
+            f"{box_str} | {vs_pers} | {vs_bare} | {f5_str} |"
         )
         csv_rows.append({
             "run_name": s["run_name"],
@@ -107,6 +110,9 @@ def build_tables_and_report(
             "q3_mse": s["q3_mse"],
             "q4_mse": s["q4_mse"],
             "final500_mse": s["final500_mse"],
+            "final500_post_mse": s.get("final500_post_mse", ""),
+            "final500_box_prior_mse": bp if bp is not None else "",
+            "final500_box_post_mse": ba if ba is not None else "",
             "final500_tier1_mse": s["final500_tier1_mse"],
             "final500_persistence_mse": s["final500_persistence_mse"],
             "future5_final500_mse": s.get("future_summary", {}).get("5", {}).get("final500_mse", ""),
@@ -122,8 +128,19 @@ def build_tables_and_report(
             "fps": s["fps"],
         })
 
-    # 2. Incremental Feature Attribution Ladder (if standard ablation keys exist)
+    # 2. Incremental Feature Attribution Ladder (supports both conv & legacy dense ablation suites)
     ladder = [
+        # Conv ablation suite
+        ("01_barebones", "02_barebones_bidirectional", "+ Bidirectional (`bu_precision=0.05`) on Barebones"),
+        ("01_barebones", "03_plus_orth_rec", "+ Mild Orth rec reg (0.005)"),
+        ("03_plus_orth_rec", "04_plus_skips_hep", "+ Outer Aux Skips + HEP"),
+        ("04_plus_skips_hep", "05_plus_tpce_core", "+ Log-spaced tPC-E Core Traces"),
+        ("05_plus_tpce_core", "06_plus_orth_dpc_film", "+ Orthogonal DPC (Channel FiLM Gain, adaptive)"),
+        ("06_plus_orth_dpc_film", "07_tier1_plus_titans_hope", "+ Tier 2 (Titans/HOPE CMS)"),
+        ("06_plus_orth_dpc_film", "08_tier1_plus_wmcahn", "+ Tier 3 (Upgraded W-MCAHN)"),
+        ("06_plus_orth_dpc_film", "09_full_3tier_nextstep", "+ Full 3-Tier (T2 + T3)"),
+        ("09_full_3tier_nextstep", "10_full_3tier_bidirectional", "+ Bidirectional on Full 3-Tier"),
+        # Legacy dense ablation suite (kept for backward compatibility)
         ("01_barebones", "02_plus_orth_rec", "+ Orth rec reg (0.05)"),
         ("02_plus_orth_rec", "03_plus_skips_hep", "+ Inner Skips + HEP"),
         ("03_plus_skips_hep", "04_plus_tpce_traces", "+ Heterogeneous tPC-E Traces"),
@@ -132,7 +149,6 @@ def build_tables_and_report(
         ("05_plus_orth_dpc_gain", "07_tier1_plus_titans_hope", "+ Tier 2 (Titans/HOPE CMS)"),
         ("05_plus_orth_dpc_gain", "08_tier1_plus_wmcahn", "+ Tier 3 (Upgraded W-MCAHN)"),
         ("05_plus_orth_dpc_gain", "09_full_3tier_nextstep", "+ Full 3-Tier (T2 + T3)"),
-        ("09_full_3tier_nextstep", "10_full_3tier_bidirectional", "+ Bidirectional (`bu_precision=0.001`)"),
     ]
     present_ladder = [(a, b, desc) for a, b, desc in ladder if a in by_name and b in by_name]
     if present_ladder:
@@ -256,7 +272,7 @@ def make_plots(runs: List[Tuple[Dict[str, Any], Dict[str, np.ndarray]]], out_dir
 def main() -> None:
     parser = argparse.ArgumentParser(description="Analyse & plot difficult-bounce ablation/variant logs")
     parser.add_argument(
-        "--log-dir", nargs="+", default=["outputs/difficult_bounce/ablations"],
+        "--log-dir", nargs="+", default=["outputs/difficult_bounce_conv/ablations"],
         help="One or more directories containing run subdirectories with summary.json + metrics.npz",
     )
     parser.add_argument("--out-dir", type=str, default=None, help="Output directory (default: <first_log_dir>/analysis)")

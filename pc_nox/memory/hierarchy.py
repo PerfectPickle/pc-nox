@@ -82,11 +82,13 @@ from pc_nox.models.graph.future_runners import _future_loss_one
 from pc_nox.models.graph.model import EligibilityTraces, GraphModel, States
 from pc_nox.models.graph.optim_utils import grouped_optimiser
 from pc_nox.utils.node_specs import (
+    add_dpc_modulator,
     add_highways,
     auto_mod_dim,
     auto_mod_rank,
     auto_n_infer_steps,
     make_config,
+    make_tpch_conv_specs,
     make_tpch_specs,
 )
 
@@ -198,6 +200,13 @@ def default_latent_nodes(model: GraphModel, *, max_nodes: int = 3) -> Tuple[str,
         if (not s.clamped) and s.kind in ("tpch_hidden", "tpch_control")
     )
     if not nodes:
+        conv_nodes = tuple(
+            s.name for s in model.config.node_specs
+            if (not s.clamped) and s.kind == "tpch_conv"
+        )
+        if conv_nodes:
+            # Use the coarsest spatial conv layer (c0) to keep memory compact
+            return (conv_nodes[0],)
         nodes = tuple(
             s.name for s in model.config.node_specs
             if (not s.clamped) and s.kind != "dpc_modulator"
@@ -214,7 +223,7 @@ def default_latent_nodes(model: GraphModel, *, max_nodes: int = 3) -> Tuple[str,
 
 def recommended_n_infer_steps(model: GraphModel) -> int:
     """Compute recommended PC settling steps from `model`'s temporal depth."""
-    n_hidden = sum(1 for s in model.config.node_specs if s.kind == "tpch_hidden")
+    n_hidden = sum(1 for s in model.config.node_specs if s.kind in ("tpch_hidden", "tpch_conv"))
     if n_hidden == 0:
         n_hidden = sum(1 for s in model.config.node_specs if not s.clamped and s.kind != "dpc_modulator")
     return auto_n_infer_steps(n_hidden)
@@ -505,6 +514,240 @@ def build_temporal_system(
         enable_dpc_modulator=enable_dpc_modulator,
         mod_dim=mod_dim,
         mod_mode=mod_mode,
+        dynamics_mode=dynamics_mode,
+        action_dim=action_dim,
+        bidirectional=bidirectional,
+        td_precision=td_precision,
+        bu_precision=bu_precision,
+        skip_span=skip_span,
+        highway_every=highway_every,
+        core_highway=core_highway,
+        highway_alpha=highway_alpha,
+        orthogonal_penalty=orthogonal_penalty,
+        activity_optim_fn=activity_optim_fn,
+        activity_lr=activity_lr,
+        modulator_lr_scale=modulator_lr_scale,
+        return_metadata=True,
+        key=k_model,
+    )
+    base_hcfg = MemoryHierarchyConfig() if hier_config is None else hier_config
+    base_hcfg = replace(
+        base_hcfg,
+        enable_titans_hope=enable_titans_hope,
+        enable_wmcahn=enable_wmcahn,
+    )
+    hier_state, nodes, resolved_hcfg = init_memory_hierarchy(
+        model, latent_nodes=latent_nodes, config=base_hcfg, key=k_hier,
+    )
+    steps_eff = recommended_n_infer_steps(model) if n_infer_steps is None else int(n_infer_steps)
+    step_fn = make_memory_hierarchy_step(
+        a_opt,
+        nodes,
+        resolved_hcfg,
+        param_optim=param_optim,
+        n_infer_steps=steps_eff,
+        future_horizons=future_horizons,
+        pc_weight=pc_weight,
+        future_weight=future_weight,
+        future_weights=future_weights,
+    )
+    meta = hierarchy_metadata(
+        model,
+        nodes,
+        resolved_hcfg,
+        n_infer_steps=steps_eff,
+        activity_lr=activity_lr,
+        modulator_lr_scale=modulator_lr_scale,
+        future_horizons=future_horizons,
+        extra={"model_defaults": model_meta},
+    )
+    return TemporalSystem(
+        model=model,
+        activity_optim=a_opt,
+        hier_state=hier_state,
+        step_fn=step_fn,
+        latent_nodes=nodes,
+        hier_config=resolved_hcfg,
+        metadata=meta,
+    )
+
+
+def make_recommended_conv_temporal_model(
+    obs_shape: Tuple[int, int, int],
+    *,
+    channels: Sequence[int] = (32, 24, 16, 16),
+    core_dim: Optional[int] = 64,
+    core_alpha: Optional[Union[float, Sequence[float], str]] = "log_spaced",
+    max_delay: float = 30.0,
+    kernel_size: Union[int, Sequence[int]] = 3,
+    rec_kernel_size: Union[int, Sequence[int]] = 3,
+    top_spatial: int = 4,
+    strides: Optional[Sequence[int]] = None,
+    enable_dpc_modulator: bool = True,
+    mod_dim: Optional[int] = None,
+    dynamics_mode: str = "adaptive",
+    action_dim: int = 0,
+    bidirectional: Optional[bool] = None,
+    td_precision: float = 1.0,
+    bu_precision: float = 0.05,
+    skip_span: Optional[int] = None,
+    highway_every: Optional[int] = None,
+    core_highway: bool = True,
+    highway_alpha: float = 0.0,
+    orthogonal_penalty: float = 0.005,
+    activity_optim_fn: Callable = optax.adam,
+    activity_lr: float = 1e-2,
+    modulator_lr_scale: float = 2.0,
+    return_metadata: bool = False,
+    key: PRNGKeyArray = jr.PRNGKey(0),
+):
+    """Construct the recommended convolutional Tier-1 temporal backbone:
+    `[core (tpch_control, leaky tPC-E) ->] c0..c{L-1} (tpch_conv) -> obs (pcn_conv)`
+    with automatic stride/output_padding calculation, optional channel-wise FiLM
+    Orthogonal `DpcModulatorNode` on the conv layers, skips, HEP, and bidirectionality.
+    """
+    ref_width = int(core_dim) if core_dim is not None else int(channels[0])
+    resolved_mod_dim = auto_mod_dim(ref_width) if mod_dim is None else int(mod_dim)
+    resolved_highway_alpha = highway_alpha if highway_every is None else (highway_alpha if highway_alpha > 0.0 else 0.1)
+
+    specs = make_tpch_conv_specs(
+        obs_shape=obs_shape,
+        channels=channels,
+        core_dim=core_dim,
+        core_alpha=core_alpha,
+        max_delay=max_delay,
+        kernel_size=kernel_size,
+        rec_kernel_size=rec_kernel_size,
+        top_spatial=top_spatial,
+        strides=strides,
+        bidirectional=bidirectional,
+        skip_span=skip_span,
+        skip_via="aux",
+        skip_placement="outer",
+        highway_every=highway_every,
+    )
+    if highway_every is not None and core_highway and core_dim is not None:
+        if not any(s.name == "core" and "obs" in s.highway_from_td for s in specs):
+            specs = add_highways(specs, ("core",), sources="obs")
+    if enable_dpc_modulator:
+        conv_targets = tuple(s.name for s in specs if s.kind == "tpch_conv")
+        specs = add_dpc_modulator(
+            specs,
+            targets=conv_targets,
+            dim=resolved_mod_dim,
+            mod_mode="gain",
+            dynamics_mode=dynamics_mode,
+        )
+
+    has_vec_alpha = any(isinstance(s.alpha, tuple) for s in specs)
+    cfg = make_config(
+        specs,
+        input_size=action_dim,
+        bidirectional=bool(bidirectional) if bidirectional is not None else False,
+        td_precision=td_precision,
+        bu_precision=bu_precision,
+        highway_alpha=resolved_highway_alpha,
+        td_act_fn="tanh",
+        bu_act_fn="tanh",
+        activity_norm="none",
+        orthogonal_penalty=orthogonal_penalty,
+        orthogonal_scope="rec",
+        trace_mode="accumulate" if has_vec_alpha else "readout",
+    )
+    model = GraphModel(cfg, key=key)
+    has_dpc = any(s.kind == "dpc_modulator" for s in specs)
+    lr_scales = {"kind:dpc_modulator": modulator_lr_scale} if has_dpc else {}
+    a_opt = grouped_optimiser(
+        cfg, activity_optim_fn, activity_lr, lr_scales, target="states"
+    )
+    if not return_metadata:
+        return model, a_opt
+
+    conv_pyramid = [
+        {"name": s.name, "kind": s.kind, "shape": list(s.shape)}
+        for s in cfg.node_specs
+        if s.kind in ("tpch_control", "tpch_conv", "pcn_conv")
+    ]
+    meta = {
+        "obs_shape": list(obs_shape),
+        "channels": [int(c) for c in channels],
+        "core_dim": int(core_dim) if core_dim is not None else None,
+        "core_alpha": "log_spaced" if core_alpha == "log_spaced" else core_alpha,
+        "max_delay": float(max_delay),
+        "top_spatial": int(top_spatial),
+        "strides": [int(s) for s in strides] if strides is not None else "auto",
+        "rec_kernel_size": rec_kernel_size,
+        "conv_pyramid": conv_pyramid,
+        "enable_dpc_modulator": bool(enable_dpc_modulator),
+        "mod_dim": int(resolved_mod_dim),
+        "mod_mode": "gain",
+        "dynamics_mode": dynamics_mode,
+        "bidirectional": bool(bidirectional) if bidirectional is not None else False,
+        "bu_precision": float(bu_precision),
+        "skip_span": skip_span,
+        "highway_every": highway_every,
+        "highway_alpha": float(resolved_highway_alpha),
+        "orthogonal_penalty": float(orthogonal_penalty),
+        "activity_lr": float(activity_lr),
+        "modulator_lr_scale": float(modulator_lr_scale),
+        "recommended_n_infer_steps": int(recommended_n_infer_steps(model)),
+    }
+    return model, a_opt, meta
+
+
+def build_conv_temporal_system(
+    obs_shape: Tuple[int, int, int],
+    *,
+    channels: Sequence[int] = (32, 24, 16, 16),
+    core_dim: Optional[int] = 64,
+    core_alpha: Optional[Union[float, Sequence[float], str]] = "log_spaced",
+    max_delay: float = 30.0,
+    kernel_size: Union[int, Sequence[int]] = 3,
+    rec_kernel_size: Union[int, Sequence[int]] = 3,
+    top_spatial: int = 4,
+    strides: Optional[Sequence[int]] = None,
+    enable_dpc_modulator: bool = True,
+    enable_titans_hope: bool = True,
+    enable_wmcahn: bool = True,
+    mod_dim: Optional[int] = None,
+    dynamics_mode: str = "adaptive",
+    action_dim: int = 0,
+    bidirectional: Optional[bool] = None,
+    td_precision: float = 1.0,
+    bu_precision: float = 0.05,
+    skip_span: Optional[int] = None,
+    highway_every: Optional[int] = None,
+    core_highway: bool = True,
+    highway_alpha: float = 0.0,
+    orthogonal_penalty: float = 0.005,
+    param_optim: Optional[optax.GradientTransformation] = None,
+    activity_optim_fn: Callable = optax.adam,
+    n_infer_steps: Optional[int] = None,
+    activity_lr: float = 1e-2,
+    modulator_lr_scale: float = 2.0,
+    future_horizons: Sequence[int] = (),
+    pc_weight: float = 1.0,
+    future_weight: float = 1.0,
+    future_weights: Optional[Mapping[int, float]] = None,
+    hier_config: Optional[MemoryHierarchyConfig] = None,
+    latent_nodes: Optional[Sequence[str]] = None,
+    key: PRNGKeyArray = jr.PRNGKey(0),
+) -> TemporalSystem:
+    """One-call plug-'n-play builder for a convolutional 3-tier `TpchConvNode`
+    temporal system (auto strides + Orthogonal DPC FiLM + Titans/HOPE + W-MCAHN)."""
+    k_model, k_hier = jr.split(key)
+    model, a_opt, model_meta = make_recommended_conv_temporal_model(
+        obs_shape=obs_shape,
+        channels=channels,
+        core_dim=core_dim,
+        core_alpha=core_alpha,
+        max_delay=max_delay,
+        kernel_size=kernel_size,
+        rec_kernel_size=rec_kernel_size,
+        top_spatial=top_spatial,
+        strides=strides,
+        enable_dpc_modulator=enable_dpc_modulator,
+        mod_dim=mod_dim,
         dynamics_mode=dynamics_mode,
         action_dim=action_dim,
         bidirectional=bidirectional,

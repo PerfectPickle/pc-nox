@@ -13,6 +13,7 @@ from pc_nox.memory import (
     MemoryHierarchyConfig,
     TitansHopeConfig,
     WhitenedSequenceMemoryConfig,
+    build_conv_temporal_system,
     build_temporal_system,
     default_latent_nodes,
     init_memory_hierarchy,
@@ -415,4 +416,72 @@ def test_barebones_tpch_toggle():
     m2, o2, h2, info = sys.step_fn(sys.model, sys.hier_state, obs, param_opt_state=opt_state)
     assert int(info["active_tier"]) == 0
     assert jnp.isfinite(info["combined_mse"])
+
+
+def test_build_conv_temporal_system_full_3tier_and_ckpt(tmp_path):
+    """Plug-'n-play conv 3-tier system on odd-sided (1, 23, 32) frames with auto strides,
+    bidirectional convs, leaky core traces, Orthogonal DPC FiLM, Titans/HOPE, W-MCAHN,
+    future horizons, anchor refresh, and checkpoint round-trip."""
+    p_opt = optax.adamw(1e-3)
+    sys = build_conv_temporal_system(
+        obs_shape=(1, 23, 32),
+        channels=(8, 6, 4),
+        core_dim=16,
+        core_alpha="log_spaced",
+        top_spatial=6,
+        bidirectional=True,
+        bu_precision=0.05,
+        skip_span=2,
+        highway_every=2,
+        orthogonal_penalty=0.005,
+        enable_dpc_modulator=True,
+        enable_titans_hope=True,
+        enable_wmcahn=True,
+        param_optim=p_opt,
+        n_infer_steps=6,
+        future_horizons=(2,),
+        key=jr.PRNGKey(7),
+    )
+    assert sys.latent_nodes == ("core",)
+    assert sys.model.nodes["core"].supports_trace is True
+    assert sys.model.nodes["c0"].has_modulator is True
+    assert sys.metadata["model_defaults"]["strides"] == "auto"
+
+    model = sys.model
+    hier = sys.hier_state
+    opt_state = p_opt.init(eqx.filter(model, eqx.is_array))
+    hist = HierarchyStateHistory(model, (2,))
+    for t in range(4):
+        obs = {"obs": jr.normal(jr.PRNGKey(100 + t), (1, 23, 32))}
+        anchors, valid = hist.anchors()
+        model, opt_state, hier, info = sys.step_fn(
+            model, hier, obs,
+            param_opt_state=opt_state,
+            key=jr.PRNGKey(200 + t),
+            anchors=anchors,
+            valid=valid,
+        )
+        hist.push(hier.states)
+        assert info["y_hat_combined"].shape == (1, 23, 32)
+        assert info["y_hat_after"].shape == (1, 23, 32)
+        assert jnp.isfinite(info["combined_mse"])
+        assert jnp.isfinite(info["energy_after"])
+
+    # Refresh obs anchors (3-D reshape round-trip)
+    hier_ref = refresh_memory_hierarchy(
+        model, hier, sys.latent_nodes, sys.hier_config,
+        activity_optim=sys.activity_optim, n_infer_steps=4,
+    )
+    assert jnp.all(jnp.isfinite(hier_ref.wmcahn.keys))
+
+    # Full checkpoint save/load round-trip
+    ckpt_dir = save_hierarchy_checkpoint(
+        model, hier_ref, sys.latent_nodes, sys.hier_config,
+        path=tmp_path / "conv_hier_ckpt", opt_state=opt_state, metadata=sys.metadata,
+    )
+    loaded = load_hierarchy_checkpoint(ckpt_dir, optim=p_opt)
+    assert loaded.latent_nodes == ("core",)
+    assert jnp.allclose(loaded.hier_state.wmcahn.keys, hier_ref.wmcahn.keys)
+    assert loaded.metadata["model_defaults"]["obs_shape"] == [1, 23, 32]
+
 

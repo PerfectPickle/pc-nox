@@ -473,14 +473,17 @@ def test_refresh_whitened_sequence_memory_recovers_from_weight_drift():
         capacity=16, beta=30.0, similarity="whitened_cosine",
         whiten_mode="sherman_morrison", whiten_ridge=1e-2, dedup_threshold=2.0,
     )
+    # Use a step size strictly inside the Euler stability limit (2 / lambda_max)
+    # even after aggressive drift grows ||C||_2, so settling never oscillates.
+    a_opt_stable = optax.sgd(0.1)
     mem = init_whitened_sequence_memory(lat_dim, cfg, obs_anchor_dim=12)
-    mem, _ = memorise_sequence_oneshot(model, mem, seq, latent_nodes, mem_config=cfg, activity_optim=a_opt, n_infer_steps=10)
+    mem, _ = memorise_sequence_oneshot(model, mem, seq, latent_nodes, mem_config=cfg, activity_optim=a_opt_stable, n_infer_steps=15)
     mem = eqx.tree_at(lambda m: m.recall_count, mem, mem.recall_count.at[0].set(7))
 
     # Induce realistic weight drift by further training on a different distribution (keeping alpha valid!)
     p_opt = optax.adam(1e-2)
     opt_st = p_opt.init(eqx.filter(model, eqx.is_array))
-    train_step = make_train_step(p_opt, a_opt, n_infer_steps=8)
+    train_step = make_train_step(p_opt, a_opt_stable, n_infer_steps=8)
     model_drifted = model
     st_d = zero_states(model_drifted, 4)
     rng = np.random.default_rng(77)
@@ -492,14 +495,14 @@ def test_refresh_whitened_sequence_memory_recovers_from_weight_drift():
 
     rec_stale, conf_stale = recall_arbitrary_sequence(
         model_drifted, mem, seq[:1], latent_nodes, horizon=4,
-        mode="offline", mem_config=cfg, activity_optim=a_opt, n_infer_steps=10,
+        mode="offline", mem_config=cfg, activity_optim=a_opt_stable, n_infer_steps=15,
     )
     mem_refreshed = refresh_whitened_sequence_memory(
-        model_drifted, mem, latent_nodes, mem_config=cfg, activity_optim=a_opt, n_infer_steps=10,
+        model_drifted, mem, latent_nodes, mem_config=cfg, activity_optim=a_opt_stable, n_infer_steps=15,
     )
     rec_ref, conf_refreshed = recall_arbitrary_sequence(
         model_drifted, mem_refreshed, seq[:1], latent_nodes, horizon=4,
-        mode="offline", mem_config=cfg, activity_optim=a_opt, n_infer_steps=10,
+        mode="offline", mem_config=cfg, activity_optim=a_opt_stable, n_infer_steps=15,
     )
 
     assert int(mem_refreshed.recall_count[0]) == 7

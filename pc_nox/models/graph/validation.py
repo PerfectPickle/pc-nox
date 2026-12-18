@@ -13,6 +13,7 @@ from typing import List, Mapping
 
 from pc_nox.core.eligibility import is_vector_alpha
 from .energies import EnergyStrategy
+from .precision import resolve_precision_shape, resolved_precision_paths
 
 
 def validate_pairings(
@@ -152,6 +153,26 @@ def validate_pairings(
         # (a pure-data node with no prediction paths, e.g. InputNode, has nothing to score, so cannot "need" them)
         if strategy.needs_pre_activations and keys and not node.provides_pre_activations:
             errors.append(f"{where}: energy needs pre-activations but the node does not provide them")
+
+        # --- heteroscedastic / attentional precision heads -----------------
+        prec_paths = resolved_precision_paths(spec)
+        if prec_paths:
+            if energy_name != "heteroscedastic_pc":
+                errors.append(
+                    f"{where}: learned/heteroscedastic precision (precision_parents={spec.precision_parents}, "
+                    f"precision_paths={prec_paths}) requires energy='heteroscedastic_pc' (to include the "
+                    f"-0.5*log(precision) regulariser and prevent precision collapse), got energy={energy_name!r}"
+                )
+            missing_prec_paths = [p for p in prec_paths if p not in keys]
+            if missing_prec_paths:
+                errors.append(
+                    f"{where}: precision requested for path(s) {missing_prec_paths}, "
+                    f"but node returns only {sorted(keys)}"
+                )
+            try:
+                resolve_precision_shape(spec.shape, config.get(spec, "precision_granularity"))
+            except ValueError as e:
+                errors.append(f"{where}: {e}")
 
     if config.input_size > 0 and not any(n.needs_control_input for n in nodes.values()):
         errors.append(f"config.input_size={config.input_size} but no node consumes the control input")

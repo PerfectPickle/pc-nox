@@ -25,6 +25,7 @@ from jaxtyping import Array
 
 from pc_nox.core.eligibility import alpha_as_array
 from .nodes.base import NodeBase, NodePrediction
+from .precision import PathPrecision
 
 
 @dataclass(frozen=True)
@@ -61,14 +62,59 @@ class EnergyStrategy:
 # Standard strategies
 # --------------------------------------------------------------------------- #
 
+def _effective_weight(entry):
+    """Extract effective multiplicative precision from a float, Array, or `PathPrecision`."""
+    if isinstance(entry, PathPrecision):
+        return entry.effective
+    return entry
+
+
 def pc_energy(state: Array, prediction: NodePrediction, frozen=None, path_weights=None) -> Array:
     """Standard PC: 0.5 * ||state - prediction||^2, summed over every
     prediction path the node returns, each scaled by `path_weights[path]`
-    (default 1; the model passes the resolved td/bu precisions) (one term for a plain node, two for a
-    bidirectional one, and zero for a pure-data node such as `InputNode`).
+    (default 1; supports scalar or broadcastable per-unit/attentional weights).
     """
-    w = path_weights or {} # i.e. 'precision' weighting on td, bu etc
-    return sum((w.get(k, 1.0) * 0.5 * jnp.sum((state - p) ** 2) for k, p in prediction.predictions.items()), jnp.asarray(0.0))
+    w = path_weights or {}  # i.e. 'precision' weighting on td, bu etc
+    return sum(
+        (0.5 * jnp.sum(_effective_weight(w.get(k, 1.0)) * (state - p) ** 2) for k, p in prediction.predictions.items()),
+        jnp.asarray(0.0),
+    )
+
+
+def heteroscedastic_pc_energy(state: Array, prediction: NodePrediction, frozen=None, path_weights=None) -> Array:
+    r"""Heteroscedastic Gaussian VFE (negative log-likelihood up to $\frac{1}{2}\log 2\pi$):
+
+    $$E_l = \sum_{p} \frac{1}{2}\, w_{l, p}^{\text{base}}
+      \sum_i \gamma_{l, p, i}^{\text{att}}
+      \Big[\pi_{l, p, i}^{\text{rel}}\,(z_{l, i} - \mu_{l, p, i})^2 - \log \pi_{l, p, i}^{\text{rel}}\Big]$$
+
+    where `path_weights[p]` may be a `PathPrecision(base, rel, log_rel, attn)`
+    (as supplied by `GraphModel`) or a plain positive scalar/array `pi`
+    (interpreted as `base=1.0, rel=pi, log_rel=log(pi), attn=1.0`).
+
+    When `rel` is scalar or per-channel `(C, 1, 1)`, `log_rel` is broadcast to
+    `state.shape` before summing so the MLE stationary point is exact across
+    every granularity (`1/MSE` for scalar, `1/MSE_c` for channel, `1/err_i^2`
+    for unit).
+    """
+    w = path_weights or {}
+    total = jnp.asarray(0.0)
+    for k, p in prediction.predictions.items():
+        entry = w.get(k, 1.0)
+        if isinstance(entry, PathPrecision):
+            base = entry.base
+            rel = entry.rel
+            log_rel = entry.log_rel
+            attn = entry.attn
+        else:
+            base = 1.0
+            rel = entry
+            log_rel = jnp.log(jnp.maximum(jnp.asarray(entry, dtype=state.dtype), 1e-12))
+            attn = 1.0
+        sq_err = (state - p) ** 2
+        log_rel_b = jnp.broadcast_to(jnp.asarray(log_rel, dtype=state.dtype), state.shape)
+        total = total + 0.5 * base * jnp.sum(attn * (rel * sq_err - log_rel_b))
+    return total
 
 
 def ce_energy(state: Array, prediction: NodePrediction, frozen=None, path_weights=None) -> Array:
@@ -76,7 +122,9 @@ def ce_energy(state: Array, prediction: NodePrediction, frozen=None, path_weight
     the node's "td" prediction treated as LOGITS. Intended for clamped
     observation nodes; identical to the `loss="ce"` observation term.
     """
-    return (path_weights or {}).get("td", 1.0) * -jnp.sum(state * jax.nn.log_softmax(prediction.predictions["td"]))
+    return _effective_weight((path_weights or {}).get("td", 1.0)) * -jnp.sum(
+        state * jax.nn.log_softmax(prediction.predictions["td"])
+    )
 
 
 # --------------------------------------------------------------------------- #
@@ -247,12 +295,12 @@ def meta_energy(state: Array, prediction: NodePrediction, frozen: Dict[str, Meta
         if fz.d0 is not None:                               # inference mode: add the coupling term
             signal = jax.lax.stop_gradient(fz.d0 * err)     # D^(0) \tilde\delta, a constant
             term = term - jnp.sum(signal * prediction.pre_activations[path])
-        total = total + w.get(path, 1.0) * term
+        total = total + _effective_weight(w.get(path, 1.0)) * term
     return total
 
 
 def meta_ce_energy(state, prediction, frozen, path_weights=None):
-    fz, w = frozen["td"], (path_weights or {}).get("td", 1.0)
+    fz, w = frozen["td"], _effective_weight((path_weights or {}).get("td", 1.0))
     if fz.learning:                 # CE of the frozen-input logits, live in theta
         return -w * jnp.sum(state * jax.nn.log_softmax(fz.c))
     err = jax.lax.stop_gradient(jax.nn.softmax(fz.c) - state)
@@ -263,6 +311,7 @@ ENERGY_REGISTRY: Dict[str, EnergyStrategy] = {
     # any paths, including none (a pure-data node). That an INFERRED node returns a "td" prediction is
     # enforced separately, in validation, because initialisation needs it whatever the energy.
     "pc": EnergyStrategy(fn=pc_energy, required_paths=frozenset()),
+    "heteroscedastic_pc": EnergyStrategy(fn=heteroscedastic_pc_energy, required_paths=frozenset()),
     "ce": EnergyStrategy(fn=ce_energy, allowed_paths=frozenset({"td"}), valid_for_free_state=False),
     # Meta-PCN: any paths (td and/or bu, each with its own frozen context); needs the nodes' pre-activations.
     "meta": EnergyStrategy(fn=meta_energy, required_paths=frozenset(), needs_pre_activations=True,

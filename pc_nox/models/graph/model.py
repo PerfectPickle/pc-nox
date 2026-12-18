@@ -52,6 +52,7 @@ Extension points (each is one place, on purpose):
 """
 
 import functools
+import math
 import warnings
 from typing import ClassVar, Dict, List, Mapping, Optional, Sequence, Tuple, Union
 from math import prod
@@ -73,11 +74,13 @@ from .config import GraphModelConfig, NodeSpec
 from .energies import ENERGY_REGISTRY
 from .nodes.base import NodeBase, NodeInputs, NodePrediction, WeightEntry
 from .nodes.activity_norm import resolve_activity_norm
+from .precision import PathPrecision, PrecisionHead, build_precision_heads
 from .validation import validate_pairings
 from .weight_norm import normalise_weights, tag_in_scope
 
 States = Dict[str, Array]
 EligibilityTraces = Dict[str, Dict[str, Array]]
+AttentionGains = Mapping[str, Union[Array, float, Mapping[str, Union[Array, float]]]]
 
 
 def _get_attr_path(obj, path: str):
@@ -176,6 +179,7 @@ class GraphModel(eqx.Module, ModelBase):
     config_cls: ClassVar[type] = GraphModelConfig
     config: GraphModelConfig = eqx.field(static=True)
     nodes: Dict[str, NodeBase]
+    precision_heads: Dict[str, Dict[str, PrecisionHead]]
 
     def __init__(self, config: GraphModelConfig, *, key: PRNGKeyArray):
         if not isinstance(config, GraphModelConfig):
@@ -183,6 +187,7 @@ class GraphModel(eqx.Module, ModelBase):
         self.config = config
         self.nodes = build_nodes(config, key)
         validate_pairings(config, self.nodes, ENERGY_REGISTRY)   # before anything is traced
+        self.precision_heads = build_precision_heads(config, self.nodes, key)
         _warn_if_regularisers_conflict(config)
 
     # ------------------------------------------------------------------ #
@@ -400,6 +405,127 @@ class GraphModel(eqx.Module, ModelBase):
         }
 
 
+    # ------------------------------------------------------------------ #
+    # Precision (Pillar 1: heteroscedastic & attentional precision)
+    # ------------------------------------------------------------------ #
+
+    @staticmethod
+    def _resolve_attention_gain(
+        attention_gains: Optional[AttentionGains],
+        node_name: str,
+        path: str,
+    ) -> Union[float, Array]:
+        """Look up external top-down attentional gain for `(node_name, path)` (default 1.0)."""
+        if attention_gains is None or node_name not in attention_gains:
+            return 1.0
+        entry = attention_gains[node_name]
+        if isinstance(entry, Mapping):
+            return entry.get(path, 1.0)
+        return entry
+
+    def _node_path_weights(
+        self,
+        spec: NodeSpec,
+        curr: Mapping[str, Array],
+        modulator_gates: Optional[Mapping[str, Array]] = None,
+        attention_gains: Optional[AttentionGains] = None,
+    ) -> Dict[str, PathPrecision]:
+        """Resolve per-path `PathPrecision(base, rel, log_rel, attn)` for `spec`."""
+        td_base: Union[float, Array] = self.config.get(spec, "td_precision")
+        node_obj = self.nodes[spec.name]
+        if node_obj.supports_adaptive_gate and modulator_gates is not None and spec.name in modulator_gates:
+            td_base = td_base * node_obj.effective_td_precision_scale(modulator_gates[spec.name])
+        bu_base: Union[float, Array] = self.config.get(spec, "bu_precision")
+
+        rel_td: Union[float, Array] = 1.0
+        log_rel_td: Union[float, Array] = 0.0
+        rel_bu: Union[float, Array] = 1.0
+        log_rel_bu: Union[float, Array] = 0.0
+
+        node_heads = self.precision_heads.get(spec.name)
+        if node_heads:
+            if spec.precision_parents:
+                ctx = jnp.concatenate([
+                    jnp.reshape(_get(curr, p, "the current state (or observation)", spec.name), (-1,))
+                    for p in spec.precision_parents
+                ])
+            else:
+                ctx = None
+            if "td" in node_heads:
+                rel_td, log_rel_td = node_heads["td"](ctx)
+            if "bu" in node_heads:
+                rel_bu, log_rel_bu = node_heads["bu"](ctx)
+
+        attn_td = self._resolve_attention_gain(attention_gains, spec.name, "td")
+        attn_bu = self._resolve_attention_gain(attention_gains, spec.name, "bu")
+        return {
+            "td": PathPrecision(base=td_base, rel=rel_td, log_rel=log_rel_td, attn=attn_td),
+            "bu": PathPrecision(base=bu_base, rel=rel_bu, log_rel=log_rel_bu, attn=attn_bu),
+        }
+
+    def predict_precisions(
+        self,
+        states_curr: States,
+        observation: Optional[Mapping[str, Array]] = None,
+        modulator_gates: Optional[Mapping[str, Array]] = None,
+        attention_gains: Optional[AttentionGains] = None,
+    ) -> Dict[str, Dict[str, Array]]:
+        """Evaluate effective precision arrays (broadcast to each node's state shape)
+        for every node and active prediction path.
+
+        Useful for diagnostics, post-settle Laplace curvature (Pillar 3), and
+        Active Inference Expected Ambiguity.
+        """
+        _check_observation(self.config, observation)
+        curr = {**states_curr, **(observation or {})}
+        out: Dict[str, Dict[str, Array]] = {}
+        for spec in self.config.node_specs:
+            keys = self.nodes[spec.name].prediction_keys
+            if not keys:
+                out[spec.name] = {}
+                continue
+            # If precision_parents includes an omitted clamped node, skip gracefully.
+            if any(p not in curr for p in spec.precision_parents):
+                out[spec.name] = {}
+                continue
+            pw = self._node_path_weights(spec, curr, modulator_gates=modulator_gates, attention_gains=attention_gains)
+            out[spec.name] = {
+                k: jnp.broadcast_to(jnp.asarray(pw[k].effective, dtype=jnp.float32), spec.shape)
+                for k in keys
+            }
+        return out
+
+    def expected_ambiguity(
+        self,
+        states_curr: States,
+        observation: Optional[Mapping[str, Array]] = None,
+        *,
+        nodes: Optional[Sequence[str]] = None,
+        path: str = "td",
+        modulator_gates: Optional[Mapping[str, Array]] = None,
+        attention_gains: Optional[AttentionGains] = None,
+    ) -> Dict[str, Array]:
+        r"""Gaussian expected ambiguity (conditional differential entropy) per node:
+
+        $$H[p(o \mid s)] = \frac{1}{2} \sum_{i=1}^{d} \log\!\left(\frac{2\pi e}{\pi_{\text{eff}, i}}\right)$$
+
+        Defaults to every clamped node that makes a prediction on `path`.
+        """
+        precs = self.predict_precisions(
+            states_curr, observation, modulator_gates=modulator_gates, attention_gains=attention_gains,
+        )
+        target_names = (
+            tuple(nodes)
+            if nodes is not None
+            else tuple(s.name for s in self.config.clamped if path in self.nodes[s.name].prediction_keys)
+        )
+        const = math.log(2.0 * math.pi * math.e)
+        return {
+            name: 0.5 * jnp.sum(const - jnp.log(jnp.maximum(precs[name][path], 1e-12)))
+            for name in target_names
+            if path in precs.get(name, {})
+        }
+
     def _node_energies(
         self,
         states_prev: States,
@@ -410,6 +536,7 @@ class GraphModel(eqx.Module, ModelBase):
         highway_matrices: Optional[Mapping[Tuple[str, str], Array]] = None,
         modulator_gates: Optional[Mapping[str, Array]] = None,
         external_priors: Optional[Mapping[str, Tuple[Array, Array]]] = None,
+        attention_gains: Optional[AttentionGains] = None,
     ) -> List[Array]:
         """Each node's precision-weighted energy, in canonical order. This
         is the ONE place energy strategies are called. `frozen` is the
@@ -430,9 +557,15 @@ class GraphModel(eqx.Module, ModelBase):
             highway_sources = sorted({src for s in self.config.node_specs for src in s.highway_sources})
             source_errors = {
                 (src_name, path): self._highway_source_error(
-                    self.config.spec(src_name), obs_map[src_name], predictions[src_name],
-                    {"td": self.config.get(self.config.spec(src_name), "td_precision"),
-                    "bu": self.config.get(self.config.spec(src_name), "bu_precision")}, path)
+                    self.config.spec(src_name),
+                    obs_map[src_name],
+                    predictions[src_name],
+                    self._node_path_weights(
+                        self.config.spec(src_name), curr,
+                        modulator_gates=modulator_gates, attention_gains=attention_gains,
+                    ),
+                    path,
+                )
                 for src_name, path in highway_sources if src_name in obs_map and path in predictions[src_name].predictions
             }
         else:
@@ -443,12 +576,9 @@ class GraphModel(eqx.Module, ModelBase):
                 energies.append(jnp.asarray(0.0))
                 continue
             strategy = ENERGY_REGISTRY[self.config.get(spec, "energy")]
-            # pathway weighting, td vs bu (with optional adaptive precision relaxation on DPC modulators)
-            td_prec = self.config.get(spec, "td_precision")
-            node_obj = self.nodes[spec.name]
-            if node_obj.supports_adaptive_gate and modulator_gates is not None and spec.name in modulator_gates:
-                td_prec = td_prec * node_obj.effective_td_precision_scale(modulator_gates[spec.name])
-            weights = {"td": td_prec, "bu": self.config.get(spec, "bu_precision")}
+            weights = self._node_path_weights(
+                spec, curr, modulator_gates=modulator_gates, attention_gains=attention_gains,
+            )
 
             node_frozen = None if frozen is None else frozen.get(spec.name)
             if strategy.init_frozen is not None and node_frozen is None:
@@ -490,7 +620,9 @@ class GraphModel(eqx.Module, ModelBase):
         cfg = self.config
         terms = []
         for spec in cfg.node_specs:
-            entries = self.nodes[spec.name].weight_entries()
+            entries = list(self.nodes[spec.name].weight_entries())
+            for path, head in self.precision_heads.get(spec.name, {}).items():
+                entries.extend(head.weight_entries(f"precision_heads.{spec.name}.{path}"))
             l2 = penalties.l2_reg(select_weights(entries, cfg.weight_decay_scope), cfg.get(spec, "weight_decay"))
             orth = penalties.orthogonal_reg(
                 select_weights(entries, cfg.orthogonal_scope), cfg.get(spec, "orthogonal_penalty"))
@@ -649,6 +781,7 @@ class GraphModel(eqx.Module, ModelBase):
         highway_matrices: Optional[Mapping[Tuple[str, str], Array]] = None,
         modulator_gates: Optional[Mapping[str, Array]] = None,
         external_priors: Optional[Mapping[str, Tuple[Array, Array]]] = None,
+        attention_gains: Optional[AttentionGains] = None,
     ) -> Array:
         """Total free energy: every node's precision-weighted energy, plus
         weight and activity regularisation.
@@ -670,6 +803,7 @@ class GraphModel(eqx.Module, ModelBase):
         node_energies = jnp.stack(self._node_energies(
             states_prev, states_curr, observation, control_input, frozen, highway_matrices,
             modulator_gates=modulator_gates, external_priors=external_priors,
+            attention_gains=attention_gains,
         ))
         activity = self._activity_reg_by_node(states_curr)
         if return_layerwise:
@@ -684,7 +818,7 @@ class GraphModel(eqx.Module, ModelBase):
 
     def _energy_closures(
         self, states_prev, observation, control_input, frozen=None,
-        modulator_gates=None, external_priors=None,
+        modulator_gates=None, external_priors=None, attention_gains=None,
     ):
         """(energy(s), layerwise_energy(s)) closed over one trajectory, with
         the weight regularisation computed once and frozen, and the per-settle
@@ -695,11 +829,11 @@ class GraphModel(eqx.Module, ModelBase):
         energy = lambda s: self.energy_fn(
             states_prev, s, observation, control_input, weight_reg_total=weight_reg_total,
             frozen=frozen, highway_matrices=highway_matrices, modulator_gates=modulator_gates,
-            external_priors=external_priors)
+            external_priors=external_priors, attention_gains=attention_gains)
         layerwise = lambda s: self.energy_fn(
             states_prev, s, observation, control_input, return_layerwise=True,
             frozen=frozen, highway_matrices=highway_matrices, modulator_gates=modulator_gates,
-            external_priors=external_priors)
+            external_priors=external_priors, attention_gains=attention_gains)
         return energy, layerwise
 
     def make_activity_step(
@@ -711,12 +845,14 @@ class GraphModel(eqx.Module, ModelBase):
         frozen: Optional[Mapping[str, object]] = None,
         modulator_gates: Optional[Mapping[str, Array]] = None,
         external_priors: Optional[Mapping[str, Tuple[Array, Array]]] = None,
+        attention_gains: Optional[AttentionGains] = None,
     ):
         """A scan body running ONE inference update. carry:
         `(states_curr, activity_opt_state)`; output: `states_curr`."""
         energy, _ = self._energy_closures(
             states_prev, observation, control_input, frozen,
             modulator_gates=modulator_gates, external_priors=external_priors,
+            attention_gains=attention_gains,
         )
 
         def activity_step(carry, _):
@@ -776,6 +912,7 @@ class GraphModel(eqx.Module, ModelBase):
         states_init: Optional[States] = None,
         modulator_gates: Optional[Mapping[str, Array]] = None,
         external_priors: Optional[Mapping[str, Tuple[Array, Array]]] = None,
+        attention_gains: Optional[AttentionGains] = None,
     ):
         """Feedforward init, then `n_steps` of optax-driven relaxation as one
         `jax.lax.scan`. With `return_layerwise`, also returns the
@@ -793,6 +930,7 @@ class GraphModel(eqx.Module, ModelBase):
         step = self.make_activity_step(
             activity_optim, states_prev, observation, control_input, frozen,
             modulator_gates=modulator_gates, external_priors=external_priors,
+            attention_gains=attention_gains,
         )
         (states_curr, _), states_hist = jax.lax.scan(step, (states_curr0, opt_state0), xs=None, length=n_steps)
         if not return_layerwise:
@@ -800,6 +938,7 @@ class GraphModel(eqx.Module, ModelBase):
         _, layerwise = self._energy_closures(
             states_prev, observation, control_input, frozen,
             modulator_gates=modulator_gates, external_priors=external_priors,
+            attention_gains=attention_gains,
         )
         return states_curr, jax.vmap(layerwise)(states_hist)
 
@@ -810,10 +949,12 @@ class GraphModel(eqx.Module, ModelBase):
         control_input: Optional[Array] = None,
         frozen: Optional[Mapping[str, object]] = None,
         modulator_gates: Optional[Mapping[str, Array]] = None,
+        attention_gains: Optional[AttentionGains] = None,
     ):
         """The ODE vector field `ds/dt = -dE/ds` for one trajectory."""
         energy, _ = self._energy_closures(
-            states_prev, observation, control_input, frozen, modulator_gates=modulator_gates
+            states_prev, observation, control_input, frozen,
+            modulator_gates=modulator_gates, attention_gains=attention_gains,
         )
 
         def vector_field(t, states_curr, args):
@@ -832,13 +973,16 @@ class GraphModel(eqx.Module, ModelBase):
         atol: Optional[float] = None,
         frozen: Optional[Mapping[str, object]] = None,
         modulator_gates: Optional[Mapping[str, Array]] = None,
+        attention_gains: Optional[AttentionGains] = None,
     ) -> diffrax.Event:
         """Adapter over `ode_settling.make_steady_state_event`."""
         vector_field = self.make_vector_field(
-            states_prev, observation, control_input, frozen, modulator_gates=modulator_gates
+            states_prev, observation, control_input, frozen,
+            modulator_gates=modulator_gates, attention_gains=attention_gains,
         )
         energy, _ = self._energy_closures(
-            states_prev, observation, control_input, frozen, modulator_gates=modulator_gates
+            states_prev, observation, control_input, frozen,
+            modulator_gates=modulator_gates, attention_gains=attention_gains,
         )
         return ode_settling.make_steady_state_event(
             vector_field, tol=tol, criterion=criterion, rtol=rtol, atol=atol, energy_fn=energy)
@@ -860,6 +1004,7 @@ class GraphModel(eqx.Module, ModelBase):
         return_layerwise: bool = False,
         init_direction: Optional[str] = None,
         modulator_gates: Optional[Mapping[str, Array]] = None,
+        attention_gains: Optional[AttentionGains] = None,
     ) -> Union[States, Tuple[States, Array, Array]]:
         """Adapter over `ode_settling.settle_diffrax` (see its docstring for
         modes and returns)."""
@@ -869,11 +1014,13 @@ class GraphModel(eqx.Module, ModelBase):
         )
         frozen = self.frozen_context(states_prev, states_init, observation, control_input)   # Meta-PCN etc.; {} otherwise
         energy, layerwise = self._energy_closures(
-            states_prev, observation, control_input, frozen, modulator_gates=modulator_gates
+            states_prev, observation, control_input, frozen,
+            modulator_gates=modulator_gates, attention_gains=attention_gains,
         )
         return ode_settling.settle_diffrax(
             self.make_vector_field(
-                states_prev, observation, control_input, frozen, modulator_gates=modulator_gates
+                states_prev, observation, control_input, frozen,
+                modulator_gates=modulator_gates, attention_gains=attention_gains,
             ),
             states_init,
             energy_fn=energy, layerwise_energy_fn=layerwise,
@@ -895,6 +1042,7 @@ class GraphModel(eqx.Module, ModelBase):
         control_input: Optional[Array] = None,
         states_init: Optional[States] = None,
         modulator_gates: Optional[Mapping[str, Array]] = None,
+        attention_gains: Optional[AttentionGains] = None,
     ) -> PyTree:
         """dE/d(weights) at the settled states. `eqx.filter_grad` ignores
         the static, non-array node metadata.
@@ -912,7 +1060,7 @@ class GraphModel(eqx.Module, ModelBase):
                 frozen = m.frozen_context(states_prev, states_init, observation, control_input, learning=True)
             return m.energy_fn(
                 states_prev, states_curr, observation, control_input,
-                frozen=frozen, modulator_gates=modulator_gates,
+                frozen=frozen, modulator_gates=modulator_gates, attention_gains=attention_gains,
             )
         return eqx.filter_grad(energy_of_weights)(self)
 
@@ -952,10 +1100,10 @@ class GraphModel(eqx.Module, ModelBase):
                     "which is incompatible with eligibility-traced training"
                 )
             if node.supports_trace:
-                if energy_name != "pc":
+                if energy_name not in ("pc", "heteroscedastic_pc"):
                     errs.append(
                         f"leaky node {spec.name!r} uses energy {energy_name!r}, but eligibility "
-                        "traces require squared-error 'pc' energy on leaky nodes"
+                        "traces require squared-error 'pc' or 'heteroscedastic_pc' energy on leaky nodes"
                     )
                 if eligibility.is_vector_alpha(spec.alpha) and self.config.trace_mode != "accumulate":
                     errs.append(
@@ -1103,6 +1251,7 @@ class GraphModel(eqx.Module, ModelBase):
         observation: Optional[Mapping[str, Array]],
         control_input: Optional[Array] = None,
         modulator_gates: Optional[Mapping[str, Array]] = None,
+        attention_gains: Optional[AttentionGains] = None,
     ) -> PyTree:
         r"""Weight gradient using eligibility traces for every leaky (`supports_trace`)
         node's top-down parameters, in the same descent sign convention as `param_grad`.
@@ -1143,12 +1292,14 @@ class GraphModel(eqx.Module, ModelBase):
                 states_prev, states_curr, observation, control_input,
                 weight_reg_total=jnp.asarray(0.0),
                 modulator_gates=modulator_gates,
+                attention_gains=attention_gains,
             )
         )(self)
 
         predictions, _ = self.predict(
             states_prev, states_curr, control_input, observation, modulator_gates=modulator_gates
         )
+        curr = {**states_curr, **(observation or {})}
 
         where_fns = []
         replacements = []
@@ -1158,7 +1309,10 @@ class GraphModel(eqx.Module, ModelBase):
             if not node.supports_trace:
                 continue
 
-            td_prec = self.config.get(spec, "td_precision")
+            path_w = self._node_path_weights(
+                spec, curr, modulator_gates=modulator_gates, attention_gains=attention_gains,
+            )
+            td_prec = path_w["td"].effective
             pred_td = predictions[spec.name].predictions["td"]
             eps = td_prec * (states_curr[spec.name] - pred_td)
 

@@ -36,9 +36,11 @@ the built nodes live in `validation.py`.
 """
 
 from dataclasses import dataclass, replace
+import math
 from typing import Any, Dict, List, Mapping, Optional, Tuple
 
 from pc_nox.core.eligibility import AlphaSpec, canonicalise_alpha, is_vector_alpha
+from .precision import PRECISION_GRANULARITIES, PRECISION_PATHS
 
 _SCOPES = ("all", "rec", "ff")
 _ACTIVITY_REG_TYPES = ("l1", "l2")
@@ -153,6 +155,13 @@ class NodeSpec:
     orthogonal_penalty: Optional[float] = None
     activity_decay: Optional[float] = None
     alpha: Optional[AlphaSpec] = None
+    precision_parents: Tuple[str, ...] = ()     # upstream node(s) driving heteroscedastic/attentional precision (may overlap `parents` or be orthogonal)
+    precision_paths: Tuple[str, ...] = ()       # paths ("td", "bu") with learned/heteroscedastic precision; defaults to ("td",) when precision_parents is non-empty
+    precision_granularity: Optional[str] = None # "unit" | "channel" | "scalar"; None = inherit model default
+    precision_min: Optional[float] = None       # lower bound on relative precision; None = inherit
+    precision_max: Optional[float] = None       # upper bound on relative precision; None = inherit
+    precision_hidden: Optional[int] = None      # optional MLP hidden width for PrecisionHead; None = inherit
+    precision_stop_grad_to_source: Optional[bool] = None  # block precision VFE gradients into precision_parents; None = inherit
 
     def __post_init__(self):
         # --- coerce JSON-round-tripped / convenient forms to canonical ones so the spec stays hashable
@@ -162,6 +171,8 @@ class NodeSpec:
         object.__setattr__(self, "skip_parents", tuple(self.skip_parents))
         object.__setattr__(self, "skip_children", tuple(self.skip_children))     # JSON gives a list
         object.__setattr__(self, "modulator_parents", tuple(self.modulator_parents))
+        object.__setattr__(self, "precision_parents", tuple(self.precision_parents))
+        object.__setattr__(self, "precision_paths", tuple(self.precision_paths))
         object.__setattr__(self, "highway_from_td", tuple(self.highway_from_td))
         object.__setattr__(self, "highway_from_bu", tuple(self.highway_from_bu))
 
@@ -249,6 +260,29 @@ class NodeSpec:
         if (self.highway_from_td or self.highway_from_bu) and self.clamped and not self.release:
             errs.append("a clamped node without release is never inferred, so it has no state for a highway to nudge; "
                         "set release=True or remove its highway sources")
+        # Heteroscedastic / attentional precision
+        if not all(isinstance(n, str) for n in self.precision_parents):
+            errs.append(f"precision_parents must be node names (strings), got {self.precision_parents}")
+        if self.name in self.precision_parents:
+            errs.append(f"precision_parents lists the node itself ({self.name!r})")
+        if len(set(self.precision_parents)) != len(self.precision_parents):
+            errs.append(f"duplicate precision_parents {self.precision_parents}")
+        if not all(isinstance(p, str) and p in PRECISION_PATHS for p in self.precision_paths):
+            errs.append(f"precision_paths entries must be in {PRECISION_PATHS}, got {self.precision_paths}")
+        if len(set(self.precision_paths)) != len(self.precision_paths):
+            errs.append(f"duplicate precision_paths {self.precision_paths}")
+        if self.precision_granularity is not None and self.precision_granularity not in PRECISION_GRANULARITIES:
+            errs.append(f"precision_granularity={self.precision_granularity!r} not in {PRECISION_GRANULARITIES}")
+        if self.precision_min is not None and (not math.isfinite(self.precision_min) or self.precision_min <= 0.0):
+            errs.append(f"precision_min must be finite and > 0, got {self.precision_min!r}")
+        if self.precision_max is not None and (not math.isfinite(self.precision_max) or self.precision_max <= 0.0):
+            errs.append(f"precision_max must be finite and > 0, got {self.precision_max!r}")
+        if self.precision_min is not None and self.precision_max is not None and self.precision_min >= self.precision_max:
+            errs.append(f"precision_min ({self.precision_min}) must be < precision_max ({self.precision_max})")
+        if self.precision_hidden is not None and (
+            isinstance(self.precision_hidden, bool) or not isinstance(self.precision_hidden, int) or self.precision_hidden <= 0
+        ):
+            errs.append(f"precision_hidden must be None or a positive int, got {self.precision_hidden!r}")
         if errs:
             raise ValueError(f"invalid NodeSpec {self.name!r}:\n  - " + "\n  - ".join(errs))
 
@@ -290,7 +324,8 @@ def _resolve_levels(by_name: Mapping[str, NodeSpec]) -> Tuple[Dict[str, int], Li
             lists_as_skip_child[y].append(x)
 
     def level_parents(name: str) -> Tuple[str, ...]:
-        return tuple(by_name[name].all_parents) + tuple(lists_as_skip_child[name])
+        s = by_name[name]
+        return tuple(dict.fromkeys((*s.all_parents, *s.precision_parents, *lists_as_skip_child[name])))
 
     def level_of(name: str) -> Optional[int]:
         if name in resolved:
@@ -384,6 +419,12 @@ class GraphModelConfig:
     activity_decay: float = 0.0
     activity_reg_type: str = "l1"
     trace_mode: str = "readout"
+    precision_granularity: str = "unit"
+    precision_min: float = 0.05
+    precision_max: float = 20.0
+    precision_init: float = 1.0
+    precision_hidden: Optional[int] = None
+    precision_stop_grad_to_source: bool = False
 
     def __post_init__(self):
         specs = tuple(s if isinstance(s, NodeSpec) else NodeSpec(**s) for s in self.node_specs)
@@ -400,9 +441,24 @@ class GraphModelConfig:
             ("init_direction", ("td", "bu")),
             ("weight_norm", _WEIGHT_NORMS),
             ("weight_norm_scope", _SCOPES),
+            ("precision_granularity", PRECISION_GRANULARITIES),
         ):
             if getattr(self, field) not in allowed:
                 errs.append(f"{field}={getattr(self, field)!r} not in {allowed}")
+        if not (math.isfinite(self.precision_min) and math.isfinite(self.precision_max) and 0.0 < self.precision_min < self.precision_max):
+            errs.append(
+                f"precision_min ({self.precision_min}) and precision_max ({self.precision_max}) "
+                "must be finite with 0 < precision_min < precision_max"
+            )
+        if not (math.isfinite(self.precision_init) and self.precision_min < self.precision_init < self.precision_max):
+            errs.append(
+                f"precision_init ({self.precision_init}) must lie strictly inside "
+                f"(precision_min={self.precision_min}, precision_max={self.precision_max})"
+            )
+        if self.precision_hidden is not None and (
+            isinstance(self.precision_hidden, bool) or not isinstance(self.precision_hidden, int) or self.precision_hidden <= 0
+        ):
+            errs.append(f"precision_hidden must be None or a positive int, got {self.precision_hidden!r}")
         for field in ("weight_decay", "orthogonal_penalty", "activity_decay", "td_precision", "bu_precision"):
             if getattr(self, field) < 0:
                 errs.append(f"{field} must be >= 0, got {getattr(self, field)}")
@@ -452,6 +508,20 @@ class GraphModelConfig:
                     errs.append(f"node {s.name!r} lists itself as a parent")
                 elif p not in by_name:
                     errs.append(f"node {s.name!r} has unknown parent {p!r}")
+            for p in s.precision_parents:
+                if p == s.name:
+                    errs.append(f"node {s.name!r} lists itself as a precision_parent")
+                elif p not in by_name:
+                    errs.append(f"node {s.name!r} has unknown precision_parent {p!r}")
+            p_min = self.precision_min if s.precision_min is None else s.precision_min
+            p_max = self.precision_max if s.precision_max is None else s.precision_max
+            if p_min >= p_max:
+                errs.append(f"node {s.name!r}: resolved precision_min ({p_min}) must be < precision_max ({p_max})")
+            elif not (p_min < self.precision_init < p_max):
+                errs.append(
+                    f"node {s.name!r}: config.precision_init ({self.precision_init}) must lie strictly inside "
+                    f"resolved (precision_min={p_min}, precision_max={p_max})"
+                )
             for c in s.skip_children:
                 if c != s.name and c not in by_name:
                     errs.append(f"node {s.name!r} has unknown skip child {c!r}")

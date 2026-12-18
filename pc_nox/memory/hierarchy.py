@@ -84,6 +84,7 @@ from pc_nox.models.graph.optim_utils import grouped_optimiser
 from pc_nox.utils.node_specs import (
     add_dpc_modulator,
     add_highways,
+    add_precision_modulator,
     auto_mod_dim,
     auto_mod_rank,
     auto_n_infer_steps,
@@ -195,21 +196,27 @@ def default_latent_nodes(model: GraphModel, *, max_nodes: int = 3) -> Tuple[str,
     bottom_hidden)` so memory stays compact while preserving both direct `obs`
     decoding (`h{N-1}`) and long-range temporal de-aliasing (`core`).
     """
+    # Exclude pure orthogonal precision modulators (nodes that only feed precision_parents)
+    regular_parents = {p for s in model.config.node_specs for p in s.parents}
+    prec_only = {
+        p for s in model.config.node_specs for p in s.precision_parents
+    } - regular_parents
+
     nodes = tuple(
         s.name for s in model.config.node_specs
-        if (not s.clamped) and s.kind in ("tpch_hidden", "tpch_control")
+        if (not s.clamped) and s.kind in ("tpch_hidden", "tpch_control") and (s.name not in prec_only)
     )
     if not nodes:
         conv_nodes = tuple(
             s.name for s in model.config.node_specs
-            if (not s.clamped) and s.kind == "tpch_conv"
+            if (not s.clamped) and s.kind == "tpch_conv" and (s.name not in prec_only)
         )
         if conv_nodes:
             # Use the coarsest spatial conv layer (c0) to keep memory compact
             return (conv_nodes[0],)
         nodes = tuple(
             s.name for s in model.config.node_specs
-            if (not s.clamped) and s.kind != "dpc_modulator"
+            if (not s.clamped) and s.kind != "dpc_modulator" and (s.name not in prec_only)
         )
     if not nodes:
         raise ValueError("Could not infer any non-clamped latent nodes from model.")
@@ -595,6 +602,14 @@ def make_recommended_conv_temporal_model(
     core_highway: bool = True,
     highway_alpha: float = 0.0,
     orthogonal_penalty: float = 0.005,
+    enable_precision_modulator: bool = False,
+    precision_mod_kind: str = "tpch_control",
+    precision_mod_dim: int = 8,
+    precision_targets: Sequence[str] = ("obs",),
+    precision_granularity: str = "unit",
+    precision_min: float = 0.2,
+    precision_max: float = 5.0,
+    precision_hidden: Optional[int] = 16,
     activity_optim_fn: Callable = optax.adam,
     activity_lr: float = 1e-2,
     modulator_lr_scale: float = 2.0,
@@ -638,6 +653,21 @@ def make_recommended_conv_temporal_model(
             mod_mode="gain",
             dynamics_mode=dynamics_mode,
         )
+    if enable_precision_modulator:
+        prec_opts = {"dynamics_mode": "sticky"} if precision_mod_kind == "dpc_modulator" else {}
+        specs = add_precision_modulator(
+            specs,
+            targets=tuple(precision_targets),
+            name="prec_mod",
+            kind=precision_mod_kind,
+            dim=int(precision_mod_dim),
+            paths=("td",),
+            granularity=precision_granularity,
+            precision_min=precision_min,
+            precision_max=precision_max,
+            precision_hidden=precision_hidden,
+            options=prec_opts,
+        )
 
     has_vec_alpha = any(isinstance(s.alpha, tuple) for s in specs)
     cfg = make_config(
@@ -655,8 +685,11 @@ def make_recommended_conv_temporal_model(
         trace_mode="accumulate" if has_vec_alpha else "readout",
     )
     model = GraphModel(cfg, key=key)
-    has_dpc = any(s.kind == "dpc_modulator" for s in specs)
-    lr_scales = {"kind:dpc_modulator": modulator_lr_scale} if has_dpc else {}
+    lr_scales: Dict[str, float] = {}
+    if any(s.kind == "dpc_modulator" for s in specs):
+        lr_scales["kind:dpc_modulator"] = modulator_lr_scale
+    if enable_precision_modulator:
+        lr_scales["name:prec_mod"] = modulator_lr_scale
     a_opt = grouped_optimiser(
         cfg, activity_optim_fn, activity_lr, lr_scales, target="states"
     )
@@ -666,7 +699,7 @@ def make_recommended_conv_temporal_model(
     conv_pyramid = [
         {"name": s.name, "kind": s.kind, "shape": list(s.shape)}
         for s in cfg.node_specs
-        if s.kind in ("tpch_control", "tpch_conv", "pcn_conv")
+        if s.kind in ("tpch_control", "tpch_conv", "pcn_conv") and s.name != "prec_mod"
     ]
     meta = {
         "obs_shape": list(obs_shape),
@@ -682,6 +715,11 @@ def make_recommended_conv_temporal_model(
         "mod_dim": int(resolved_mod_dim),
         "mod_mode": "gain",
         "dynamics_mode": dynamics_mode,
+        "enable_precision_modulator": bool(enable_precision_modulator),
+        "precision_mod_kind": precision_mod_kind if enable_precision_modulator else None,
+        "precision_mod_dim": int(precision_mod_dim) if enable_precision_modulator else None,
+        "precision_targets": list(precision_targets) if enable_precision_modulator else [],
+        "precision_granularity": precision_granularity if enable_precision_modulator else None,
         "bidirectional": bool(bidirectional) if bidirectional is not None else False,
         "bu_precision": float(bu_precision),
         "skip_span": skip_span,
@@ -720,6 +758,14 @@ def build_conv_temporal_system(
     core_highway: bool = True,
     highway_alpha: float = 0.0,
     orthogonal_penalty: float = 0.005,
+    enable_precision_modulator: bool = False,
+    precision_mod_kind: str = "tpch_control",
+    precision_mod_dim: int = 8,
+    precision_targets: Sequence[str] = ("obs",),
+    precision_granularity: str = "unit",
+    precision_min: float = 0.2,
+    precision_max: float = 5.0,
+    precision_hidden: Optional[int] = 16,
     param_optim: Optional[optax.GradientTransformation] = None,
     activity_optim_fn: Callable = optax.adam,
     n_infer_steps: Optional[int] = None,
@@ -758,6 +804,14 @@ def build_conv_temporal_system(
         core_highway=core_highway,
         highway_alpha=highway_alpha,
         orthogonal_penalty=orthogonal_penalty,
+        enable_precision_modulator=enable_precision_modulator,
+        precision_mod_kind=precision_mod_kind,
+        precision_mod_dim=precision_mod_dim,
+        precision_targets=precision_targets,
+        precision_granularity=precision_granularity,
+        precision_min=precision_min,
+        precision_max=precision_max,
+        precision_hidden=precision_hidden,
         activity_optim_fn=activity_optim_fn,
         activity_lr=activity_lr,
         modulator_lr_scale=modulator_lr_scale,
@@ -1057,6 +1111,11 @@ def make_memory_hierarchy_step(
             states_prev, states_curr, observation, control_input, modulator_gates=mod_gates,
         )
         z_curr = pack_context(states_curr, nodes)
+        obs_precs = model.predict_precisions(states_curr, observation, modulator_gates=mod_gates)
+        obs_prec_map = obs_precs.get(obs_node, {}).get("td", jnp.ones_like(obs_curr))
+        obs_ambig = model.expected_ambiguity(
+            states_curr, observation, nodes=(obs_node,), modulator_gates=mod_gates,
+        ).get(obs_node, jnp.asarray(0.0, dtype=jnp.float32))
 
         # 6. Eligibility trace update + optional Tier-1 neocortical weight update (+ future loss)
         has_traced = any(n.supports_trace for n in model.nodes.values())
@@ -1167,6 +1226,8 @@ def make_memory_hierarchy_step(
             "energy_after": energy_after,
             "y_hat_combined": y_hat_combined,
             "y_hat_after": y_hat_after_dict[obs_node],
+            "obs_precision": obs_prec_map,
+            "obs_expected_ambiguity": obs_ambig,
             "forecasts": forecasts,
             "future_losses": future_losses,
         }

@@ -16,9 +16,12 @@ Included Ablations (strictly recommended features — omits situational addons):
   06_plus_orth_dpc_film       : 05 + Orthogonal DPC (channel-wise FiLM gain, adaptive) [Tier 1]
   07_tier1_plus_titans_hope   : Tier 1 + Tier 2 Titans/HOPE CMS (1, 4, 16)
   08_tier1_plus_wmcahn        : Tier 1 + Tier 3 Upgraded W-MCAHN
-  09_full_3tier_nextstep      : Full Monte 3-Tier Conv Hierarchy (Variant 1, uni)
-  10_full_3tier_bidirectional : Full Monte 3-Tier Conv + Bidirectional (Variant 2, bi)
-  11_full_3tier_future5       : Full Monte 3-Tier Conv + Future Horizon t+5 (Variant 3)
+  09_full_3tier_nextstep               : Full Monte 3-Tier Conv Hierarchy (Variant 1, uni)
+  10_full_3tier_bidirectional          : Full Monte 3-Tier Conv + Bidirectional (Variant 2, bi)
+  11_full_3tier_future5                : Full Monte 3-Tier Conv + Future Horizon t+5 (Variant 3)
+  12_full_3tier_plus_prec_mod          : 09 + Pillar 1 orthogonal heteroscedastic precision modulator
+  13_full_3tier_plus_all_uncertainty   : 09 + Pillars 1, 2, 3 (precision + Bayesian head + Laplace/rollouts)
+  14_full_3tier_bi_plus_all_uncertainty: 10 + Pillars 1, 2, 3 (bidirectional)
 """
 
 from __future__ import annotations
@@ -61,6 +64,9 @@ def build_ablation_suite() -> List[Tuple[str, Dict[str, Any]]]:
         enable_dpc_modulator=False,
         enable_titans_hope=False,
         enable_wmcahn=False,
+        enable_precision_modulator=False,
+        enable_bayesian_head=False,
+        enable_laplace_uncertainty=False,
         future_horizons=(),
     )
     depth_ops = dict(
@@ -76,13 +82,21 @@ def build_ablation_suite() -> List[Tuple[str, Dict[str, Any]]]:
         max_delay_top=MAX_DELAY_TOP,
         bidirectional=False,
         future_horizons=(),
+        enable_precision_modulator=False,
+        enable_bayesian_head=False,
+        enable_laplace_uncertainty=False,
+    )
+    no_unc = dict(
+        enable_precision_modulator=False,
+        enable_bayesian_head=False,
+        enable_laplace_uncertainty=False,
     )
 
     return [
         ("01_barebones", {**bare}),
         ("02_barebones_bidirectional", {**bare, "bidirectional": True, "bu_precision": BU_PRECISION}),
         ("03_plus_orth_rec", {**bare, "orthogonal_penalty": ORTHOGONAL_PENALTY}),
-        ("04_plus_skips_hep", {**bare, **depth_ops}),
+        ("04_plus_skips_hep", {**bare, **depth_ops, **no_unc}),
         ("05_plus_tpce_core", dict(
             **traced_base,
             enable_dpc_modulator=False,
@@ -124,6 +138,36 @@ def build_ablation_suite() -> List[Tuple[str, Dict[str, Any]]]:
             **{**traced_base, "future_horizons": (5,)},
             pc_weight=1.0,
             future_weight=1.0,
+            enable_dpc_modulator=True,
+            enable_titans_hope=True,
+            enable_wmcahn=True,
+        )),
+        ("12_full_3tier_plus_prec_mod", dict(
+            **{**traced_base, "enable_precision_modulator": True},
+            enable_dpc_modulator=True,
+            enable_titans_hope=True,
+            enable_wmcahn=True,
+        )),
+        ("13_full_3tier_plus_all_uncertainty", dict(
+            **{
+                **traced_base,
+                "enable_precision_modulator": True,
+                "enable_bayesian_head": True,
+                "enable_laplace_uncertainty": True,
+            },
+            enable_dpc_modulator=True,
+            enable_titans_hope=True,
+            enable_wmcahn=True,
+        )),
+        ("14_full_3tier_bi_plus_all_uncertainty", dict(
+            **{
+                **traced_base,
+                "bidirectional": True,
+                "enable_precision_modulator": True,
+                "enable_bayesian_head": True,
+                "enable_laplace_uncertainty": True,
+            },
+            bu_precision=BU_PRECISION,
             enable_dpc_modulator=True,
             enable_titans_hope=True,
             enable_wmcahn=True,

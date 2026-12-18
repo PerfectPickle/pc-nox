@@ -9,6 +9,9 @@ recommended addons disabled for baseline comparison:
   - No Orthogonal DPC modulator (`enable_dpc_modulator=False`)
   - No Titans/HOPE CMS (`enable_titans_hope=False`)
   - No W-MCAHN sequence memory (`enable_wmcahn=False`)
+  - No Pillar 1 precision modulator (`enable_precision_modulator=False`)
+  - No Pillar 2 Bayesian epistemic head (`enable_bayesian_head=False`)
+  - No Pillar 3 Laplace state uncertainty / particle rollouts (`enable_laplace_uncertainty=False`)
 """
 
 from pathlib import Path
@@ -36,6 +39,9 @@ def main() -> None:
         enable_dpc_modulator=False,
         enable_titans_hope=False,
         enable_wmcahn=False,
+        enable_precision_modulator=False,
+        enable_bayesian_head=False,
+        enable_laplace_uncertainty=False,
         future_horizons=(),
         output_root=args.output_root,
         save_visuals=not args.no_visuals,

@@ -126,6 +126,14 @@ def build_tables_and_report(
             "final500_vfe_after": s["final500_vfe_after"],
             "ms_per_frame_avg": s["ms_per_frame_avg"],
             "fps": s["fps"],
+            "obs_expected_ambiguity_final500": s.get("uncertainty_summary", {}).get("obs_expected_ambiguity_final500", ""),
+            "obs_precision_box_final500": s.get("uncertainty_summary", {}).get("obs_precision_box_final500", ""),
+            "obs_precision_bg_final500": s.get("uncertainty_summary", {}).get("obs_precision_bg_final500", ""),
+            "obs_precision_occ_final500": s.get("uncertainty_summary", {}).get("obs_precision_occ_final500", ""),
+            "param_ig_final500": s.get("uncertainty_summary", {}).get("param_ig_final500", ""),
+            "epi_ratio_final500": s.get("uncertainty_summary", {}).get("epi_ratio_final500", ""),
+            "laplace_core_entropy_final": s.get("uncertainty_summary", {}).get("laplace_core_entropy_final", ""),
+            "rollout_nll_mean": s.get("uncertainty_summary", {}).get("rollout_nll_mean", ""),
         })
 
     # 2. Incremental Feature Attribution Ladder (supports both conv & legacy dense ablation suites)
@@ -140,6 +148,9 @@ def build_tables_and_report(
         ("06_plus_orth_dpc_film", "08_tier1_plus_wmcahn", "+ Tier 3 (Upgraded W-MCAHN)"),
         ("06_plus_orth_dpc_film", "09_full_3tier_nextstep", "+ Full 3-Tier (T2 + T3)"),
         ("09_full_3tier_nextstep", "10_full_3tier_bidirectional", "+ Bidirectional on Full 3-Tier"),
+        ("09_full_3tier_nextstep", "12_full_3tier_plus_prec_mod", "+ Pillar 1 Heteroscedastic Precision Modulator"),
+        ("09_full_3tier_nextstep", "13_full_3tier_plus_all_uncertainty", "+ Pillars 1-3 Perception Uncertainty (uni)"),
+        ("10_full_3tier_bidirectional", "14_full_3tier_bi_plus_all_uncertainty", "+ Pillars 1-3 Perception Uncertainty (bi)"),
         # Legacy dense ablation suite (kept for backward compatibility)
         ("01_barebones", "02_plus_orth_rec", "+ Orth rec reg (0.05)"),
         ("02_plus_orth_rec", "03_plus_skips_hep", "+ Inner Skips + HEP"),
@@ -179,6 +190,37 @@ def build_tables_and_report(
             f"| `{s['run_name']}` | {s['param_count']:,} | {t_str} | {100*s['wmcahn_hit_rate']:.1f}% | "
             f"{s['wmcahn_final_slots']} | {s['mean_gate']:.3f} | {vfe_str} | {s['ms_per_frame_avg']:.1f} | {s['fps']:.2f} |"
         )
+
+    # 4. Uncertainty & Attentional Precision Diagnostics Table (when present)
+    def _fmt_opt(val: Any, fmt: str = ".3f") -> str:
+        if val is None or val == "":
+            return "—"
+        fval = float(val)
+        return format(fval, fmt) if np.isfinite(fval) else "—"
+
+    if any("uncertainty_summary" in s for s, _ in runs):
+        lines += [
+            "\n## 4. Uncertainty & Attentional Precision Diagnostics\n",
+            "| Run | Obs Ambiguity | Prec (box / bg / occ) | Param IG | Epi Ratio | Laplace Core Ent | Rollout NLL |",
+            "| :--- | :---: | :---: | :---: | :---: | :---: | :---: |",
+        ]
+        for s, _ in runs:
+            us = s.get("uncertainty_summary")
+            if not us:
+                lines.append(f"| `{s['run_name']}` | — | — | — | — | — | — |")
+                continue
+            p_str = (
+                f"{_fmt_opt(us.get('obs_precision_box_final500'), '.2f')} / "
+                f"{_fmt_opt(us.get('obs_precision_bg_final500'), '.2f')} / "
+                f"{_fmt_opt(us.get('obs_precision_occ_final500'), '.2f')}"
+            )
+            lines.append(
+                f"| `{s['run_name']}` | {_fmt_opt(us.get('obs_expected_ambiguity_final500'), '.1f')} | "
+                f"{p_str} | {_fmt_opt(us.get('param_ig_final500'), '.3f')} | "
+                f"{_fmt_opt(us.get('epi_ratio_final500'), '.3f')} | "
+                f"{_fmt_opt(us.get('laplace_core_entropy_final'), '.2f')} | "
+                f"{_fmt_opt(us.get('rollout_nll_mean'), '.3f')} |"
+            )
 
     report_text = "\n".join(lines) + "\n"
     (out_dir / "report.md").write_text(report_text)

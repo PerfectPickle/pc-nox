@@ -485,3 +485,46 @@ def test_build_conv_temporal_system_full_3tier_and_ckpt(tmp_path):
     assert loaded.metadata["model_defaults"]["obs_shape"] == [1, 23, 32]
 
 
+def test_build_temporal_system_with_precision_modulator():
+    """Verify dense `build_temporal_system` wires Pillar-1 `prec_mod` cleanly without conv nodes."""
+    p_opt = optax.adamw(1e-3)
+    p_min, p_max = 0.2, 5.0
+    sys = build_temporal_system(
+        obs_dim=8,
+        num_hidden=3,
+        min_width=12,
+        enable_precision_modulator=True,
+        precision_mod_kind="tpch_control",
+        precision_mod_dim=6,
+        precision_targets=("obs",),
+        precision_granularity="unit",
+        precision_min=p_min,
+        precision_max=p_max,
+        precision_hidden=12,
+        param_optim=p_opt,
+        n_infer_steps=6,
+        key=jr.PRNGKey(13),
+    )
+    assert all(s.kind not in ("pcn_conv", "tpch_conv") for s in sys.model.config.node_specs)
+    assert "prec_mod" in sys.model.config.names
+    assert "prec_mod" not in sys.latent_nodes
+    assert sys.model.config.spec("obs").energy == "heteroscedastic_pc"
+    assert sys.metadata["model_defaults"]["enable_precision_modulator"] is True
+    assert sys.metadata["model_defaults"]["precision_mod_kind"] == "tpch_control"
+
+    opt_state = p_opt.init(eqx.filter(sys.model, eqx.is_array))
+    model, hier = sys.model, sys.hier_state
+    for t in range(3):
+        obs = {"obs": jr.normal(jr.PRNGKey(300 + t), (8,))}
+        model, opt_state, hier, info = sys.step_fn(
+            model, hier, obs, param_opt_state=opt_state, key=jr.PRNGKey(400 + t),
+        )
+        prec = info["obs_precision"]
+        assert prec.shape == (8,)
+        assert jnp.all(jnp.isfinite(prec))
+        assert float(jnp.min(prec)) >= p_min - 1e-5
+        assert float(jnp.max(prec)) <= p_max + 1e-5
+        assert jnp.isfinite(info["obs_expected_ambiguity"])
+
+
+

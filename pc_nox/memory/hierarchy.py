@@ -322,6 +322,14 @@ def make_recommended_temporal_model(
     core_highway: bool = True,
     highway_alpha: float = 0.0,
     orthogonal_penalty: float = 0.05,
+    enable_precision_modulator: bool = False,
+    precision_mod_kind: str = "tpch_control",
+    precision_mod_dim: int = 8,
+    precision_targets: Sequence[str] = ("obs",),
+    precision_granularity: str = "unit",
+    precision_min: float = 0.2,
+    precision_max: float = 5.0,
+    precision_hidden: Optional[int] = 16,
     activity_optim_fn: Callable = optax.sgd,
     activity_lr: float = 0.15,
     modulator_lr_scale: float = 2.0,
@@ -370,6 +378,21 @@ def make_recommended_temporal_model(
     )
     if highway_every is not None and core_highway:
         specs = add_highways(specs, ("core",), sources="obs")
+    if enable_precision_modulator:
+        prec_opts = {"dynamics_mode": "sticky"} if precision_mod_kind == "dpc_modulator" else {}
+        specs = add_precision_modulator(
+            specs,
+            targets=tuple(precision_targets),
+            name="prec_mod",
+            kind=precision_mod_kind,
+            dim=int(precision_mod_dim),
+            paths=("td",),
+            granularity=precision_granularity,
+            precision_min=precision_min,
+            precision_max=precision_max,
+            precision_hidden=precision_hidden,
+            options=prec_opts,
+        )
 
     has_vec_alpha = any(isinstance(s.alpha, tuple) for s in specs)
     cfg = make_config(
@@ -387,8 +410,11 @@ def make_recommended_temporal_model(
         trace_mode="accumulate" if has_vec_alpha else "readout",
     )
     model = GraphModel(cfg, key=key)
-    has_dpc = any(s.kind == "dpc_modulator" for s in specs)
-    lr_scales = {"kind:dpc_modulator": modulator_lr_scale} if has_dpc else {}
+    lr_scales: Dict[str, float] = {}
+    if any(s.kind == "dpc_modulator" for s in specs):
+        lr_scales["kind:dpc_modulator"] = modulator_lr_scale
+    if enable_precision_modulator:
+        lr_scales["name:prec_mod"] = modulator_lr_scale
     a_opt = grouped_optimiser(
         cfg, activity_optim_fn, activity_lr, lr_scales, target="states"
     )
@@ -409,6 +435,11 @@ def make_recommended_temporal_model(
         "mod_mode": mod_mode,
         "mod_rank": int(resolved_rank),
         "dynamics_mode": dynamics_mode,
+        "enable_precision_modulator": bool(enable_precision_modulator),
+        "precision_mod_kind": precision_mod_kind if enable_precision_modulator else None,
+        "precision_mod_dim": int(precision_mod_dim) if enable_precision_modulator else None,
+        "precision_targets": list(precision_targets) if enable_precision_modulator else [],
+        "precision_granularity": precision_granularity if enable_precision_modulator else None,
         "action_dim": int(action_dim),
         "bidirectional": bool(bidirectional) if bidirectional is not None else False,
         "skip_span": skip_span,
@@ -494,6 +525,14 @@ def build_temporal_system(
     core_highway: bool = True,
     highway_alpha: float = 0.0,
     orthogonal_penalty: float = 0.05,
+    enable_precision_modulator: bool = False,
+    precision_mod_kind: str = "tpch_control",
+    precision_mod_dim: int = 8,
+    precision_targets: Sequence[str] = ("obs",),
+    precision_granularity: str = "unit",
+    precision_min: float = 0.2,
+    precision_max: float = 5.0,
+    precision_hidden: Optional[int] = 16,
     param_optim: Optional[optax.GradientTransformation] = None,
     activity_optim_fn: Callable = optax.sgd,
     n_infer_steps: Optional[int] = None,
@@ -531,6 +570,14 @@ def build_temporal_system(
         core_highway=core_highway,
         highway_alpha=highway_alpha,
         orthogonal_penalty=orthogonal_penalty,
+        enable_precision_modulator=enable_precision_modulator,
+        precision_mod_kind=precision_mod_kind,
+        precision_mod_dim=precision_mod_dim,
+        precision_targets=precision_targets,
+        precision_granularity=precision_granularity,
+        precision_min=precision_min,
+        precision_max=precision_max,
+        precision_hidden=precision_hidden,
         activity_optim_fn=activity_optim_fn,
         activity_lr=activity_lr,
         modulator_lr_scale=modulator_lr_scale,

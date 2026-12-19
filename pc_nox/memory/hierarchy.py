@@ -649,6 +649,10 @@ def make_recommended_conv_temporal_model(
     core_highway: bool = True,
     highway_alpha: float = 0.0,
     orthogonal_penalty: float = 0.005,
+    weight_norm: str = "spectral_clip",
+    spectral_clip_rec: float = 0.95,
+    spectral_clip_ff: float = 2.0,
+    spectral_clip_skip: float = 0.5,
     enable_precision_modulator: bool = False,
     precision_mod_kind: str = "tpch_control",
     precision_mod_dim: int = 8,
@@ -666,8 +670,8 @@ def make_recommended_conv_temporal_model(
     """Construct the recommended convolutional Tier-1 temporal backbone:
     `[core (tpch_control, leaky tPC-E) ->] c0..c{L-1} (tpch_conv) -> obs (pcn_conv)`
     with automatic stride/output_padding calculation, optional channel-wise FiLM
-    Orthogonal `DpcModulatorNode` on the conv layers, skips, HEP, and bidirectionality.
-    """
+    Orthogonal `DpcModulatorNode` on the conv layers, skips, HEP, bidirectionality,
+    and spectral norm clipping (`weight_norm="spectral_clip"` by default)."""
     ref_width = int(core_dim) if core_dim is not None else int(channels[0])
     resolved_mod_dim = auto_mod_dim(ref_width) if mod_dim is None else int(mod_dim)
     resolved_highway_alpha = highway_alpha if highway_every is None else (highway_alpha if highway_alpha > 0.0 else 0.1)
@@ -727,6 +731,10 @@ def make_recommended_conv_temporal_model(
         td_act_fn="tanh",
         bu_act_fn="tanh",
         activity_norm="none",
+        weight_norm=weight_norm,
+        spectral_clip_rec=spectral_clip_rec,
+        spectral_clip_ff=spectral_clip_ff,
+        spectral_clip_skip=spectral_clip_skip,
         orthogonal_penalty=orthogonal_penalty,
         orthogonal_scope="rec",
         trace_mode="accumulate" if has_vec_alpha else "readout",
@@ -773,6 +781,10 @@ def make_recommended_conv_temporal_model(
         "highway_every": highway_every,
         "highway_alpha": float(resolved_highway_alpha),
         "orthogonal_penalty": float(orthogonal_penalty),
+        "weight_norm": weight_norm,
+        "spectral_clip_rec": float(spectral_clip_rec),
+        "spectral_clip_ff": float(spectral_clip_ff),
+        "spectral_clip_skip": float(spectral_clip_skip),
         "activity_lr": float(activity_lr),
         "modulator_lr_scale": float(modulator_lr_scale),
         "recommended_n_infer_steps": int(recommended_n_infer_steps(model)),
@@ -805,6 +817,10 @@ def build_conv_temporal_system(
     core_highway: bool = True,
     highway_alpha: float = 0.0,
     orthogonal_penalty: float = 0.005,
+    weight_norm: str = "spectral_clip",
+    spectral_clip_rec: float = 0.95,
+    spectral_clip_ff: float = 2.0,
+    spectral_clip_skip: float = 0.5,
     enable_precision_modulator: bool = False,
     precision_mod_kind: str = "tpch_control",
     precision_mod_dim: int = 8,
@@ -851,6 +867,10 @@ def build_conv_temporal_system(
         core_highway=core_highway,
         highway_alpha=highway_alpha,
         orthogonal_penalty=orthogonal_penalty,
+        weight_norm=weight_norm,
+        spectral_clip_rec=spectral_clip_rec,
+        spectral_clip_ff=spectral_clip_ff,
+        spectral_clip_skip=spectral_clip_skip,
         enable_precision_modulator=enable_precision_modulator,
         precision_mod_kind=precision_mod_kind,
         precision_mod_dim=precision_mod_dim,

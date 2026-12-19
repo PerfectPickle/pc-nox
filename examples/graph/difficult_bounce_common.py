@@ -41,9 +41,11 @@ from pc_nox.memory import (
     TitansHopeConfig,
     WhitenedSequenceMemoryConfig,
     build_conv_temporal_system,
+    make_memory_hierarchy_step,
     refresh_memory_hierarchy,
     save_hierarchy_checkpoint,
 )
+from pc_nox.models.graph.optim_utils import grouped_optimiser
 from pc_nox.models.graph import (
     BayesianHeadConfig,
     epistemic_write_gate,
@@ -88,6 +90,11 @@ SKIP_SPAN = 2              # Outer aux skips: c0 -> c2, c1 -> c3
 ORTHOGONAL_PENALTY = 0.005 # Mild rec orth reg suited to stochastic visual spawns
 BU_PRECISION = 0.05        # Strong bottom-up spatial localisation for bidirectional conv
 PARAM_LR = 1e-3
+CONV_LR_SCALE = 0.25       # Scale conv kernel LR relative to dense core/modulators
+WEIGHT_NORM = "spectral_clip"
+SPECTRAL_CLIP_REC = 0.95
+SPECTRAL_CLIP_FF = 2.0
+SPECTRAL_CLIP_SKIP = 0.5
 ACTIVITY_LR = 1e-2
 MODULATOR_LR_SCALE = 2.0
 REFRESH_INTERVAL = 1000    # Refresh W-MCAHN obs anchors periodically while Tier 1 trains
@@ -220,6 +227,10 @@ def run_bounce_experiment(
     highway_alpha: float = HIGHWAY_ALPHA,
     skip_span: Optional[int] = SKIP_SPAN,
     orthogonal_penalty: float = ORTHOGONAL_PENALTY,
+    weight_norm: str = WEIGHT_NORM,
+    spectral_clip_rec: float = SPECTRAL_CLIP_REC,
+    spectral_clip_ff: float = SPECTRAL_CLIP_FF,
+    spectral_clip_skip: float = SPECTRAL_CLIP_SKIP,
     bidirectional: bool = False,
     td_precision: float = 1.0,
     bu_precision: float = BU_PRECISION,
@@ -253,6 +264,7 @@ def run_bounce_experiment(
     # Inference / Optimisers
     n_infer_steps: int = NUM_INFERENCE_STEPS,
     param_lr: float = PARAM_LR,
+    conv_lr_scale: float = CONV_LR_SCALE,
     activity_lr: float = ACTIVITY_LR,
     modulator_lr_scale: float = MODULATOR_LR_SCALE,
     refresh_interval: int = REFRESH_INTERVAL,
@@ -287,7 +299,7 @@ def run_bounce_experiment(
     vis_dir = out_base / "visual_predictions"
     log_dir.mkdir(parents=True, exist_ok=True)
 
-    param_optim = optax.adamw(learning_rate=param_lr)
+    base_param_optim = optax.adamw(learning_rate=param_lr) if conv_lr_scale == 1.0 else None
     hier_cfg = MemoryHierarchyConfig(
         enable_titans_hope=enable_titans_hope,
         enable_wmcahn=enable_wmcahn,
@@ -346,6 +358,10 @@ def run_bounce_experiment(
         core_highway=core_highway,
         highway_alpha=highway_alpha,
         orthogonal_penalty=orthogonal_penalty,
+        weight_norm=weight_norm,
+        spectral_clip_rec=spectral_clip_rec,
+        spectral_clip_ff=spectral_clip_ff,
+        spectral_clip_skip=spectral_clip_skip,
         enable_precision_modulator=enable_precision_modulator,
         precision_mod_kind=precision_mod_kind,
         precision_mod_dim=precision_mod_dim,
@@ -354,7 +370,7 @@ def run_bounce_experiment(
         precision_min=precision_min,
         precision_max=precision_max,
         precision_hidden=precision_hidden,
-        param_optim=param_optim,
+        param_optim=base_param_optim,
         activity_optim_fn=optax.adam,
         activity_lr=activity_lr,
         modulator_lr_scale=modulator_lr_scale,
@@ -368,6 +384,30 @@ def run_bounce_experiment(
 
     model = system.model
     hier = system.hier_state
+    if conv_lr_scale != 1.0:
+        conv_scales = {
+            f"kind:{k}": conv_lr_scale
+            for k in ("tpch_conv", "pcn_conv")
+            if any(s.kind == k for s in model.config.node_specs)
+        }
+        param_optim = (
+            grouped_optimiser(model.config, optax.adamw, param_lr, conv_scales, target="params")
+            if conv_scales
+            else optax.adamw(learning_rate=param_lr)
+        )
+        step_fn = make_memory_hierarchy_step(
+            system.activity_optim,
+            system.latent_nodes,
+            system.hier_config,
+            param_optim=param_optim,
+            n_infer_steps=n_infer_steps,
+            future_horizons=future_horizons,
+            pc_weight=pc_weight,
+            future_weight=future_weight,
+        )
+    else:
+        param_optim = base_param_optim
+        step_fn = system.step_fn
     opt_state = param_optim.init(eqx.filter(model, eqx.is_array))
     horizons = tuple(sorted({int(h) for h in future_horizons}))
     history = HierarchyStateHistory(model, horizons) if horizons else None
@@ -459,7 +499,8 @@ def run_bounce_experiment(
     print(
         f"\n[{run_name}] {len(model.config.node_specs)} nodes ({param_count:,} params) | {pyramid_str}\n"
         f"  core_alpha={core_alpha}, bidir={bidirectional}(bu_p={bu_precision}), orth={orthogonal_penalty}, "
-        f"skips={skip_span}, hep={highway_every}, horizons={horizons}\n"
+        f"wnorm={weight_norm}(rec={spectral_clip_rec},ff={spectral_clip_ff},skip={spectral_clip_skip}), "
+        f"conv_lr_scale={conv_lr_scale}, skips={skip_span}, hep={highway_every}, horizons={horizons}\n"
         f"  DPC={enable_dpc_modulator}(gain/{dynamics_mode}), TitansHOPE={enable_titans_hope}, "
         f"W-MCAHN={enable_wmcahn} (latent={system.latent_nodes}, dim={system.metadata['latent_dim']})\n"
         f"  Uncertainty: P1_prec={enable_precision_modulator}({precision_mod_kind}/{precision_granularity}), "
@@ -529,7 +570,7 @@ def run_bounce_experiment(
 
         if history is not None:
             anchors, valid = history.anchors()
-            model, opt_state, hier, info = system.step_fn(
+            model, opt_state, hier, info = step_fn(
                 model, hier, obs_t,
                 param_opt_state=opt_state,
                 key=step_key,
@@ -538,7 +579,7 @@ def run_bounce_experiment(
             )
             history.push(hier.states)
         else:
-            model, opt_state, hier, info = system.step_fn(
+            model, opt_state, hier, info = step_fn(
                 model, hier, obs_t,
                 param_opt_state=opt_state,
                 key=step_key,
@@ -685,7 +726,16 @@ def run_bounce_experiment(
                 system.hier_config,
                 root=ckpt_root,
                 opt_state=opt_state,
-                metadata={**system.metadata, "run_name": run_name, "last_frame_processed": i},
+                metadata={
+                    **system.metadata,
+                    "run_name": run_name,
+                    "last_frame_processed": i,
+                    "conv_lr_scale": float(conv_lr_scale),
+                    "weight_norm": weight_norm,
+                    "spectral_clip_rec": float(spectral_clip_rec),
+                    "spectral_clip_ff": float(spectral_clip_ff),
+                    "spectral_clip_skip": float(spectral_clip_skip),
+                },
             )
         if pred_recorder is not None and ((checkpoint_interval > 0 and i % checkpoint_interval == 0) or i == n_steps - 1):
             pred_recorder.flush()
@@ -782,6 +832,11 @@ def run_bounce_experiment(
             "highway_every": highway_every,
             "skip_span": skip_span,
             "orthogonal_penalty": orthogonal_penalty,
+            "weight_norm": weight_norm,
+            "spectral_clip_rec": float(spectral_clip_rec),
+            "spectral_clip_ff": float(spectral_clip_ff),
+            "spectral_clip_skip": float(spectral_clip_skip),
+            "conv_lr_scale": float(conv_lr_scale),
             "bidirectional": bidirectional,
             "bu_precision": bu_precision,
             "enable_dpc_modulator": enable_dpc_modulator,

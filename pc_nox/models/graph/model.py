@@ -125,8 +125,15 @@ def _check_observation(config: GraphModelConfig, observation: Optional[Mapping[s
         )
 
 
-def select_weights(entries: Sequence[WeightEntry], scope: str) -> List[Array]:
-    """2-D weight matrices whose tag matches `scope` ('all' | 'rec' | 'ff')."""
+def select_weights(entries: Sequence[WeightEntry], scope: str, *, native: bool = False) -> List[Array]:
+    """Weight tensors whose tag matches `scope` ('all' | 'rec' | 'ff').
+
+    When `native=True`, returns `entry.tensor` when present (e.g., live 4-D conv
+    kernels for exact 2-D convolutional orthogonality); otherwise returns the
+    2-D `entry.matrix` view.
+    """
+    if native:
+        return [e.tensor if e.tensor is not None else e.matrix for e in entries if tag_in_scope(e.tag, scope)]
     return [e.matrix for e in entries if tag_in_scope(e.tag, scope)]
 
 
@@ -625,7 +632,7 @@ class GraphModel(eqx.Module, ModelBase):
                 entries.extend(head.weight_entries(f"precision_heads.{spec.name}.{path}"))
             l2 = penalties.l2_reg(select_weights(entries, cfg.weight_decay_scope), cfg.get(spec, "weight_decay"))
             orth = penalties.orthogonal_reg(
-                select_weights(entries, cfg.orthogonal_scope), cfg.get(spec, "orthogonal_penalty"))
+                select_weights(entries, cfg.orthogonal_scope, native=True), cfg.get(spec, "orthogonal_penalty"))
             terms.append(l2 + orth)
         return jnp.stack(terms)
 
@@ -1343,10 +1350,13 @@ class GraphModel(eqx.Module, ModelBase):
     def postprocess_params(self) -> "GraphModel":
         """Hook run after every optimiser update (see `ModelBase`).
 
-        Here: Meta-PCN's variance-based weight normalisation for every node
-        whose resolved `weight_norm` is "variance" (see `weight_norm.py`):
-        each weight matrix is divided by $(\\sqrt m + \\sqrt n)\\sigma_w$ so its
-        spectral norm stays near 1. A no-op (returns `self`) when nothing opts in.
+        Applies the configured weight normalisation for every opted-in node
+        (see `weight_norm.py`):
+          * `"variance"`: Meta-PCN's $W \\leftarrow W / ((\\sqrt m + \\sqrt n)\\sigma_w)$.
+          * `"spectral_clip"`: one-sided upper bound on the spectral norm
+            (true 2-D FFT spectral norm for 4-D conv kernels, matrix spectral
+            norm for 2-D weights) leaving contractive weights untouched.
+        A no-op (returns `self`) when nothing opts in.
         """
         return normalise_weights(self)
 

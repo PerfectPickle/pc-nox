@@ -45,7 +45,7 @@ from .precision import PRECISION_GRANULARITIES, PRECISION_PATHS
 _SCOPES = ("all", "rec", "ff")
 _ACTIVITY_REG_TYPES = ("l1", "l2")
 _TRACE_MODES = ("readout", "accumulate")
-_WEIGHT_NORMS = ("none", "variance")     # see weight_norm.py
+_WEIGHT_NORMS = ("none", "variance", "spectral_clip")     # see weight_norm.py
 # valid activity normalisation constants
 # The NodeInputs fields a node may normalise. The two skip fields are the OUTER-skip inputs (added after the activation);
 # they are opt-in (not in the default scope) and always normalised per source, whatever `activity_norm_mode` says, because a
@@ -117,7 +117,7 @@ class NodeSpec:
             instead of being dropped. This is how a label is free at test
             time, or an image is generated from a label.
         weight_norm: Per-node override of the model-wide `weight_norm`
-            ("none" | "variance"); None = inherit.
+            ("none" | "variance" | "spectral_clip"); None = inherit.
         skip_parents: Sources of TOP-DOWN outer skips: this node's td prediction becomes
             `act(W x + b) + skip(source)`. They are LEVEL-parents (strictly lower levels) but not
             `parents`: they never enter `parents_curr`, and this node is not one of the source's
@@ -388,12 +388,17 @@ class GraphModelConfig:
             the image is the root) or "bu" (children before parents; the
             generative sweep from a clamped label). Overridable per call.
         weight_norm: Model-wide weight normalisation applied after every
-            parameter update: "none" (default) or "variance" (Meta-PCN's
-            $W \\leftarrow W / ((\\sqrt m + \\sqrt n)\\sigma_w)$; see `weight_norm.py`).
+            parameter update: "none" (default), "variance" (Meta-PCN's
+            $W \\leftarrow W / ((\\sqrt m + \\sqrt n)\\sigma_w)$), or
+            "spectral_clip" (one-sided spectral norm cap; see `weight_norm.py`).
             A `NodeSpec` may override it. Biases are never normalised.
         weight_norm_scope: Which weights `weight_norm` touches: "all" (default),
             "rec" (recurrent only) or "ff" (everything else); same tags as
             `weight_decay_scope`.
+        spectral_clip_rec, spectral_clip_ff, spectral_clip_skip:
+            Positive finite upper bounds used when `weight_norm="spectral_clip"`
+            for recurrent (`"rec"`), feedforward/bottom-up (`"ff"`), and outer
+            skip (`"op_skip_*"`) weights respectively.
     """
     node_specs: Tuple[NodeSpec, ...]
     input_size: int = 0
@@ -409,6 +414,9 @@ class GraphModelConfig:
     activity_norm_mode: str = "joint"        # "joint" | "per_source"
     weight_norm: str = "none"
     weight_norm_scope: str = "all"
+    spectral_clip_rec: float = 0.95
+    spectral_clip_ff: float = 2.0
+    spectral_clip_skip: float = 0.5
     highway_alpha: float = 0.0  # strength of HEP error signal
     highway_sigma: float = 1e-3  # std of normal distribution random fixed HEP weights (V) are initiased from
     highway_seed: int = 0  # seed the V matrices are regenerated from (never stored)
@@ -462,6 +470,10 @@ class GraphModelConfig:
         for field in ("weight_decay", "orthogonal_penalty", "activity_decay", "td_precision", "bu_precision"):
             if getattr(self, field) < 0:
                 errs.append(f"{field} must be >= 0, got {getattr(self, field)}")
+        for field in ("spectral_clip_rec", "spectral_clip_ff", "spectral_clip_skip"):
+            val = getattr(self, field)
+            if not (math.isfinite(val) and val > 0.0):
+                errs.append(f"{field} must be finite and > 0, got {val!r}")
 
         # --- activity normalisation
         # JSON has no tuples: after save_checkpoint -> load_checkpoint this field comes back

@@ -33,8 +33,20 @@ WHAT IS NORMALISED. Every tensor a node lists in `weight_entries()`:
 Which entries are touched is further narrowed by `weight_norm_scope`
 ("all" | "rec" | "ff", same tags as the weight-decay/orthogonal scopes).
 
-Configured with `GraphModelConfig.weight_norm` ("none" | "variance"), with a
-per-node override `NodeSpec.weight_norm`.
+Configured with `GraphModelConfig.weight_norm` ("none" | "variance" |
+"spectral_clip"), with a per-node override `NodeSpec.weight_norm`.
+
+`"spectral_clip"` applies a one-sided upper bound on the spectral norm
+(leaving contractive weights untouched):
+  * for 4-D conv kernels `(d0, d1, kH, kW)`, it estimates the true 2-D
+    convolution spectral norm across spatial frequencies via `rfft2` and
+    deterministic 2-start power iteration on the smaller Hermitian Gram matrix
+    (preventing spatial DC constructive interference across kernel taps);
+  * for 2-D weight matrices, it estimates the matrix spectral norm via
+    deterministic 2-start power iteration on the smaller Gram matrix.
+Caps are configured with `spectral_clip_rec` (recurrent `"rec"` entries),
+`spectral_clip_skip` (outer skip `"op_skip_*"` entries), and
+`spectral_clip_ff` (all other feedforward/bottom-up entries).
 """
 
 import math
@@ -46,7 +58,7 @@ from jaxtyping import Array
 
 from .nodes.base import WeightEntry
 
-WEIGHT_NORMS = ("none", "variance")
+WEIGHT_NORMS = ("none", "variance", "spectral_clip")
 
 
 def variance_norm_scale(matrix: Array, eps: float = 1e-12) -> Array:
@@ -63,6 +75,87 @@ def variance_norm_scale(matrix: Array, eps: float = 1e-12) -> Array:
     m, n = matrix.shape
     sigma_w = jnp.maximum(jnp.std(matrix), eps)      # sqrt(Var(W)) over all entries
     return 1.0 / ((math.sqrt(m) + math.sqrt(n)) * sigma_w)
+
+
+def _power_init_pair(m: int, dtype) -> Array:
+    """Two deterministic, non-collinear unit starting vectors of shape `(2, m)`."""
+    idx = jnp.arange(m, dtype=jnp.float32)
+    v0 = jnp.cos(idx * 1.61803398875 + 0.3)
+    v1 = jnp.sin(idx * 2.71828182846 + 0.7)
+    v_pair = jnp.stack([v0, v1], axis=0)
+    return (v_pair / jnp.maximum(jnp.linalg.norm(v_pair, axis=-1, keepdims=True), 1e-8)).astype(dtype)
+
+
+def conv_spectral_norm(weight: Array, *, grid: int = 8, n_iters: int = 8) -> Array:
+    """Estimate the 2-D convolution spectral norm of a 4-D kernel `(d0, d1, kH, kW)`
+    across spatial frequencies using `rfft2` and 2-start Hermitian Gram power iteration.
+    """
+    d0, d1, kh, kw = weight.shape
+    fft_h, fft_w = max(grid, kh), max(grid, kw)
+    fft_w_arr = jnp.fft.rfft2(weight, s=(fft_h, fft_w), axes=(2, 3))
+    mats = jnp.transpose(fft_w_arr, (2, 3, 0, 1))
+    if d0 <= d1:
+        gram = jnp.einsum("...ik,...jk->...ij", mats, jnp.conj(mats))
+        m = d0
+    else:
+        gram = jnp.einsum("...ki,...kj->...ij", jnp.conj(mats), mats)
+        m = d1
+    if m == 1:
+        lam_max = jnp.max(jnp.real(gram[..., 0, 0]))
+    else:
+        v_pair = _power_init_pair(m, gram.dtype)
+        v = jnp.broadcast_to(v_pair[None, None, :, :], (fft_h, fft_w // 2 + 1, 2, m))
+        for _ in range(n_iters):
+            v_new = jnp.einsum("...ij,...kj->...ki", gram, v)
+            nrm = jnp.linalg.norm(v_new, axis=-1, keepdims=True)
+            v = v_new / jnp.maximum(nrm, 1e-8)
+        gv = jnp.einsum("...ij,...kj->...ki", gram, v)
+        lam = jnp.real(jnp.sum(jnp.conj(v) * gv, axis=-1))
+        lam_max = jnp.max(lam)
+    return jnp.sqrt(jnp.maximum(lam_max, 1e-12))
+
+
+def matrix_spectral_norm(matrix: Array, *, n_iters: int = 8) -> Array:
+    """Estimate the largest singular value of a 2-D matrix `(d0, d1)` using
+    2-start power iteration on the smaller Gram matrix.
+    """
+    d0, d1 = matrix.shape
+    if d0 <= d1:
+        gram = matrix @ matrix.T
+        m = d0
+    else:
+        gram = matrix.T @ matrix
+        m = d1
+    if m == 1:
+        lam_max = jnp.real(gram[0, 0])
+    else:
+        v = _power_init_pair(m, gram.dtype)
+        for _ in range(n_iters):
+            v_new = v @ gram.T
+            nrm = jnp.linalg.norm(v_new, axis=-1, keepdims=True)
+            v = v_new / jnp.maximum(nrm, 1e-8)
+        gv = v @ gram.T
+        lam = jnp.real(jnp.sum(jnp.conj(v) * gv, axis=-1))
+        lam_max = jnp.max(lam)
+    return jnp.sqrt(jnp.maximum(lam_max, 1e-12))
+
+
+def spectral_clip_scale(
+    weight: Array,
+    max_norm: float,
+    *,
+    grid: int = 8,
+    n_iters: int = 8,
+    eps: float = 1e-6,
+) -> Array:
+    """One-sided spectral clip factor `min(1, max_norm / ||weight||_2)`.
+
+    Uses `conv_spectral_norm` for 4-D conv kernels and `matrix_spectral_norm`
+    for 2-D weight matrices. Leaves weights with spectral norm `<= max_norm`
+    unchanged.
+    """
+    sn = conv_spectral_norm(weight, grid=grid, n_iters=n_iters) if weight.ndim == 4 else matrix_spectral_norm(weight, n_iters=n_iters)
+    return jnp.minimum(1.0, max_norm / jnp.maximum(sn, eps))
 
 
 def tag_in_scope(tag: str, scope: str) -> bool:
@@ -94,10 +187,10 @@ def weight_getter(node_name: str, path: str) -> Callable:
 def normalise_weights(model):
     """Return `model` with every in-scope weight of every opted-in node rescaled.
 
-    Plain English: for each node whose `weight_norm` is "variance", find each
-    of its weight tensors, compute its scalar correction from the 2-D view,
-    and multiply the real tensor by it. Nodes that opt out, and any model with
-    nothing opted in, come back unchanged (the same object).
+    Supports `"variance"` (Meta-PCN scalar variance norm) and `"spectral_clip"`
+    (one-sided spectral norm cap using `spectral_clip_rec`, `spectral_clip_skip`,
+    or `spectral_clip_ff`). Nodes with `"none"`, and any model with nothing
+    opted in, come back unchanged (the same object).
 
     `model` needs only `.config` (a `GraphModelConfig`) and `.nodes`.
     """
@@ -105,15 +198,29 @@ def normalise_weights(model):
     getters: List[Callable] = []
     rescaled: List[Array] = []
     for spec in cfg.node_specs:
-        if cfg.get(spec, "weight_norm") != "variance":
+        mode = cfg.get(spec, "weight_norm")
+        if mode == "none":
             continue
         entry: WeightEntry
         for entry in model.nodes[spec.name].weight_entries():
             if not tag_in_scope(entry.tag, cfg.weight_norm_scope):
                 continue
             get = weight_getter(spec.name, entry.name)
+            if mode == "variance":
+                scale = variance_norm_scale(entry.matrix)
+            elif mode == "spectral_clip":
+                if entry.tag == "rec":
+                    cap = cfg.spectral_clip_rec
+                elif entry.name.startswith("op_skip_"):
+                    cap = cfg.spectral_clip_skip
+                else:
+                    cap = cfg.spectral_clip_ff
+                target_w = entry.tensor if entry.tensor is not None else entry.matrix
+                scale = spectral_clip_scale(target_w, cap)
+            else:
+                continue
             getters.append(get)
-            rescaled.append(get(model) * variance_norm_scale(entry.matrix))
+            rescaled.append(get(model) * scale)
     if not getters:
         return model
     return eqx.tree_at(lambda m: tuple(g(m) for g in getters), model, tuple(rescaled))

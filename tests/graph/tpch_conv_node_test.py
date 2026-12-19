@@ -323,3 +323,251 @@ def test_tpch_conv_with_leaky_core_traced_skips_hep_and_dpc_modulator():
     assert y_hat["obs"].shape == (2, 1, 23, 32)
     assert jnp.all(jnp.isfinite(y_hat["obs"])) and jnp.all(jnp.isfinite(e))
     assert set(elig.keys()) == {"core"}
+
+
+# --------------------------------------------------------------------------- #
+# 5. Native 4-D WeightEntry.tensor, exact 2-D conv orthogonality, spectral_clip
+# --------------------------------------------------------------------------- #
+
+def test_weight_entry_tensor_exposed_for_conv_only():
+    node = tpch_conv(
+        own_shape=(4, 8, 8),
+        parent_shape=(6,),  # dense Linear parent
+        child_shape=(4, 8, 8),
+        bu_stride=1,
+        bidirectional=True,
+        skip_shape_td=(6,),  # dense Linear skip
+    )
+    entries = {e.name: e for e in node.weight_entries()}
+    assert entries["op_rec.weight"].tensor is not None
+    assert entries["op_rec.weight"].tensor.shape == node.op_rec.weight.shape
+    assert entries["op_rec.weight"].matrix.ndim == 2
+    assert entries["op_bu.weight"].tensor is not None
+    assert entries["op_bu.weight"].tensor.ndim == 4
+    # Dense Linear projections keep tensor=None
+    assert entries["op_parents_prev.weight"].tensor is None
+    assert entries["op_parents_curr.weight"].tensor is None
+    assert entries["op_skip_td.weight"].tensor is None
+
+    # Gradients flow through .tensor
+    loss = lambda n: sum(jnp.sum(e.tensor ** 2) for e in n.weight_entries() if e.tensor is not None)
+    grads = eqx.filter_grad(loss)(node)
+    assert jnp.allclose(grads.op_rec.weight, 2 * node.op_rec.weight)
+    assert jnp.allclose(grads.op_bu.weight, 2 * node.op_bu.weight)
+
+
+def test_exact_2d_conv_orthogonal_reg_properties():
+    from pc_nox.core import penalties
+
+    # 1. Matches 2-D matrix orthogonal_reg identically on 1x1 kernels (both aspect ratios)
+    for shape in ((4, 6, 1, 1), (6, 4, 1, 1)):
+        w4 = jr.normal(jr.PRNGKey(10 + shape[0]), shape)
+        w2 = jnp.reshape(w4, (shape[0], shape[1]))
+        assert jnp.allclose(penalties.orthogonal_reg([w4], 0.5), penalties.orthogonal_reg([w2], 0.5), atol=1e-5)
+
+    # 2. Vanishes on a delta-centered orthogonal 3x3 kernel
+    eye4 = jnp.eye(4, dtype=jnp.float32)
+    w_delta = jnp.zeros((4, 4, 3, 3), dtype=jnp.float32).at[:, :, 1, 1].set(eye4)
+    assert float(penalties.orthogonal_reg([w_delta], 1.0)) < 1e-6
+
+    # 3. Strictly positive on a phase-aligned 3x3 kernel whose flattened matrix IS orthonormal
+    #    (W_flat @ W_flat^T == I), proving exact 2-D conv orth catches DC constructive interference.
+    w_phase = jnp.broadcast_to(eye4[:, :, None, None] / 3.0, (4, 4, 3, 3))
+    w_flat = jnp.reshape(w_phase, (4, -1))
+    assert float(penalties.orthogonal_reg([w_flat], 1.0)) < 1e-6
+    assert float(penalties.orthogonal_reg([w_phase], 1.0)) > 0.5
+
+    # 4. Differentiable inside GraphModel._weight_reg_by_node / param_grad
+    specs = make_tpch_conv_specs(obs_shape=(1, 8, 8), channels=[4], core_dim=None, top_spatial=8)
+    cfg = make_config(specs, orthogonal_penalty=0.1, orthogonal_scope="rec")
+    model = GraphModel(cfg, key=KEY)
+    reg_fn = lambda m: jnp.sum(m._weight_reg_by_node())
+    reg_val, reg_grad = eqx.filter_value_and_grad(reg_fn)(model)
+    assert jnp.isfinite(reg_val) and float(reg_val) > 0.0
+    assert jnp.all(jnp.isfinite(reg_grad.nodes["c0"].op_rec.weight))
+    assert float(jnp.linalg.norm(reg_grad.nodes["c0"].op_rec.weight)) > 0.0
+
+
+def test_spectral_norm_estimators_match_exact_svd():
+    from pc_nox.models.graph.weight_norm import conv_spectral_norm, matrix_spectral_norm
+
+    def exact_conv_sn(w4, grid=8):
+        fft_w = jnp.fft.rfft2(w4, s=(max(grid, w4.shape[2]), max(grid, w4.shape[3])), axes=(2, 3))
+        mats = jnp.transpose(fft_w, (2, 3, 0, 1))
+        svs = jnp.linalg.svd(mats, compute_uv=False)
+        return float(jnp.max(svs))
+
+    # Square, wide, tall, m==1, and anti-symmetric (zero-sum) 4-D kernels
+    k_anti = jnp.zeros((4, 4, 3, 3), dtype=jnp.float32)
+    k_anti = k_anti.at[:, :, 1, 0].set(-1.0).at[:, :, 1, 2].set(1.0)
+    conv_kernels = [
+        jr.normal(jr.PRNGKey(1), (4, 4, 3, 3)),
+        jr.normal(jr.PRNGKey(2), (3, 6, 3, 3)),
+        jr.normal(jr.PRNGKey(3), (6, 3, 3, 3)),
+        jr.normal(jr.PRNGKey(4), (1, 5, 3, 3)),
+        jr.normal(jr.PRNGKey(5), (5, 1, 3, 3)),
+        k_anti,
+    ]
+    for w4 in conv_kernels:
+        est = float(conv_spectral_norm(w4))
+        exact = exact_conv_sn(w4)
+        assert abs(est - exact) / max(exact, 1e-6) < 0.02, f"shape={w4.shape}: est={est}, exact={exact}"
+
+    # 2-D matrices including anti-symmetric / zero-sum
+    m_anti = jnp.array([[0.0, 2.0, -2.0], [-2.0, 0.0, 2.0], [2.0, -2.0, 0.0]])
+    for w2 in [
+        jr.normal(jr.PRNGKey(11), (6, 6)),
+        jr.normal(jr.PRNGKey(12), (4, 10)),
+        jr.normal(jr.PRNGKey(13), (10, 4)),
+        jr.normal(jr.PRNGKey(14), (1, 7)),
+        m_anti,
+    ]:
+        est = float(matrix_spectral_norm(w2))
+        exact = float(jnp.max(jnp.linalg.svd(w2, compute_uv=False)))
+        assert abs(est - exact) / max(exact, 1e-6) < 0.02, f"shape={w2.shape}: est={est}, exact={exact}"
+
+
+def test_spectral_clip_normalise_weights_config_and_checkpoint(tmp_path):
+    from pc_nox.models.graph.weight_norm import conv_spectral_norm, normalise_weights
+
+    # Validation checks: reject invalid caps, keep rejecting weight_norm="spectral"
+    specs = make_tpch_conv_specs(
+        obs_shape=(1, 16, 16), channels=[4, 4, 4], core_dim=None, top_spatial=8, skip_span=2, skip_via="aux",
+    )
+    with pytest.raises(ValueError, match="weight_norm"):
+        make_config(specs, weight_norm="spectral")
+    for bad in (0.0, -1.0, float("nan"), float("inf")):
+        with pytest.raises(ValueError, match="spectral_clip_rec"):
+            make_config(specs, weight_norm="spectral_clip", spectral_clip_rec=bad)
+        with pytest.raises(ValueError, match="spectral_clip_ff"):
+            make_config(specs, weight_norm="spectral_clip", spectral_clip_ff=bad)
+        with pytest.raises(ValueError, match="spectral_clip_skip"):
+            make_config(specs, weight_norm="spectral_clip", spectral_clip_skip=bad)
+
+    # Normalise weights: inflate rec, ff, skip above caps; shrink one rec below cap
+    cfg = make_config(
+        specs,
+        weight_norm="spectral_clip",
+        spectral_clip_rec=0.95,
+        spectral_clip_ff=2.0,
+        spectral_clip_skip=0.5,
+    )
+    model = GraphModel(cfg, key=KEY)
+    skip_node_name = next(
+        s.name for s in cfg.node_specs
+        if getattr(model.nodes[s.name], "op_skip_td", None) is not None
+        and hasattr(model.nodes[s.name].op_skip_td, "weight")
+    )
+    model = eqx.tree_at(
+        lambda m: (
+            m.nodes["c0"].op_rec.weight,
+            m.nodes["c1"].op_rec.weight,
+            m.nodes["obs"].op_td.weight,
+            m.nodes[skip_node_name].op_skip_td.weight,
+        ),
+        model,
+        (
+            model.nodes["c0"].op_rec.weight * 0.1,   # contractive: must be untouched
+            model.nodes["c1"].op_rec.weight * 10.0,  # inflated: clip to 0.95
+            model.nodes["obs"].op_td.weight * 10.0,  # inflated: clip to 2.0
+            model.nodes[skip_node_name].op_skip_td.weight * 10.0,  # inflated: clip to 0.5
+        ),
+    )
+    clipped = normalise_weights(model)
+    assert jnp.allclose(clipped.nodes["c0"].op_rec.weight, model.nodes["c0"].op_rec.weight)
+    assert float(conv_spectral_norm(clipped.nodes["c1"].op_rec.weight)) == pytest.approx(0.95, abs=0.02)
+    assert float(conv_spectral_norm(clipped.nodes["obs"].op_td.weight)) == pytest.approx(2.0, abs=0.04)
+    assert float(conv_spectral_norm(clipped.nodes[skip_node_name].op_skip_td.weight)) == pytest.approx(0.5, abs=0.02)
+
+    # weight_norm_scope="rec" leaves ff/skip untouched
+    cfg_rec = make_config(specs, weight_norm="spectral_clip", weight_norm_scope="rec")
+    model_rec = eqx.tree_at(
+        lambda m: (m.nodes["c1"].op_rec.weight, m.nodes["obs"].op_td.weight),
+        GraphModel(cfg_rec, key=KEY),
+        (model.nodes["c1"].op_rec.weight, model.nodes["obs"].op_td.weight),
+    )
+    clipped_rec = normalise_weights(model_rec)
+    assert float(conv_spectral_norm(clipped_rec.nodes["c1"].op_rec.weight)) == pytest.approx(0.95, abs=0.02)
+    assert jnp.allclose(clipped_rec.nodes["obs"].op_td.weight, model_rec.nodes["obs"].op_td.weight)
+
+    # Per-node override
+    specs_override = [
+        NodeSpec(**{**s.__dict__, "weight_norm": "spectral_clip"}) if s.name == "c1" else s
+        for s in specs
+    ]
+    cfg_ov = make_config(specs_override, weight_norm="none")
+    model_ov = eqx.tree_at(
+        lambda m: (m.nodes["c0"].op_rec.weight, m.nodes["c1"].op_rec.weight),
+        GraphModel(cfg_ov, key=KEY),
+        (model.nodes["c1"].op_rec.weight, model.nodes["c1"].op_rec.weight),
+    )
+    clipped_ov = normalise_weights(model_ov)
+    assert jnp.allclose(clipped_ov.nodes["c0"].op_rec.weight, model_ov.nodes["c0"].op_rec.weight)
+    assert float(conv_spectral_norm(clipped_ov.nodes["c1"].op_rec.weight)) == pytest.approx(0.95, abs=0.02)
+
+    # Checkpoint save/load round-trip + backwards-compatible JSON dict omitting spectral_clip_*
+    ckpt_dir = clipped.save_checkpoint(path=tmp_path / "spectral_clip_ckpt")
+    loaded = GraphModel.load_checkpoint(ckpt_dir)
+    assert loaded.model.config.weight_norm == "spectral_clip"
+    assert loaded.model.config.spectral_clip_rec == 0.95
+    assert loaded.model.config.spectral_clip_ff == 2.0
+    assert loaded.model.config.spectral_clip_skip == 0.5
+
+    import dataclasses
+    raw_cfg = dataclasses.asdict(cfg)
+    for k in ("spectral_clip_rec", "spectral_clip_ff", "spectral_clip_skip"):
+        raw_cfg.pop(k)
+    rebuilt = GraphModelConfig(**raw_cfg)
+    assert rebuilt.spectral_clip_rec == 0.95
+    assert rebuilt.spectral_clip_ff == 2.0
+    assert rebuilt.spectral_clip_skip == 0.5
+
+
+def test_conv_builder_defaults_and_dc_stability():
+    from pc_nox.memory import make_recommended_conv_temporal_model
+    from pc_nox.models.graph.weight_norm import conv_spectral_norm
+
+    model, a_opt, meta = make_recommended_conv_temporal_model(
+        obs_shape=(1, 16, 16),
+        channels=(6, 4),
+        core_dim=None,
+        core_alpha=None,
+        top_spatial=8,
+        enable_dpc_modulator=False,
+        return_metadata=True,
+        key=KEY,
+    )
+    assert model.config.weight_norm == "spectral_clip"
+    assert meta["weight_norm"] == "spectral_clip"
+
+    # 150 steps on a DC-heavy sequence (uniform bg + moving bright 2x2 square)
+    p_opt = optax.adamw(5e-3)
+    opt_state = p_opt.init(eqx.filter(model, eqx.is_array))
+    step = make_train_step(p_opt, a_opt, n_infer_steps=8)
+
+    def make_frame(t):
+        y = (t // 12) % 14
+        x = (t * 1) % 14
+        f = jnp.zeros((1, 16, 16), dtype=jnp.float32)
+        return jax.lax.dynamic_update_slice(f, jnp.ones((1, 2, 2), dtype=jnp.float32), (0, y, x))
+
+    frames = jax.vmap(make_frame)(jnp.arange(150))
+    states = zero_states(model, batch_size=1)
+
+    @eqx.filter_jit
+    def run_all(m, ost, st, seq):
+        def body(carry, frame):
+            mod, opst, prev = carry
+            mod, opst, nxt, y_hat, *_ = step(mod, opst, {"obs": frame[None]}, states_prev=prev)
+            mse = jnp.mean((y_hat["obs"][0] - frame) ** 2)
+            return (mod, opst, nxt), mse
+        (m, ost, st), mses = jax.lax.scan(body, (m, ost, st), seq)
+        return m, st, mses
+
+    model, states, mses = run_all(model, opt_state, states, frames)
+    assert jnp.all(jnp.isfinite(mses))
+    assert float(jnp.max(mses[20:])) < 0.15
+    for name in ("c0", "c1"):
+        assert float(conv_spectral_norm(model.nodes[name].op_rec.weight)) <= 0.96
+        assert jnp.all(jnp.isfinite(states[name]))
+        assert float(jnp.max(jnp.abs(states[name]))) <= 1.05

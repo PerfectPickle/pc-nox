@@ -77,6 +77,17 @@ TPCH_CONV_MOD_OPTION_KEYS = frozenset({
 _MODES = ("auto", "conv", "transpose")
 
 
+def _conv_weight_entry(name: str, tag: str, weight: Array) -> WeightEntry:
+    """Build a `WeightEntry` keeping `matrix` 2-D for backwards compatibility
+    and exposing the live native tensor (e.g. 4-D conv kernel) via `tensor`."""
+    return WeightEntry(
+        name,
+        tag,
+        jnp.reshape(weight, (weight.shape[0], -1)),
+        weight if weight.ndim > 2 else None,
+    )
+
+
 def _resolve_mode(mode: str, src_shape: Tuple[int, ...], own_shape: Tuple[int, ...], which: str) -> str:
     """"transpose" if the op must UPSAMPLE (own is spatially larger than its
     source on either axis), else "conv". Explicit modes pass through."""
@@ -404,18 +415,18 @@ class PcnConvNode(NodeBase):
 
     def weight_entries(self) -> List[WeightEntry]:
         """Each projection's weight as a 2-D `(out, -1)` view, tagged "ff"
-        (nothing here is recurrent), so `penalties.py` works unchanged. The
-        views are reshapes of the live weights, so penalty gradients reach
-        the real parameters. Biases are not included.
+        (nothing here is recurrent), with the live 4-D conv kernel exposed
+        via `WeightEntry.tensor` for spatial-aware orthogonality and spectral
+        clipping. Biases are not included.
         """
         ops = ([("op_td", self.op_td)] if self.op_td is not None else []) + ([("op_bu", self.op_bu)] if self.op_bu is not None else [])
         entries = [
-            WeightEntry(f"{name}.weight", "ff", jnp.reshape(op.weight, (op.weight.shape[0], -1)))
+            _conv_weight_entry(f"{name}.weight", "ff", op.weight)
             for name, op in ops
         ]
         for name, op in (("op_skip_td", self.op_skip_td), ("op_skip_bu", self.op_skip_bu)):
             if isinstance(op, (eqx.nn.Linear, eqx.nn.Conv2d, eqx.nn.ConvTranspose2d)):    # Gain / pad / random: nothing to regularise
-                entries.append(WeightEntry(f"{name}.weight", "ff", jnp.reshape(op.weight, (op.weight.shape[0], -1))))
+                entries.append(_conv_weight_entry(f"{name}.weight", "ff", op.weight))
         return entries
 
 
@@ -750,11 +761,12 @@ class TpchConvNode(NodeBase):
         return NodePrediction(predictions, pre_activations)
 
     def weight_entries(self) -> List[WeightEntry]:
-        """Return 2-D `(out, -1)` weight views: `op_rec` tagged `"rec"`,
+        """Return 2-D `(out, -1)` weight views (with live 4-D conv kernels
+        exposed via `WeightEntry.tensor`): `op_rec` tagged `"rec"`,
         feedforward/bottom-up/skip projections tagged `"ff"`, plus any
         channel-wise modulator weights."""
         entries = [
-            WeightEntry("op_rec.weight", "rec", jnp.reshape(self.op_rec.weight, (self.op_rec.weight.shape[0], -1))),
+            _conv_weight_entry("op_rec.weight", "rec", self.op_rec.weight),
         ]
         for name, op in (
             ("op_parents_prev", self.op_parents_prev),
@@ -762,10 +774,10 @@ class TpchConvNode(NodeBase):
             ("op_bu", self.op_bu),
         ):
             if op is not None:
-                entries.append(WeightEntry(f"{name}.weight", "ff", jnp.reshape(op.weight, (op.weight.shape[0], -1))))
+                entries.append(_conv_weight_entry(f"{name}.weight", "ff", op.weight))
         if self.mod_gain_net is not None:
             entries.extend(self.mod_gain_net.weight_entries("mod_gain_net"))
         for name, op in (("op_skip_td", self.op_skip_td), ("op_skip_bu", self.op_skip_bu)):
             if isinstance(op, (eqx.nn.Linear, eqx.nn.Conv2d, eqx.nn.ConvTranspose2d)):
-                entries.append(WeightEntry(f"{name}.weight", "ff", jnp.reshape(op.weight, (op.weight.shape[0], -1))))
+                entries.append(_conv_weight_entry(f"{name}.weight", "ff", op.weight))
         return entries

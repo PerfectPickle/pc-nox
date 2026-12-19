@@ -97,7 +97,7 @@ class NodePrediction(NamedTuple):
 
 
 class WeightEntry(NamedTuple):
-    """One weight tensor, as seen by the regularisers.
+    """One weight tensor, as seen by the regularisers and weight normalisation.
 
     Attributes:
         name: Field name on the node (e.g. "W_rec"), for per-weight
@@ -106,14 +106,19 @@ class WeightEntry(NamedTuple):
             (recurrent, self-to-self) or "ff" (everything else). Matches
             the existing `weight_decay_scope` / `orthogonal_scope` values.
         matrix: A 2-D view of the weight (a conv kernel is reshaped to
-            `(out_channels, -1)`), so `penalties.py` -- which assumes 2-D
-            arrays -- works unchanged. Return an empty list from
-            `weight_entries` to exclude a node from weight regularisation
-            entirely.
+            `(out_channels, -1)`), kept for backwards compatibility with
+            2-D consumers and variance weight normalisation. Return an empty
+            list from `weight_entries` to exclude a node from weight
+            regularisation entirely.
+        tensor: Optional live native-shape weight tensor (e.g., 4-D
+            `(out_c, in_c, kH, kW)` for conv kernels) used by spatial-aware
+            regularisers (2-D convolutional orthogonality) and spectral norm
+            clipping. Defaults to `None` (consumers fall back to `matrix`).
     """
     name: str
     tag: str
     matrix: Array
+    tensor: Optional[Array] = None
 
 
 class TraceEntry(NamedTuple):

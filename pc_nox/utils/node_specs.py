@@ -1762,7 +1762,13 @@ def make_tpch_conv_specs(
     *,
     core_dim: Optional[int] = None,
     core_alpha: Optional[Union[float, Sequence[float], str]] = None,
+    dense_widths: Sequence[int] = (),
+    dense_leaky_top_layers: Optional[int] = None,
+    dense_fast_bottom_layers: Optional[int] = None,
     max_delay: float = 30.0,
+    max_delay_bottom: Optional[float] = None,
+    alpha_max: float = 1.0,
+    dense_skip_span: Optional[int] = None,
     kernel_size: Union[int, Sequence[int]] = 3,
     rec_kernel_size: Union[int, Sequence[int]] = 3,
     top_spatial: int = 4,
@@ -1786,9 +1792,10 @@ def make_tpch_conv_specs(
 ) -> Tuple[NodeSpec, ...]:
     """Build a generative temporal convolutional tPC-H hierarchy for `(C, H, W)` video/frame streams.
 
-    The network runs top-down from coarse spatial features to the clamped image observation:
+    The network runs top-down from optional global dense layers and coarse spatial features
+    to the clamped image observation:
 
-        [core (tpch_control, optional) ->] c0 -> ... -> c{L-1} (tpch_conv) -> obs (pcn_conv, clamped)
+        [core (tpch_control) -> [d0 -> ... -> d{K-1} (tpch_hidden) ->]] c0 -> ... -> c{L-1} (tpch_conv) -> obs (pcn_conv, clamped)
 
     Geometry is solved automatically for any odd or even `obs_shape = (C, H, W)`:
       * `channels` is specified top-down (coarsest `c0` first, finest `c{L-1}` closest to `obs`),
@@ -1802,15 +1809,39 @@ def make_tpch_conv_specs(
         default `3`) providing translation-equivariant local motion dynamics.
       * Passing `core_dim` places a dense `tpch_control` node above `c0` for global context
         (optionally leaky via `core_alpha`, e.g. `"log_spaced"` or a float in `(0, 1]`).
+      * Passing `dense_widths` adds a stack of 1-D `tpch_hidden` layers (`d0, d1, ...`) between
+        `core` and `c0` for deeper temporal abstraction; use `dense_fast_bottom_layers` (with
+        `max_delay` / `max_delay_bottom` / `alpha_max`) for hierarchical log-spaced per-unit
+        timescale ramping, or `dense_leaky_top_layers` for uniform log-spaced bounds on the top
+        `k` dense layers.
 
     Args:
         obs_shape: `(C, H, W)` of the clamped image observation `obs`.
         channels: Channel counts from coarsest `c0` to finest `c{L-1}`.
-        core_dim: Optional width of a dense `tpch_control` root node above `c0`.
+        core_dim: Optional width of a dense `tpch_control` root node above `c0` (or above `d0`).
             When `None`, `c0` is a parentless `tpch_conv` temporal root.
         core_alpha: Optional leak rate for `core` (`None`, float in `(0, 1]`,
             sequence of length `core_dim`, or `"log_spaced"` using `max_delay`).
-        max_delay: Maximum timescale used when `core_alpha="log_spaced"`.
+            When `dense_leaky_top_layers` or `dense_fast_bottom_layers` is set, must be
+            `None` or `"log_spaced"`.
+        dense_widths: Optional widths of dense `tpch_hidden` layers `d0, d1, ...` placed
+            between `core` and `c0` (top-down order). Requires `core_dim` to be set.
+        dense_leaky_top_layers: Optional shorthand applying log-spaced per-unit `alpha` in
+            `[1 / max_delay, alpha_max]` to the top `k` nodes of `("core", d0, ...)` and
+            leaving lower dense layers non-leaky (`alpha=None`). Mutually exclusive with
+            `dense_fast_bottom_layers`.
+        dense_fast_bottom_layers: Optional hierarchical timescale-ramp shorthand over
+            `("core", d0, ...)`: keeps the lowest `dense_fast_bottom_layers` dense layers
+            non-leaky (`alpha=None`) and ramps remaining upper dense layers geometrically from
+            `1 / max_delay_bottom` up to `1 / max_delay` at `core` via
+            `set_hierarchical_log_spaced_alphas`. Mutually exclusive with `dense_leaky_top_layers`.
+        max_delay: Maximum timescale used for `"log_spaced"` layers and at `core` under
+            `dense_fast_bottom_layers`.
+        max_delay_bottom: Optional target delay horizon at the lowest leaky dense layer under
+            `dense_fast_bottom_layers`.
+        alpha_max: Fastest per-unit leak rate for log-spaced dense layers (default `1.0`).
+        dense_skip_span: Optional skip span over `d0..d{K-1}` using inner auxiliary skips
+            (recommended for leaky layers). Requires `dense_widths` to be non-empty.
         kernel_size: Odd spatial kernel size for top-down/bottom-up inter-layer convs
             (scalar or per-layer sequence in top-down order `c0..c{L-1}`).
         rec_kernel_size: Odd kernel size for each `tpch_conv`'s recurrent `op_rec`
@@ -1818,7 +1849,7 @@ def make_tpch_conv_specs(
         top_spatial: Target size of the larger spatial side at `c0` when `strides` is None.
         strides: Optional per-layer stride sequence in top-down order (stride applied between
             layer `i` and its child; `strides[-1]` is between `c{L-1}` and `obs`).
-        td_act_fn, bu_act_fn: Activation overrides for `core` and `tpch_conv` layers.
+        td_act_fn, bu_act_fn: Activation overrides for `core`, `d0..d{K-1}`, and `tpch_conv` layers.
         obs_act_fn: Activation on `obs` (default `"identity"` for linear image readout).
         obs_energy: Energy name on `obs` (default `"pc"`).
         bidirectional: Optional per-node override (`None` inherits model-wide default).
@@ -1827,7 +1858,7 @@ def make_tpch_conv_specs(
         aux_wiring, skip_placement, bu_skip_placement: Optional skips over the `c0..c{L-1}` chain.
 
     Returns:
-        Tuple of `NodeSpec`: `[core,] c0..c{L-1}, obs` plus any skip aux nodes.
+        Tuple of `NodeSpec`: `[core, [d0..d{K-1},]] c0..c{L-1}, obs` plus any skip aux nodes.
     """
     obs_shape = tuple(obs_shape)
     if len(obs_shape) != 3 or not all(isinstance(d, int) and d > 0 for d in obs_shape):
@@ -1835,6 +1866,18 @@ def make_tpch_conv_specs(
     channels = list(channels)
     if not channels or not all(isinstance(c, int) and c > 0 for c in channels):
         raise ValueError(f"channels must be a non-empty sequence of positive ints, got {channels}")
+    dense_widths = list(dense_widths)
+    if any(isinstance(w, bool) or not isinstance(w, int) or w < 1 for w in dense_widths):
+        raise ValueError(f"dense_widths must be positive ints, got {dense_widths}")
+    if dense_leaky_top_layers is not None and dense_fast_bottom_layers is not None:
+        raise ValueError("cannot combine dense_leaky_top_layers and dense_fast_bottom_layers")
+    if dense_skip_span is not None and not dense_widths:
+        raise ValueError("dense_skip_span requires dense_widths to be non-empty")
+    if (dense_leaky_top_layers is not None or dense_fast_bottom_layers is not None) and core_alpha not in (None, "log_spaced"):
+        raise ValueError(
+            "when dense_leaky_top_layers or dense_fast_bottom_layers is set, "
+            "core_alpha must be None or 'log_spaced'"
+        )
     depth = len(channels)
 
     kernels_td = [kernel_size] * depth if isinstance(kernel_size, int) else list(kernel_size)
@@ -1880,12 +1923,15 @@ def make_tpch_conv_specs(
         }
 
     specs: List[NodeSpec] = []
+    dense_names: List[str] = []
     prev_name: Optional[str] = None
     if core_dim is not None:
-        if not isinstance(core_dim, int) or core_dim < 1:
+        if isinstance(core_dim, bool) or not isinstance(core_dim, int) or core_dim < 1:
             raise ValueError(f"core_dim must be a positive int, got {core_dim!r}")
-        if core_alpha == "log_spaced":
-            resolved_core_alpha = log_spaced_alphas(core_dim, max_delay=max_delay)
+        if dense_fast_bottom_layers is not None or dense_leaky_top_layers is not None:
+            resolved_core_alpha = None
+        elif core_alpha == "log_spaced":
+            resolved_core_alpha = log_spaced_alphas(core_dim, max_delay=max_delay, alpha_max=alpha_max)
         else:
             resolved_core_alpha = core_alpha
         specs.append(NodeSpec(
@@ -1898,8 +1944,26 @@ def make_tpch_conv_specs(
             alpha=resolved_core_alpha,
         ))
         prev_name = "core"
-    elif core_alpha is not None:
-        raise ValueError("core_alpha requires core_dim to be set")
+        if dense_widths:
+            dense_chain = make_chain(
+                "tpch_hidden",
+                dense_widths,
+                prefix="d",
+                parent=prev_name,
+                td_act_fn=td_act_fn,
+                bu_act_fn=bu_act_fn,
+                bidirectional=bidirectional,
+            )
+            specs.extend(dense_chain.specs)
+            dense_names = list(dense_chain.names)
+            prev_name = dense_chain.last
+    else:
+        if dense_widths:
+            raise ValueError("dense_widths requires core_dim to be set")
+        if dense_leaky_top_layers is not None or dense_fast_bottom_layers is not None:
+            raise ValueError("dense_leaky_top_layers / dense_fast_bottom_layers require core_dim to be set")
+        if core_alpha is not None:
+            raise ValueError("core_alpha requires core_dim to be set")
 
     conv_specs: List[NodeSpec] = []
     for i, lp in enumerate(plan_td):
@@ -1936,18 +2000,52 @@ def make_tpch_conv_specs(
         options=obs_opts,
     )
 
-    all_base = tuple(specs + conv_specs + [obs_spec])
+    all_base: Tuple[NodeSpec, ...] = tuple(specs + conv_specs + [obs_spec])
+    dense_all = [s.name for s in specs]
+    if dense_fast_bottom_layers is not None:
+        all_base = set_hierarchical_log_spaced_alphas(
+            all_base,
+            dense_all,
+            alpha_max=alpha_max,
+            max_delay_top=max_delay,
+            max_delay_bottom=max_delay_bottom,
+            fast_bottom_layers=dense_fast_bottom_layers,
+        )
+    elif dense_leaky_top_layers is not None:
+        if isinstance(dense_leaky_top_layers, bool) or not isinstance(dense_leaky_top_layers, int):
+            raise ValueError(f"dense_leaky_top_layers must be an int, got {dense_leaky_top_layers!r}")
+        if not (0 <= dense_leaky_top_layers <= len(dense_all)):
+            raise ValueError(
+                f"dense_leaky_top_layers must be in [0, {len(dense_all)}], got {dense_leaky_top_layers}"
+            )
+        if dense_leaky_top_layers > 0:
+            all_base = set_log_spaced_alphas(
+                all_base,
+                dense_all[:dense_leaky_top_layers],
+                alpha_max=alpha_max,
+                max_delay=max_delay,
+            )
+
     conv_names = [s.name for s in conv_specs]
-    highway_pool = ([specs[0].name] if specs else []) + conv_names
+    highway_pool = dense_all + conv_names
     skip_kwargs = dict(
         every=skip_every, via=skip_via, bu_via=bu_skip_via,
         mode=skip_mode, bu_mode=bu_skip_mode, aux_wiring=aux_wiring,
         placement=skip_placement, bu_placement=bu_skip_placement,
     )
-    return _apply_features(
+    out = _apply_features(
         all_base, conv_names, highway_pool, obs_spec.name,
         highway_every, highway_offset, skip_span, skip_kwargs,
     )
+    if dense_skip_span is not None:
+        out = add_skips(
+            out,
+            dense_names,
+            span=dense_skip_span,
+            via="aux",
+            placement="inner",
+        )
+    return out
 
 
 def make_tpch_config(*, input_size: int = 0, config_kwargs: Optional[dict] = None, warn_unsynced: bool = True,

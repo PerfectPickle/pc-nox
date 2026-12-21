@@ -571,3 +571,158 @@ def test_conv_builder_defaults_and_dc_stability():
         assert float(conv_spectral_norm(model.nodes[name].op_rec.weight)) <= 0.96
         assert jnp.all(jnp.isfinite(states[name]))
         assert float(jnp.max(jnp.abs(states[name]))) <= 1.05
+
+
+def test_tpch_conv_dense_stack_hierarchical_alphas_and_traces():
+    cfg = make_tpch_conv_config(
+        obs_shape=(1, 16, 16),
+        channels=(6, 4),
+        core_dim=16,
+        dense_widths=(12, 10, 8),
+        dense_fast_bottom_layers=1,
+        max_delay=20.0,
+        max_delay_bottom=4.0,
+        top_spatial=8,
+        config_kwargs={"bidirectional": True},
+    )
+    assert cfg.trace_mode == "accumulate"
+
+    by_name = {s.name: s for s in cfg.node_specs}
+    assert by_name["core"].parents == ()
+    assert by_name["d0"].parents == ("core",)
+    assert by_name["d1"].parents == ("d0",)
+    assert by_name["d2"].parents == ("d1",)
+    assert by_name["c0"].parents == ("d2",)
+    assert by_name["c1"].parents == ("c0",)
+    assert by_name["obs"].parents == ("c1",)
+
+    assert by_name["core"].alpha[0] == pytest.approx(1.0 / 20.0)
+    assert by_name["core"].alpha[-1] == pytest.approx(1.0)
+    assert by_name["d0"].alpha[0] == pytest.approx((1.0 / 20.0 * 1.0 / 4.0) ** 0.5)
+    assert by_name["d0"].alpha[-1] == pytest.approx(1.0)
+    assert by_name["d1"].alpha[0] == pytest.approx(1.0 / 4.0)
+    assert by_name["d1"].alpha[-1] == pytest.approx(1.0)
+    assert by_name["d2"].alpha is None
+    assert by_name["c0"].alpha is None
+    assert by_name["c1"].alpha is None
+
+    model = GraphModel(cfg, key=KEY)
+    elig = model.zero_eligibility_state()
+    assert set(elig.keys()) == {"core", "d0", "d1"}
+
+    p_opt = optax.adam(1e-3)
+    a_opt = optax.adam(1e-2)
+    opt_state = p_opt.init(eqx.filter(model, eqx.is_array))
+    step = make_train_step_traced(p_opt, a_opt, n_infer_steps=4)
+
+    states = zero_states(model, batch_size=1)
+    elig_b = zero_eligibility(model, batch_size=1)
+    for t in range(2):
+        obs = {"obs": jr.normal(jr.fold_in(KEY, t), (1, 1, 16, 16))}
+        model, opt_state, elig_b, states, y_hat, *_ = step(
+            model, opt_state, elig_b, obs, states_prev=states
+        )
+        assert y_hat["obs"].shape == (1, 1, 16, 16)
+        assert jnp.all(jnp.isfinite(y_hat["obs"]))
+    for name in ("core", "d0", "d1"):
+        assert float(jnp.max(jnp.abs(elig_b[name]["op_rec.weight"]))) > 0.0
+
+
+def test_tpch_conv_dense_stack_leaky_top_and_inner_skips():
+    specs = make_tpch_conv_specs(
+        obs_shape=(1, 16, 16),
+        channels=(6, 4, 4),
+        core_dim=12,
+        dense_widths=(12, 12, 12),
+        dense_leaky_top_layers=2,
+        max_delay=10.0,
+        alpha_max=0.9,
+        dense_skip_span=2,
+        skip_span=2,
+        top_spatial=8,
+        highway_every=2,
+    )
+    by_name = {s.name: s for s in specs}
+    assert by_name["core"].alpha[0] == pytest.approx(0.1)
+    assert by_name["core"].alpha[-1] == pytest.approx(0.9)
+    assert by_name["d0"].alpha[0] == pytest.approx(0.1)
+    assert by_name["d0"].alpha[-1] == pytest.approx(0.9)
+    assert by_name["d1"].alpha is None
+    assert by_name["d2"].alpha is None
+    # Inner aux skip on dense chain: d0 -> d2_aux1 -> d2 (regular parent)
+    assert "d2_aux1" in by_name
+    assert by_name["d2_aux1"].skip_parents == ("d0",)
+    assert "d2_aux1" in by_name["d2"].parents
+    # Outer aux skip on conv chain: c0 -> c2_aux1 -> c2 (skip_parents)
+    assert "c2_aux1" in by_name
+    assert by_name["c2_aux1"].skip_parents == ("c0",)
+    assert "c2_aux1" in by_name["c2"].skip_parents
+    # Highways count across core, d0..d2, c0..c2
+    assert "obs" in by_name["core"].highway_from_td
+    assert "obs" in by_name["d1"].highway_from_td
+    assert "obs" in by_name["c0"].highway_from_td
+    assert "obs" in by_name["c2"].highway_from_td
+
+
+def test_tpch_conv_dense_stack_validation_errors():
+    with pytest.raises(ValueError, match="dense_widths requires core_dim"):
+        make_tpch_conv_specs(obs_shape=(1, 8, 8), channels=(4,), core_dim=None, dense_widths=(8,))
+    with pytest.raises(ValueError, match="positive ints"):
+        make_tpch_conv_specs(obs_shape=(1, 8, 8), channels=(4,), core_dim=8, dense_widths=(0,))
+    with pytest.raises(ValueError, match="cannot combine"):
+        make_tpch_conv_specs(
+            obs_shape=(1, 8, 8),
+            channels=(4,),
+            core_dim=8,
+            dense_widths=(8,),
+            dense_leaky_top_layers=1,
+            dense_fast_bottom_layers=0,
+        )
+    with pytest.raises(ValueError, match="core_alpha must be None or 'log_spaced'"):
+        make_tpch_conv_specs(
+            obs_shape=(1, 8, 8),
+            channels=(4,),
+            core_dim=8,
+            core_alpha=0.5,
+            dense_widths=(8,),
+            dense_fast_bottom_layers=0,
+        )
+    with pytest.raises(ValueError, match="dense_skip_span requires dense_widths"):
+        make_tpch_conv_specs(obs_shape=(1, 8, 8), channels=(4,), core_dim=8, dense_skip_span=2)
+
+
+def test_build_conv_temporal_system_with_dense_stack():
+    from pc_nox.memory import build_conv_temporal_system
+
+    system = build_conv_temporal_system(
+        obs_shape=(1, 16, 16),
+        channels=(6, 4),
+        core_dim=12,
+        dense_widths=(10, 8),
+        dense_fast_bottom_layers=0,
+        max_delay=20.0,
+        max_delay_bottom=4.0,
+        top_spatial=8,
+        enable_dpc_modulator=True,
+        enable_titans_hope=True,
+        enable_wmcahn=True,
+        param_optim=optax.adamw(1e-3),
+        n_infer_steps=5,
+        key=KEY,
+    )
+    pyramid_names = [p["name"] for p in system.metadata["model_defaults"]["conv_pyramid"]]
+    assert pyramid_names == ["core", "d0", "d1", "c0", "c1", "obs"]
+    assert set(system.hier_state.eligibility.keys()) == {"core", "d0", "d1"}
+    assert system.metadata["model_defaults"]["dense_widths"] == [10, 8]
+    assert system.metadata["model_defaults"]["dense_fast_bottom_layers"] == 0
+    assert system.metadata["model_defaults"]["max_delay_bottom"] == 4.0
+
+    opt_state = optax.adamw(1e-3).init(eqx.filter(system.model, eqx.is_array))
+    model, hier = system.model, system.hier_state
+    for t in range(2):
+        obs = {"obs": jr.normal(jr.fold_in(KEY, t), (1, 16, 16))}
+        model, opt_state, hier, info = system.step_fn(
+            model, hier, obs, param_opt_state=opt_state, key=jr.fold_in(KEY, 100 + t)
+        )
+        assert jnp.isfinite(info["combined_mse"])
+        assert jnp.isfinite(info["energy_after"])

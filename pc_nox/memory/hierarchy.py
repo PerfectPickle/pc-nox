@@ -632,7 +632,13 @@ def make_recommended_conv_temporal_model(
     channels: Sequence[int] = (32, 24, 16, 16),
     core_dim: Optional[int] = 64,
     core_alpha: Optional[Union[float, Sequence[float], str]] = "log_spaced",
+    dense_widths: Sequence[int] = (),
+    dense_leaky_top_layers: Optional[int] = None,
+    dense_fast_bottom_layers: Optional[int] = None,
     max_delay: float = 30.0,
+    max_delay_bottom: Optional[float] = None,
+    alpha_max: float = 1.0,
+    dense_skip_span: Optional[int] = None,
     kernel_size: Union[int, Sequence[int]] = 3,
     rec_kernel_size: Union[int, Sequence[int]] = 3,
     top_spatial: int = 4,
@@ -668,7 +674,7 @@ def make_recommended_conv_temporal_model(
     key: PRNGKeyArray = jr.PRNGKey(0),
 ):
     """Construct the recommended convolutional Tier-1 temporal backbone:
-    `[core (tpch_control, leaky tPC-E) ->] c0..c{L-1} (tpch_conv) -> obs (pcn_conv)`
+    `[core (tpch_control, leaky tPC-E) -> [d0..d{K-1} (tpch_hidden) ->]] c0..c{L-1} (tpch_conv) -> obs (pcn_conv)`
     with automatic stride/output_padding calculation, optional channel-wise FiLM
     Orthogonal `DpcModulatorNode` on the conv layers, skips, HEP, bidirectionality,
     and spectral norm clipping (`weight_norm="spectral_clip"` by default)."""
@@ -681,7 +687,13 @@ def make_recommended_conv_temporal_model(
         channels=channels,
         core_dim=core_dim,
         core_alpha=core_alpha,
+        dense_widths=dense_widths,
+        dense_leaky_top_layers=dense_leaky_top_layers,
+        dense_fast_bottom_layers=dense_fast_bottom_layers,
         max_delay=max_delay,
+        max_delay_bottom=max_delay_bottom,
+        alpha_max=alpha_max,
+        dense_skip_span=dense_skip_span,
         kernel_size=kernel_size,
         rec_kernel_size=rec_kernel_size,
         top_spatial=top_spatial,
@@ -754,14 +766,20 @@ def make_recommended_conv_temporal_model(
     conv_pyramid = [
         {"name": s.name, "kind": s.kind, "shape": list(s.shape)}
         for s in cfg.node_specs
-        if s.kind in ("tpch_control", "tpch_conv", "pcn_conv") and s.name != "prec_mod"
+        if s.kind in ("tpch_control", "tpch_hidden", "tpch_conv", "pcn_conv") and s.name != "prec_mod"
     ]
     meta = {
         "obs_shape": list(obs_shape),
         "channels": [int(c) for c in channels],
         "core_dim": int(core_dim) if core_dim is not None else None,
         "core_alpha": "log_spaced" if core_alpha == "log_spaced" else core_alpha,
+        "dense_widths": [int(w) for w in dense_widths],
+        "dense_leaky_top_layers": dense_leaky_top_layers,
+        "dense_fast_bottom_layers": dense_fast_bottom_layers,
         "max_delay": float(max_delay),
+        "max_delay_bottom": float(max_delay_bottom) if max_delay_bottom is not None else None,
+        "alpha_max": float(alpha_max),
+        "dense_skip_span": dense_skip_span,
         "top_spatial": int(top_spatial),
         "strides": [int(s) for s in strides] if strides is not None else "auto",
         "rec_kernel_size": rec_kernel_size,
@@ -798,7 +816,13 @@ def build_conv_temporal_system(
     channels: Sequence[int] = (32, 24, 16, 16),
     core_dim: Optional[int] = 64,
     core_alpha: Optional[Union[float, Sequence[float], str]] = "log_spaced",
+    dense_widths: Sequence[int] = (),
+    dense_leaky_top_layers: Optional[int] = None,
+    dense_fast_bottom_layers: Optional[int] = None,
     max_delay: float = 30.0,
+    max_delay_bottom: Optional[float] = None,
+    alpha_max: float = 1.0,
+    dense_skip_span: Optional[int] = None,
     kernel_size: Union[int, Sequence[int]] = 3,
     rec_kernel_size: Union[int, Sequence[int]] = 3,
     top_spatial: int = 4,
@@ -850,7 +874,13 @@ def build_conv_temporal_system(
         channels=channels,
         core_dim=core_dim,
         core_alpha=core_alpha,
+        dense_widths=dense_widths,
+        dense_leaky_top_layers=dense_leaky_top_layers,
+        dense_fast_bottom_layers=dense_fast_bottom_layers,
         max_delay=max_delay,
+        max_delay_bottom=max_delay_bottom,
+        alpha_max=alpha_max,
+        dense_skip_span=dense_skip_span,
         kernel_size=kernel_size,
         rec_kernel_size=rec_kernel_size,
         top_spatial=top_spatial,

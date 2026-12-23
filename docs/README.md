@@ -25,3 +25,4 @@
   - [Heteroscedastic & Attentional Precision (Pillar 1)](experimental_fusions/heteroscedastic_attentional_precision.md)
   - [Decoupled Bayesian Epistemic Heads (Pillar 2)](experimental_fusions/bayesian_epistemic_heads.md)
   - [Post-Settle Laplace State Uncertainty & Multi-Particle EFE Rollouts (Pillar 3)](experimental_fusions/laplace_and_efe_rollouts.md)
+  - [Explicit Multi-Horizon Prediction, Discrete Action / EFE Control & 3-Tier Memory Calibration](experimental_fusions/action_and_multihorizon.md)

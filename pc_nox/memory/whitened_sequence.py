@@ -79,7 +79,7 @@ class WhitenedSequenceMemoryConfig:
     cov_ewma_decay: float = 0.0            # 0.0 = exact cumulative; >0 = EWMA forgetting
     recall_mode: str = "softmax"           # "softmax" | "top1" | "sample" | "branch_aware"
     branch_entropy_threshold: float = 0.5  # nats above which "branch_aware" avoids blurry averaging
-    similarity_threshold: float = 0.70     # minimum top similarity for a confident hit
+    similarity_threshold: Optional[float] = 0.70  # None -> auto-derived from key_dim via auto_similarity_threshold
     dedup_threshold: float = 0.985         # reinforce in-place if key similarity >= this
     ttl_base: float = 50.0
     ttl_surprise_scale: float = 100.0
@@ -156,21 +156,36 @@ def auto_whiten_rank(dim: int) -> int:
     return min(int(dim), max(8, min(32, int(dim) // 16)))
 
 
+def auto_similarity_threshold(key_dim: int) -> float:
+    """Dimension-aware whitened-cosine recall threshold.
+
+    In whitened $\\mathbb{R}^{D_k}$, unrelated unit vectors have cosine std
+    $\\sigma = 1/\\sqrt{D_k}$. Scaling $\\tau(D_k) = \\operatorname{clip}(0.68 + 0.9/\\sqrt{D_k},\\; 0.72,\\; 0.88)$
+    prevents false-positive collisions in small latent spaces while remaining
+    sensitive in high-dimensional latents.
+    """
+    import math
+    d = max(int(key_dim), 1)
+    return float(min(0.88, max(0.72, 0.68 + 0.9 / math.sqrt(d))))
+
+
 def resolve_wmcahn_config(
     dim: int,
     config: WhitenedSequenceMemoryConfig = WhitenedSequenceMemoryConfig(),
     *,
     low_rank_threshold: int = 256,
 ) -> WhitenedSequenceMemoryConfig:
-    """Resolve `"auto"` `whiten_mode` and `None` `whiten_rank` from latent dimension `dim`."""
+    """Resolve `"auto"` `whiten_mode`, `None` `whiten_rank`, and `None` `similarity_threshold`
+    from packed key dimension `dim`."""
     from dataclasses import replace
     mode = config.whiten_mode
     if mode == "auto":
         mode = "low_rank_diag" if dim > low_rank_threshold else "sherman_morrison"
     rank = auto_whiten_rank(dim) if config.whiten_rank is None else min(int(config.whiten_rank), dim)
-    if mode == config.whiten_mode and rank == config.whiten_rank:
+    sim_th = auto_similarity_threshold(dim) if config.similarity_threshold is None else float(config.similarity_threshold)
+    if mode == config.whiten_mode and rank == config.whiten_rank and sim_th == config.similarity_threshold:
         return config
-    return replace(config, whiten_mode=mode, whiten_rank=rank)
+    return replace(config, whiten_mode=mode, whiten_rank=rank, similarity_threshold=sim_th)
 
 
 def init_whitened_sequence_memory(
@@ -468,7 +483,8 @@ def query_whitened_sequence_memory(
     masked_sims = jnp.where(mem.valid, sims, -1e9)
     top_idx = jnp.argmax(masked_sims).astype(jnp.int32)
     confidence = jnp.where(has_any, masked_sims[top_idx], jnp.asarray(-1.0, dtype=sims.dtype))
-    hit = has_any & (confidence >= config.similarity_threshold)
+    sim_th = auto_similarity_threshold(mem.keys.shape[1]) if config.similarity_threshold is None else float(config.similarity_threshold)
+    hit = has_any & (confidence >= sim_th)
 
     logits = jnp.where(mem.valid, config.beta * sims, -1e9)
     attn = jnp.where(has_any, jax.nn.softmax(logits), jnp.zeros_like(sims))
@@ -531,7 +547,8 @@ def query_top_k_branches(
     top_valid = mem.valid[top_idx]
     top_logits = jnp.where(top_valid, config.beta * top_sims, -1e9)
     branch_probs = jnp.where(jnp.any(top_valid), jax.nn.softmax(top_logits), jnp.zeros((k_eff,), dtype=sims.dtype))
-    hit = has_any & (top_sims[0] >= config.similarity_threshold)
+    sim_th = auto_similarity_threshold(mem.keys.shape[1]) if config.similarity_threshold is None else float(config.similarity_threshold)
+    hit = has_any & (top_sims[0] >= sim_th)
     return BranchRecallResult(
         values=top_vals,
         probs=branch_probs,

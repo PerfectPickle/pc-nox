@@ -47,7 +47,7 @@ from __future__ import annotations
 import itertools
 import math
 from dataclasses import dataclass
-from typing import Any, Callable, Dict, Mapping, NamedTuple, Optional, Sequence, Tuple, Union
+from typing import Any, Callable, Dict, Mapping, NamedTuple, Optional, Sequence, Tuple, Union, Union
 
 import equinox as eqx
 import jax
@@ -64,6 +64,7 @@ from .bayesian_heads import (
     predict_bayesian_linear_head,
     update_bayesian_linear_head,
 )
+from .multihorizon import auto_bayesian_head_config, auto_rf_dim
 from .model import AttentionGains, GraphModel, States
 from .uncertainty import (
     EFEBreakdown,
@@ -464,39 +465,43 @@ def init_bayesian_action_horizon_bank(
     source_nodes: Sequence[str],
     num_actions: int,
     horizons: Sequence[int],
-    out_dim: int,
+    out_dim: int = 1,
     *,
-    rf_dim: Optional[int] = None,
+    rf_dim: Union[int, str, None] = None,
     key: PRNGKeyArray = jr.PRNGKey(0),
-    head_config: BayesianHeadConfig = BayesianHeadConfig(
-        cov_mode="auto", prior_precision=1.0, alpha0=2.0, beta0=0.5, forgetting=0.995
-    ),
+    head_config: Optional[BayesianHeadConfig] = None,
     dtype=jnp.float32,
 ) -> BayesianActionHorizonBank:
     """Initialise a `(num_actions, len(horizons))` conjugate Bayesian predictor bank.
 
-    When `rf_dim` is set (e.g. `128`), precedes the conjugate Bayesian heads with a
-    fixed nonlinear random-feature basis $\\phi(z) = \\tanh(W_{\\text{rf}} z + b_{\\text{rf}})$,
-    unlocking nonlinear spatial/visual policies (e.g. `CarRacing-v3`) with zero
-    representation drift and exact continual-learning covariance protection.
+    Args:
+        rf_dim: Optional fixed nonlinear random-feature dimension
+            $\\phi(z) = \\tanh(W_{\\text{rf}} z + b_{\\text{rf}})$:
+            - `None` (default): linear Bayesian readout over `source_nodes`.
+            - `"auto"`: derives `rf_dim = auto_rf_dim(z_dim)` (`clamp(2*z_dim, 64, 256)`).
+            - `int`: explicit random-feature dimension.
+        head_config: Optional `BayesianHeadConfig`. When `None`, auto-selects
+            `sherman_morrison` (`<= 256` features) or `low_rank_diag` (`> 256`).
     """
     cfg = getattr(model_or_config, "config", model_or_config)
     nodes = tuple(source_nodes)
     hs = tuple(sorted(set(int(h) for h in horizons)))
     z_dim = sum(int(math.prod(cfg.spec(n).shape)) for n in nodes)
     if rf_dim is not None:
-        if rf_dim < 1:
+        resolved_rf = auto_rf_dim(z_dim) if rf_dim == "auto" else int(rf_dim)
+        if resolved_rf < 1:
             raise ValueError(f"rf_dim must be >= 1, got {rf_dim}")
         kw, kb = jr.split(key)
-        rf_w = jr.normal(kw, (int(rf_dim), z_dim), dtype=dtype) / math.sqrt(z_dim)
-        rf_b = jr.uniform(kb, (int(rf_dim),), minval=-0.5, maxval=0.5, dtype=dtype)
-        in_dim = int(rf_dim)
+        rf_w = jr.normal(kw, (resolved_rf, z_dim), dtype=dtype) / math.sqrt(z_dim)
+        rf_b = jr.uniform(kb, (resolved_rf,), minval=-0.5, maxval=0.5, dtype=dtype)
+        in_dim = resolved_rf
     else:
         rf_w = None
         rf_b = None
         in_dim = z_dim
 
-    single_state, resolved_cfg = init_bayesian_linear_head(in_dim, out_dim, head_config, dtype=dtype)
+    eff_cfg = auto_bayesian_head_config(in_dim) if head_config is None else head_config
+    single_state, resolved_cfg = init_bayesian_linear_head(in_dim, out_dim, eff_cfg, dtype=dtype)
     batched = jax.tree_util.tree_map(
         lambda a: jnp.broadcast_to(a[None, None, ...], (int(num_actions), len(hs)) + a.shape).copy(),
         single_state,
@@ -609,6 +614,38 @@ def score_actions_from_bank(
 # --------------------------------------------------------------------------- #
 # 5. Live Decomposed VFE Helper (Exteroceptive vs. Interoceptive)
 # --------------------------------------------------------------------------- #
+
+def recommended_vfe_weights(
+    obs_shape_or_model,
+    intero_dim: int = 0,
+    *,
+    obs_node: str = "obs",
+    visual_dim_threshold: int = 64,
+) -> Tuple[float, float]:
+    """Return `(w_extero, w_intero)` avoiding the high-dimensional Visual Dark Room trap.
+
+    - High-dimensional / visual observations (`obs_dim >= 64`) with interoception:
+      returns `(0.0, 1.0)` (pure homeostatic/interoceptive VFE, preventing agents
+      from stopping on static low-entropy pixels to minimise optical-flow VFE).
+    - Low-dimensional kinematics (`obs_dim < 64`) with interoception:
+      returns `(0.02 / max(obs_dim, 1), 1.0)` (gentle stability bonus + homeostatic VFE).
+    - No interoception (`intero_dim == 0`): returns `(1.0, 0.0)`.
+    """
+    if hasattr(obs_shape_or_model, "config"):
+        obs_dim = int(math.prod(obs_shape_or_model.config.spec(obs_node).shape))
+    elif hasattr(obs_shape_or_model, "spec"):
+        obs_dim = int(math.prod(obs_shape_or_model.spec(obs_node).shape))
+    elif isinstance(obs_shape_or_model, int):
+        obs_dim = int(obs_shape_or_model)
+    else:
+        obs_dim = int(math.prod(obs_shape_or_model))
+
+    if int(intero_dim) <= 0:
+        return (1.0, 0.0)
+    if obs_dim >= int(visual_dim_threshold):
+        return (0.0, 1.0)
+    return (0.02 / max(obs_dim, 1), 1.0)
+
 
 def compute_decomposed_vfe(
     model: GraphModel,

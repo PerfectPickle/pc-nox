@@ -748,33 +748,113 @@ class BayesianRandomFeatureHorizonHead(eqx.Module):
     head_config: BayesianHeadConfig = eqx.field(static=True)
 
 
+def auto_rf_dim(in_dim: int, *, min_dim: int = 64, max_dim: int = 256) -> int:
+    """Derive fixed nonlinear random-feature dimension from input feature size.
+
+    Expands compact latent vectors (`2x`, floor 64) for expressive nonlinear
+    readouts while capping at 256 so exact Sherman–Morrison RLS stays sub-millisecond.
+    """
+    return int(min(max_dim, max(min_dim, 2 * int(in_dim))))
+
+
+def auto_bayesian_head_config(
+    feat_dim: int,
+    *,
+    prior_precision: float = 2.0,
+    forgetting: float = 0.998,
+    sherman_morrison_limit: int = 256,
+) -> BayesianHeadConfig:
+    """Choose exact `sherman_morrison` vs `low_rank_diag` Bayesian RLS from `feat_dim`."""
+    d = int(feat_dim)
+    if d <= int(sherman_morrison_limit):
+        return BayesianHeadConfig(
+            cov_mode="sherman_morrison", prior_precision=float(prior_precision), forgetting=float(forgetting),
+        )
+    rank = min(d, max(8, min(32, d // 16)))
+    return BayesianHeadConfig(
+        cov_mode="low_rank_diag", rank=rank, prior_precision=float(prior_precision), forgetting=float(forgetting),
+    )
+
+
+def log_spaced_horizons(max_horizon: int, n_horizons: int = 4) -> Tuple[int, ...]:
+    """Generate clean deduplicated log-spaced integer forecast horizons in `[1, max_horizon]`."""
+    h_max = max(int(max_horizon), 1)
+    if h_max == 1 or int(n_horizons) <= 1:
+        return (h_max,)
+    raw = [
+        int(round(math.exp(math.log(h_max) * i / (int(n_horizons) - 1))))
+        for i in range(int(n_horizons))
+    ]
+    raw[0] = 1
+    raw[-1] = h_max
+    return tuple(sorted(set(max(1, h) for h in raw)))
+
+
+def auto_depth_horizon_map(
+    model_or_config,
+    horizons: Sequence[int],
+) -> Dict[int, Tuple[str, ...]]:
+    """Match log-spaced forecast horizons to temporal hierarchy depth.
+
+    Shorter horizons attach to faster lower hidden/conv layers; longer horizons
+    attach to slower upper / leaky layers (including `core`).
+    """
+    cfg = getattr(model_or_config, "config", model_or_config)
+    latent = [
+        s.name for s in cfg.node_specs
+        if (not s.clamped) and s.kind in ("tpch_control", "tpch_hidden", "tpch_conv")
+    ]
+    if not latent:
+        latent = [s.name for s in cfg.node_specs if (not s.clamped) and s.kind != "dpc_modulator"]
+    hs = tuple(sorted(set(int(h) for h in horizons)))
+    if not latent:
+        return {h: () for h in hs}
+    # Order from fastest (bottom, closest to obs) to slowest (top, `core`)
+    fast_to_slow = list(reversed(latent))
+    n_layers = len(fast_to_slow)
+    out: Dict[int, Tuple[str, ...]] = {}
+    for idx, h in enumerate(hs):
+        frac = idx / max(len(hs) - 1, 1)
+        layer_idx = min(n_layers - 1, int(round(frac * (n_layers - 1))))
+        if layer_idx < n_layers - 1 and frac > 0.5:
+            out[h] = (fast_to_slow[layer_idx], fast_to_slow[-1])
+        else:
+            out[h] = (fast_to_slow[layer_idx],)
+    return out
+
+
 def init_bayesian_rf_horizon_head(
     model_or_config,
     source_nodes: Sequence[str],
     target_shape: Tuple[int, ...],
     max_horizon: int,
     *,
-    rf_dim: int = 128,
+    rf_dim: Optional[int] = None,
     action_dim: int = 0,
     n_freqs: int = 4,
-    head_config: BayesianHeadConfig = BayesianHeadConfig(
-        cov_mode="sherman_morrison", prior_precision=2.0, forgetting=0.998
-    ),
+    head_config: Optional[BayesianHeadConfig] = None,
     key: PRNGKeyArray = jr.PRNGKey(0),
     dtype=jnp.float32,
 ) -> BayesianRandomFeatureHorizonHead:
-    """Initialise a `BayesianRandomFeatureHorizonHead`."""
+    """Initialise a `BayesianRandomFeatureHorizonHead`.
+
+    When `rf_dim=None` (default), derives `rf_dim = auto_rf_dim(in_dim)`.
+    When `head_config=None` (default), selects `sherman_morrison` vs
+    `low_rank_diag` automatically via `auto_bayesian_head_config(rf_dim)`.
+    """
     cfg = getattr(model_or_config, "config", model_or_config)
     nodes = tuple(source_nodes)
     t_shape = (target_shape,) if isinstance(target_shape, int) else tuple(target_shape)
     out_dim = int(math.prod(t_shape))
     z_dim = sum(int(math.prod(cfg.spec(n).shape)) for n in nodes)
     in_dim = z_dim + log_dt_embed_dim(n_freqs) + int(action_dim)
+    eff_rf_dim = auto_rf_dim(in_dim) if rf_dim is None else int(rf_dim)
+    eff_cfg = auto_bayesian_head_config(eff_rf_dim) if head_config is None else head_config
 
     kw, kb = jr.split(key)
-    w_rf = jr.normal(kw, (int(rf_dim), in_dim), dtype=dtype) / math.sqrt(in_dim)
-    b_rf = jr.uniform(kb, (int(rf_dim),), minval=-0.5, maxval=0.5, dtype=dtype)
-    b_state, resolved_cfg = init_bayesian_linear_head(int(rf_dim), out_dim, head_config, dtype=dtype)
+    w_rf = jr.normal(kw, (eff_rf_dim, in_dim), dtype=dtype) / math.sqrt(in_dim)
+    b_rf = jr.uniform(kb, (eff_rf_dim,), minval=-0.5, maxval=0.5, dtype=dtype)
+    b_state, resolved_cfg = init_bayesian_linear_head(eff_rf_dim, out_dim, eff_cfg, dtype=dtype)
     return BayesianRandomFeatureHorizonHead(
         rf_weight=w_rf,
         rf_bias=b_rf,
@@ -783,7 +863,7 @@ def init_bayesian_rf_horizon_head(
         target_shape=t_shape,
         max_horizon=int(max_horizon),
         action_dim=int(action_dim),
-        rf_dim=int(rf_dim),
+        rf_dim=eff_rf_dim,
         n_freqs=int(n_freqs),
         head_config=resolved_cfg,
     )

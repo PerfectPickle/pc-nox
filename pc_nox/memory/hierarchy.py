@@ -37,6 +37,7 @@ Shape-Aware Automatic Defaults (when left as `None` / `"auto"`):
 """
 
 import json
+import math
 from collections import deque
 from dataclasses import asdict, dataclass, replace
 from math import prod
@@ -93,7 +94,74 @@ from pc_nox.utils.node_specs import (
     make_config,
     make_tpch_conv_specs,
     make_tpch_specs,
+    replace_specs,
 )
+
+
+# --------------------------------------------------------------------------- #
+# Analytically Derived Plug-'n-Play Calibration Rules (Zero JIT Cost)
+# --------------------------------------------------------------------------- #
+
+def auto_obs_precision(
+    obs_dim: int,
+    parent_dim: int,
+    *,
+    base_td_precision: float = 1.0,
+    max_precision: float = 12.0,
+) -> float:
+    """Dimensional stiffness balance between sensory `obs` likelihood and parent latent prior.
+
+    When $D_{\\text{obs}} \\ll D_{\\text{parent}}$ (e.g. 4-D CartPole kinematics under a 32-D
+    hidden layer), unit precision shrinks observations toward the latent prior by
+    $D_{\\text{parent}} / D_{\\text{obs}}$. Scaling $\\pi_{\\text{obs}} = \\pi_0 \\cdot
+    \\operatorname{clip}(D_{\\text{parent}} / D_{\\text{obs}}, 1, 12)$ balances total Fisher
+    stiffness while leaving high-dimensional/visual sensors untouched ($1.0\\times$).
+    """
+    ratio = float(max(int(parent_dim), 1)) / float(max(int(obs_dim), 1))
+    return float(base_td_precision) * float(min(max_precision, max(1.0, ratio)))
+
+
+def auto_intero_precision(
+    intero_dim: int,
+    obs_dim: int,
+    obs_precision: float,
+    parent_dim: int,
+) -> float:
+    """Calibrate low-dimensional interoceptive tail precision against parent & exteroceptive stiffness.
+
+    Prevents a 1–3-D interoceptive signal from being drowned out by high-dimensional
+    exteroceptive sensors (e.g. 2,352 visual pixels) without overpowering low-D kinematics.
+    """
+    d_i = float(max(int(intero_dim), 1))
+    raw = (0.25 * float(max(int(parent_dim), 1)) + 0.02 * float(obs_precision) * float(max(int(obs_dim), 1))) / d_i
+    return float(min(30.0, max(2.0, raw)))
+
+
+def auto_memory_prior_precision(
+    obs_dim: int,
+    obs_precision: float,
+    mem_dim: int,
+    *,
+    target_ratio: float = 1.0,
+    min_precision: float = 0.2,
+    max_precision: float = 2.0,
+) -> float:
+    """Cap external Tier-2/Tier-3 memory prior stiffness relative to live sensory stiffness.
+
+    Ensures $\\pi_{\\text{mem}} D_{\\text{mem}} \\lesssim \\text{target\\_ratio} \\cdot
+    \\pi_{\\text{obs}} D_{\\text{obs}}$ so memory assists settling without blinding low-D
+    kinematic observations.
+    """
+    raw = float(target_ratio) * (float(obs_precision) * float(max(int(obs_dim), 1))) / float(max(int(mem_dim), 1))
+    return float(min(max_precision, max(min_precision, raw)))
+
+
+def auto_action_key_scale(latent_dim: int, action_dim: int) -> float:
+    """Match action-suffix norm to latent state norm during early whitener warmup."""
+    if int(action_dim) <= 0:
+        return 1.0
+    raw = 0.35 * math.sqrt(float(max(int(latent_dim), 1)) / float(max(int(action_dim), 1)))
+    return float(min(2.5, max(0.5, raw)))
 
 
 @dataclass(frozen=True)
@@ -111,7 +179,7 @@ class MemoryHierarchyConfig:
         whiten_ridge=1e-2,
         recall_mode="branch_aware",
         branch_entropy_threshold=0.5,
-        similarity_threshold=0.75,
+        similarity_threshold=None,
         dedup_threshold=0.97,
         min_write_surprise=0.05,
         surprise_gated_writes=False,
@@ -125,13 +193,16 @@ class MemoryHierarchyConfig:
     )
     cache_obs_anchors: bool = True
     auto_low_rank_dim_threshold: int = 256
+    auto_calibrate_memory_priors: bool = True
+    adaptive_tier3_trust: bool = True
+    tier3_override_similarity: float = 0.92
     tier_ewma_decay: float = 0.1
     surprise_z_threshold: float = 1.5
     surprise_z_temp: float = 0.5
     surprise_warmup_steps: int = 5
     surprise_ewma_decay: float = 0.05
     action_key_conditioning: bool = True
-    action_key_scale: float = 1.0
+    action_key_scale: Optional[float] = None
     intero_node: Optional[str] = None
     intero_surprise_weight: float = 1.0
 
@@ -147,6 +218,9 @@ class MemoryHierarchyState(eqx.Module):
     has_prev: Array
     tier1_err_ewma: Array
     tier2_err_ewma: Array
+    tier3_hit_err_ewma: Array
+    tier1_on_t3_err_ewma: Array
+    tier3_hit_count: Array
     steps: Array
 
 
@@ -323,9 +397,10 @@ def make_recommended_temporal_model(
     dynamics_mode: str = "adaptive",
     action_dim: int = 0,
     intero_dim: int = 0,
-    intero_precision: float = 5.0,
+    intero_precision: Optional[float] = None,
     bidirectional: Optional[bool] = None,
     td_precision: float = 1.0,
+    obs_td_precision: Optional[float] = None,
     bu_precision: float = 0.001,
     skip_span: Optional[int] = None,
     highway_every: Optional[int] = None,
@@ -403,11 +478,28 @@ def make_recommended_temporal_model(
                 dynamics_mode="static",
                 use_control_input=True,
             )
+    obs_spec = next(s for s in specs if s.name == "obs")
+    obs_parent_dim = sum(prod(s.shape) for s in specs if s.name in obs_spec.parents)
+    resolved_obs_prec = (
+        auto_obs_precision(obs_dim, obs_parent_dim, base_td_precision=td_precision)
+        if obs_td_precision is None
+        else float(obs_td_precision)
+    )
+    if resolved_obs_prec != td_precision:
+        specs = replace_specs(specs, "obs", td_precision=resolved_obs_prec)
+
+    resolved_intero_prec: Optional[float] = None
     if intero_dim > 0:
         hidden_all = tuple(s.name for s in specs if s.kind == "tpch_hidden")
         intero_parents = (hidden_all[-1], "core") if hidden_all else ("core",)
+        intero_parent_dim = sum(prod(s.shape) for s in specs if s.name in intero_parents)
+        resolved_intero_prec = (
+            auto_intero_precision(intero_dim, obs_dim, resolved_obs_prec, intero_parent_dim)
+            if intero_precision is None
+            else float(intero_precision)
+        )
         specs = tuple(specs) + (
-            NodeSpec("intero", "tpch_obs", int(intero_dim), parents=intero_parents, clamped=True, td_precision=float(intero_precision)),
+            NodeSpec("intero", "tpch_obs", int(intero_dim), parents=intero_parents, clamped=True, td_precision=resolved_intero_prec),
         )
     if enable_precision_modulator:
         prec_opts = {"dynamics_mode": "sticky"} if precision_mod_kind == "dpc_modulator" else {}
@@ -472,6 +564,9 @@ def make_recommended_temporal_model(
         "precision_targets": list(precision_targets) if enable_precision_modulator else [],
         "precision_granularity": precision_granularity if enable_precision_modulator else None,
         "action_dim": int(action_dim),
+        "obs_td_precision": float(resolved_obs_prec),
+        "intero_dim": int(intero_dim),
+        "intero_precision": resolved_intero_prec,
         "bidirectional": bool(bidirectional) if bidirectional is not None else False,
         "skip_span": skip_span,
         "highway_every": highway_every,
@@ -507,7 +602,24 @@ def init_memory_hierarchy(
     )
     if key_dim > config.auto_low_rank_dim_threshold and wm_cfg.whiten_mode == "sherman_morrison":
         wm_cfg = replace(wm_cfg, whiten_mode="low_rank_diag")
-    resolved_cfg = replace(config, titans_config=titans_cfg, wmcahn_config=wm_cfg)
+    if config.auto_calibrate_memory_priors:
+        obs_prec = float(model.config.get(model.config.spec(obs_node), "td_precision"))
+        prior_cap = auto_memory_prior_precision(obs_dim, obs_prec, dim)
+        if wm_cfg.prior_precision > prior_cap:
+            wm_cfg = replace(wm_cfg, prior_precision=prior_cap)
+        if titans_cfg.prior_precision > prior_cap:
+            titans_cfg = replace(titans_cfg, prior_precision=prior_cap)
+    resolved_act_scale = (
+        auto_action_key_scale(dim, ctrl_dim)
+        if config.action_key_scale is None
+        else float(config.action_key_scale)
+    )
+    resolved_cfg = replace(
+        config,
+        titans_config=titans_cfg,
+        wmcahn_config=wm_cfg,
+        action_key_scale=resolved_act_scale,
+    )
 
     titans_state = init_titans_hope_memory(dim, resolved_cfg.titans_config, key_dim=key_dim, key=key)
     wmcahn_state = init_whitened_sequence_memory(
@@ -530,6 +642,9 @@ def init_memory_hierarchy(
         has_prev=jnp.asarray(False),
         tier1_err_ewma=jnp.asarray(1.0, dtype=jnp.float32),
         tier2_err_ewma=jnp.asarray(1.0, dtype=jnp.float32),
+        tier3_hit_err_ewma=jnp.asarray(0.0, dtype=jnp.float32),
+        tier1_on_t3_err_ewma=jnp.asarray(1.0, dtype=jnp.float32),
+        tier3_hit_count=jnp.asarray(0, dtype=jnp.int32),
         steps=jnp.asarray(0, dtype=jnp.int32),
     )
     return hier_state, nodes, resolved_cfg
@@ -554,9 +669,10 @@ def build_temporal_system(
     dynamics_mode: str = "adaptive",
     action_dim: int = 0,
     intero_dim: int = 0,
-    intero_precision: float = 5.0,
+    intero_precision: Optional[float] = None,
     bidirectional: Optional[bool] = None,
     td_precision: float = 1.0,
+    obs_td_precision: Optional[float] = None,
     bu_precision: float = 0.001,
     skip_span: Optional[int] = None,
     highway_every: Optional[int] = None,
@@ -580,7 +696,7 @@ def build_temporal_system(
     pc_weight: float = 1.0,
     future_weight: float = 1.0,
     future_weights: Optional[Mapping[int, float]] = None,
-    prior_align_weight: float = 0.0,
+    prior_align_weight: Optional[float] = None,
     hier_config: Optional[MemoryHierarchyConfig] = None,
     latent_nodes: Optional[Sequence[str]] = None,
     key: PRNGKeyArray = jr.PRNGKey(0),
@@ -606,6 +722,7 @@ def build_temporal_system(
         intero_precision=intero_precision,
         bidirectional=bidirectional,
         td_precision=td_precision,
+        obs_td_precision=obs_td_precision,
         bu_precision=bu_precision,
         skip_span=skip_span,
         highway_every=highway_every,
@@ -637,6 +754,7 @@ def build_temporal_system(
         model, latent_nodes=latent_nodes, config=base_hcfg, key=k_hier,
     )
     steps_eff = recommended_n_infer_steps(model) if n_infer_steps is None else int(n_infer_steps)
+    pa_weight = (0.5 if action_dim > 0 else 0.0) if prior_align_weight is None else float(prior_align_weight)
     step_fn = make_memory_hierarchy_step(
         a_opt,
         nodes,
@@ -647,7 +765,7 @@ def build_temporal_system(
         pc_weight=pc_weight,
         future_weight=future_weight,
         future_weights=future_weights,
-        prior_align_weight=prior_align_weight,
+        prior_align_weight=pa_weight,
     )
     meta = hierarchy_metadata(
         model,
@@ -693,9 +811,10 @@ def make_recommended_conv_temporal_model(
     dynamics_mode: str = "adaptive",
     action_dim: int = 0,
     intero_dim: int = 0,
-    intero_precision: float = 20.0,
+    intero_precision: Optional[float] = None,
     bidirectional: Optional[bool] = None,
     td_precision: float = 1.0,
+    obs_td_precision: Optional[float] = None,
     bu_precision: float = 0.05,
     skip_span: Optional[int] = None,
     highway_every: Optional[int] = None,
@@ -781,11 +900,29 @@ def make_recommended_conv_temporal_model(
                 dynamics_mode="static",
                 use_control_input=True,
             )
+    obs_flat_dim = prod(obs_shape)
+    obs_spec = next(s for s in specs if s.name == "obs")
+    obs_parent_dim = sum(prod(s.shape) for s in specs if s.name in obs_spec.parents)
+    resolved_obs_prec = (
+        auto_obs_precision(obs_flat_dim, obs_parent_dim, base_td_precision=td_precision)
+        if obs_td_precision is None
+        else float(obs_td_precision)
+    )
+    if resolved_obs_prec != td_precision:
+        specs = replace_specs(specs, "obs", td_precision=resolved_obs_prec)
+
+    resolved_intero_prec: Optional[float] = None
     if intero_dim > 0:
         # Attach 1-D intero tail to flat-layout `core` (avoids 3-D/1-D spatial child conflicts under bPC)
         intero_parent = ("core",) if core_dim is not None else (specs[0].name,)
+        intero_parent_dim = sum(prod(s.shape) for s in specs if s.name in intero_parent)
+        resolved_intero_prec = (
+            auto_intero_precision(intero_dim, obs_flat_dim, resolved_obs_prec, intero_parent_dim)
+            if intero_precision is None
+            else float(intero_precision)
+        )
         specs = tuple(specs) + (
-            NodeSpec("intero", "tpch_obs", int(intero_dim), parents=intero_parent, clamped=True, td_precision=float(intero_precision)),
+            NodeSpec("intero", "tpch_obs", int(intero_dim), parents=intero_parent, clamped=True, td_precision=resolved_intero_prec),
         )
     if enable_precision_modulator:
         prec_opts = {"dynamics_mode": "sticky"} if precision_mod_kind == "dpc_modulator" else {}
@@ -906,9 +1043,10 @@ def build_conv_temporal_system(
     dynamics_mode: str = "adaptive",
     action_dim: int = 0,
     intero_dim: int = 0,
-    intero_precision: float = 20.0,
+    intero_precision: Optional[float] = None,
     bidirectional: Optional[bool] = None,
     td_precision: float = 1.0,
+    obs_td_precision: Optional[float] = None,
     bu_precision: float = 0.05,
     skip_span: Optional[int] = None,
     highway_every: Optional[int] = None,
@@ -936,7 +1074,7 @@ def build_conv_temporal_system(
     pc_weight: float = 1.0,
     future_weight: float = 1.0,
     future_weights: Optional[Mapping[int, float]] = None,
-    prior_align_weight: float = 0.0,
+    prior_align_weight: Optional[float] = None,
     hier_config: Optional[MemoryHierarchyConfig] = None,
     latent_nodes: Optional[Sequence[str]] = None,
     key: PRNGKeyArray = jr.PRNGKey(0),
@@ -969,6 +1107,7 @@ def build_conv_temporal_system(
         intero_precision=intero_precision,
         bidirectional=bidirectional,
         td_precision=td_precision,
+        obs_td_precision=obs_td_precision,
         bu_precision=bu_precision,
         skip_span=skip_span,
         highway_every=highway_every,
@@ -1004,6 +1143,7 @@ def build_conv_temporal_system(
         model, latent_nodes=latent_nodes, config=base_hcfg, key=k_hier,
     )
     steps_eff = recommended_n_infer_steps(model) if n_infer_steps is None else int(n_infer_steps)
+    pa_weight = (0.5 if action_dim > 0 else 0.0) if prior_align_weight is None else float(prior_align_weight)
     step_fn = make_memory_hierarchy_step(
         a_opt,
         nodes,
@@ -1014,7 +1154,7 @@ def build_conv_temporal_system(
         pc_weight=pc_weight,
         future_weight=future_weight,
         future_weights=future_weights,
-        prior_align_weight=prior_align_weight,
+        prior_align_weight=pa_weight,
     )
     meta = hierarchy_metadata(
         model,
@@ -1152,6 +1292,7 @@ def refresh_memory_hierarchy(
         n_infer_steps=steps_eff,
         obs_node=obs_node,
         modulator_gates=closed_gates,
+        action_key_scale=1.0 if config.action_key_scale is None else float(config.action_key_scale),
     )
     return eqx.tree_at(lambda h: h.wmcahn, hier_state, wm_refreshed)
 
@@ -1241,7 +1382,8 @@ def make_memory_hierarchy_step(
                 if control_input is None
                 else jnp.reshape(jnp.asarray(control_input, dtype=z_prev.dtype), (model.config.input_size,))
             )
-            mem_key = jnp.concatenate([z_prev, float(config.action_key_scale) * ctrl_vec])
+            act_scale = 1.0 if config.action_key_scale is None else float(config.action_key_scale)
+            mem_key = jnp.concatenate([z_prev, act_scale * ctrl_vec])
         else:
             mem_key = z_prev
 
@@ -1284,14 +1426,29 @@ def make_memory_hierarchy_step(
             else tier3_obs_mse
         )
 
-        # 4. Confidence-arbitrated routing across the 3 tiers
+        # 4. Confidence- & online-trust-arbitrated routing across the 3 tiers (strictly causal)
         t2_beats_t1 = (
             jnp.asarray(config.enable_titans_hope)
             & t2_res.ready
             & has_prev
             & (hier_state.tier2_err_ewma < hier_state.tier1_err_ewma * 0.98)
         )
-        use_t3 = t3_hit
+        t3_warmup = hier_state.tier3_hit_count < jnp.asarray(2, dtype=jnp.int32)
+        t3_high_conf = t3_res.confidence >= jnp.asarray(config.tier3_override_similarity, dtype=jnp.float32)
+        t3_trust_ratio = jnp.where(
+            t3_warmup,
+            jnp.asarray(1.0, dtype=jnp.float32),
+            jnp.clip(
+                (hier_state.tier1_on_t3_err_ewma + 1e-6) / (hier_state.tier3_hit_err_ewma + 1e-6),
+                0.0, 1.0,
+            ),
+        )
+        t3_trusted = (
+            t3_warmup
+            | (hier_state.tier3_hit_err_ewma <= hier_state.tier1_on_t3_err_ewma * 1.05)
+            | t3_high_conf
+        )
+        use_t3 = t3_hit & (t3_trusted if config.adaptive_tier3_trust else jnp.asarray(True))
         use_t2 = (~use_t3) & t2_beats_t1
 
         active_tier = jnp.where(
@@ -1302,12 +1459,15 @@ def make_memory_hierarchy_step(
         combined_mse = jnp.where(use_t3, tier3_mse, jnp.where(use_t2, tier2_mse, tier1_mse))
 
         # Build soft external_priors from winning memory tier (0 precision when Tier 1 leads)
+        sim_th = float(config.wmcahn_config.similarity_threshold or 0.75)
         t3_conf_scale = jnp.clip(
-            (t3_res.confidence - config.wmcahn_config.similarity_threshold)
-            / jnp.maximum(1.0 - config.wmcahn_config.similarity_threshold, 1e-4),
+            (t3_res.confidence - sim_th) / jnp.maximum(1.0 - sim_th, 1e-4),
             0.0, 1.0,
         )
-        prec_t3 = config.wmcahn_config.prior_precision * (0.25 + 0.75 * t3_conf_scale)
+        t3_trust_eff = jnp.where(t3_high_conf, jnp.asarray(1.0, dtype=jnp.float32), t3_trust_ratio)
+        prec_t3 = config.wmcahn_config.prior_precision * (0.25 + 0.75 * t3_conf_scale) * (
+            t3_trust_eff if config.adaptive_tier3_trust else jnp.asarray(1.0, dtype=jnp.float32)
+        )
         prec_t2 = jnp.asarray(config.titans_config.prior_precision, dtype=jnp.float32)
         eff_prec = jnp.where(use_t3, prec_t3, jnp.where(use_t2, prec_t2, 0.0))
         target_vec = jnp.where(use_t3, t3_res.value, t2_res.value)
@@ -1417,13 +1577,27 @@ def make_memory_hierarchy_step(
             t3_improved = jnp.asarray(False)
             wrote_t3 = jnp.asarray(False)
 
-        # 9. Update running Tier-1 vs Tier-2 obs MSE trackers (only when has_prev=True)
+        # 9. Update running Tier-1 vs Tier-2 & Tier-3 causal trust trackers (only when has_prev=True)
         rho = jnp.asarray(config.tier_ewma_decay, dtype=jnp.float32)
         first_trans = has_prev & (hier_state.steps == 1)
         t1_ewma_upd = jnp.where(first_trans, tier1_mse, (1.0 - rho) * hier_state.tier1_err_ewma + rho * tier1_mse)
         t2_ewma_upd = jnp.where(first_trans, tier2_mse, (1.0 - rho) * hier_state.tier2_err_ewma + rho * tier2_mse)
         t1_ewma = jnp.where(has_prev, t1_ewma_upd, hier_state.tier1_err_ewma)
         t2_ewma = jnp.where(has_prev, t2_ewma_upd, hier_state.tier2_err_ewma)
+
+        rho_t3 = jnp.asarray(min(0.25, max(0.15, float(config.tier_ewma_decay) * 2.0)), dtype=jnp.float32)
+        first_t3_hit = t3_hit & (hier_state.tier3_hit_count == 0)
+        t3_err_next = jnp.where(
+            t3_hit,
+            jnp.where(first_t3_hit, tier3_mse, (1.0 - rho_t3) * hier_state.tier3_hit_err_ewma + rho_t3 * tier3_mse),
+            hier_state.tier3_hit_err_ewma,
+        )
+        t1_on_t3_next = jnp.where(
+            t3_hit,
+            jnp.where(first_t3_hit, best_lower_mse, (1.0 - rho_t3) * hier_state.tier1_on_t3_err_ewma + rho_t3 * best_lower_mse),
+            hier_state.tier1_on_t3_err_ewma,
+        )
+        t3_cnt_next = hier_state.tier3_hit_count + jnp.where(t3_hit, jnp.asarray(1, dtype=jnp.int32), jnp.asarray(0, dtype=jnp.int32))
 
         next_hier = MemoryHierarchyState(
             titans=titans_next,
@@ -1435,6 +1609,9 @@ def make_memory_hierarchy_step(
             has_prev=jnp.asarray(True),
             tier1_err_ewma=t1_ewma,
             tier2_err_ewma=t2_ewma,
+            tier3_hit_err_ewma=t3_err_next,
+            tier1_on_t3_err_ewma=t1_on_t3_next,
+            tier3_hit_count=t3_cnt_next,
             steps=hier_state.steps + jnp.asarray(1, dtype=jnp.int32),
         )
         info = {
@@ -1446,6 +1623,7 @@ def make_memory_hierarchy_step(
             "tier2_latent_mse": t2_lat_mse,
             "tier2_block_weights": t2_res.block_weights,
             "tier3_hit": t3_hit,
+            "tier3_trust": t3_trust_ratio,
             "tier3_confidence": t3_res.confidence,
             "tier3_improved": t3_improved,
             "tier3_wrote_slot": wrote_t3,

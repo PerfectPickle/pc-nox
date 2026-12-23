@@ -413,3 +413,72 @@ def test_action_conditioned_3tier_memory_intero_and_conv_integration():
             key=jr.PRNGKey(200 + t),
         )
         assert jnp.isfinite(cinfo["combined_mse"])
+
+
+def test_derived_auto_calibration_and_online_tier3_trust():
+    """Verify analytically derived precision/threshold/scale/RF rules and causal online Tier-3 trust."""
+    from pc_nox.memory import (
+        auto_action_key_scale,
+        auto_intero_precision,
+        auto_memory_prior_precision,
+        auto_obs_precision,
+        auto_similarity_threshold,
+    )
+    from pc_nox.models.graph import (
+        auto_bayesian_head_config,
+        auto_depth_horizon_map,
+        auto_rf_dim,
+        log_spaced_horizons,
+        recommended_vfe_weights,
+    )
+
+    # 1. Dimensional precision calibration: boosts low-D obs, leaves high-D pixels at 1.0
+    assert auto_obs_precision(4, 32) == 8.0
+    assert auto_obs_precision(2352, 48) == 1.0
+    assert 5.0 <= auto_intero_precision(3, 2352, 1.0, 48) <= 30.0
+    assert 0.2 <= auto_memory_prior_precision(4, 8.0, 64) <= 0.6
+    assert auto_memory_prior_precision(2352, 1.0, 48) == 2.0
+
+    # 2. Dimension-aware W-MCAHN similarity threshold & action key scale
+    assert auto_similarity_threshold(16) > auto_similarity_threshold(256)
+    assert 0.5 <= auto_action_key_scale(48, 4) <= 2.5
+
+    # 3. Auto RF dim, Bayesian config, horizons, depth map, and Visual Dark Room VFE weights
+    assert auto_rf_dim(20) == 64 and auto_rf_dim(300) == 256
+    assert auto_bayesian_head_config(128).cov_mode == "sherman_morrison"
+    assert auto_bayesian_head_config(512).cov_mode == "low_rank_diag"
+    hs = log_spaced_horizons(16, 4)
+    assert hs[0] == 1 and hs[-1] == 16 and len(hs) == 4
+    assert recommended_vfe_weights((3, 28, 28), intero_dim=3) == (0.0, 1.0)
+    w_ext_low, w_int_low = recommended_vfe_weights(4, intero_dim=2)
+    assert 0.0 < w_ext_low < 0.05 and w_int_low == 1.0
+
+    # 4. Zero-tuning plug-and-play build_temporal_system auto-calibrates everything!
+    sys = build_temporal_system(
+        obs_dim=4, num_hidden=2, min_width=24, action_dim=4, intero_dim=2,
+        param_optim=optax.adam(1e-3), n_infer_steps=5, key=jr.PRNGKey(0),
+    )
+    assert sys.model.config.spec("obs").td_precision > 1.0
+    assert sys.model.config.spec("intero").td_precision >= 2.0
+    assert sys.hier_config.wmcahn_config.similarity_threshold is not None
+    assert sys.hier_config.action_key_scale is not None
+    assert sys.hier_config.wmcahn_config.prior_precision <= 1.0
+    hmap = auto_depth_horizon_map(sys.model, hs)
+    assert set(hmap.keys()) == set(hs)
+
+    # Auto rf_dim & head_config in RF horizon head and action bank
+    rfh = init_bayesian_rf_horizon_head(sys.model, sys.latent_nodes, (4,), max_horizon=8, key=jr.PRNGKey(1))
+    assert rfh.rf_dim == auto_rf_dim(rfh.rf_weight.shape[1])
+    bank_auto = init_bayesian_action_horizon_bank(
+        sys.model, sys.latent_nodes, num_actions=2, horizons=hs, rf_dim="auto", key=jr.PRNGKey(2),
+    )
+    assert bank_auto.rf_weight is not None and bank_auto.rf_weight.shape[0] >= 64
+
+    # Online causal Tier-3 trust field present & bounded in [0, 1]
+    opt_s = optax.adam(1e-3).init(eqx.filter(sys.model, eqx.is_array))
+    m, h = sys.model, sys.hier_state
+    m, opt_s, h, info = sys.step_fn(
+        m, h, {"obs": jnp.ones((4,)), "intero": jnp.ones((2,))},
+        param_opt_state=opt_s, control_input=jnp.zeros((4,)), key=jr.PRNGKey(3),
+    )
+    assert 0.0 <= float(info["tier3_trust"]) <= 1.0

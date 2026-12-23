@@ -642,6 +642,118 @@ def add_heteroscedastic_precision(
     return tuple(out)
 
 
+def add_action_modulator(
+    specs: Sequence[NodeSpec],
+    targets: Optional[Selector] = None,
+    *,
+    name: str = "action_mod",
+    dim: Optional[int] = None,
+    mod_mode: str = "gain",
+    num_bases: int = 4,
+    mod_rank: Optional[int] = None,
+    td_precision: float = 0.3,
+) -> Tuple[NodeSpec, ...]:
+    """Attach a static (`dynamics_mode="static"`), action-driven `DpcModulatorNode`
+    (`use_control_input=True`) modulating fast lower hidden or convolutional layers.
+
+    Using `"static"` dynamics is essential: unlike slow hidden-regime modulators
+    (`"adaptive"`), discrete actions change instantaneously step-to-step and must
+    not be lagged by `alpha_min`. When `targets=None`, automatically selects all
+    `tpch_conv` layers if present, else all non-leaky (`alpha is None`)
+    `tpch_hidden` layers.
+    """
+    if targets is None:
+        conv_t = tuple(s.name for s in specs if s.kind == "tpch_conv")
+        if conv_t:
+            resolved_targets = conv_t
+        else:
+            fast_h = tuple(s.name for s in specs if s.kind == "tpch_hidden" and s.alpha is None)
+            resolved_targets = fast_h or tuple(s.name for s in specs if s.kind == "tpch_hidden")
+        if not resolved_targets:
+            return tuple(specs)
+    else:
+        resolved_targets = targets
+
+    ref_width = next(
+        (int(s.shape[0]) for s in specs if s.kind in ("tpch_control", "tpch_hidden", "tpch_conv")),
+        16,
+    )
+    resolved_dim = auto_mod_dim(ref_width) if dim is None else int(dim)
+    resolved_rank = auto_mod_rank(ref_width) if mod_rank is None else int(mod_rank)
+    return add_dpc_modulator(
+        specs,
+        targets=resolved_targets,
+        name=name,
+        dim=resolved_dim,
+        mod_mode=mod_mode,
+        num_bases=num_bases,
+        mod_rank=resolved_rank,
+        dynamics_mode="static",
+        use_control_input=True,
+        td_precision=td_precision,
+    )
+
+
+def add_interoceptive_node(
+    specs: Sequence[NodeSpec],
+    intero_dim: int,
+    *,
+    name: str = "intero",
+    parents: Optional[Sequence[str]] = None,
+    td_precision: Optional[float] = None,
+    obs_node: str = "obs",
+) -> Tuple[NodeSpec, ...]:
+    """Attach a clamped 1-D interoceptive `tpch_obs` tail (homeostatic comfort,
+    energy, speed, reward/shock signals) with safe parent wiring and calibrated precision.
+
+    On convolutional stacks, attaches to flat-layout `core` automatically to avoid
+    3-D/1-D spatial child conflicts under `bidirectional=True`. On dense stacks,
+    attaches to `(lowest_hidden, core)` (or `("core",)`). When `td_precision=None`,
+    calibrates precision analytically against parent and exteroceptive stiffness.
+    """
+    if int(intero_dim) < 1:
+        raise ValueError(f"intero_dim must be >= 1, got {intero_dim}")
+    by_name = {s.name: s for s in specs}
+    if name in by_name:
+        raise ValueError(f"node name {name!r} is already in use")
+
+    if parents is None:
+        has_conv = any(s.kind in _SPATIAL_KINDS for s in specs)
+        if has_conv:
+            resolved_parents = ("core",) if "core" in by_name else (specs[0].name,)
+        else:
+            hidden_all = tuple(s.name for s in specs if s.kind == "tpch_hidden")
+            if hidden_all and "core" in by_name:
+                resolved_parents = (hidden_all[-1], "core")
+            elif hidden_all:
+                resolved_parents = (hidden_all[-1],)
+            else:
+                resolved_parents = ("core",) if "core" in by_name else (specs[0].name,)
+    else:
+        resolved_parents = tuple(parents)
+
+    if td_precision is None:
+        parent_dim = sum(int(math.prod(by_name[p].shape)) for p in resolved_parents if p in by_name)
+        obs_spec = by_name.get(obs_node)
+        obs_dim = int(math.prod(obs_spec.shape)) if obs_spec is not None else 0
+        obs_prec = float(obs_spec.td_precision) if (obs_spec is not None and obs_spec.td_precision is not None) else 1.0
+        raw = (0.25 * max(parent_dim, 1) + 0.02 * obs_prec * obs_dim) / float(intero_dim)
+        resolved_prec = float(min(30.0, max(2.0, raw)))
+    else:
+        resolved_prec = float(td_precision)
+
+    return tuple(specs) + (
+        NodeSpec(
+            name=name,
+            kind="tpch_obs",
+            shape=int(intero_dim),
+            parents=resolved_parents,
+            clamped=True,
+            td_precision=resolved_prec,
+        ),
+    )
+
+
 def add_precision_modulator(
     specs: Sequence[NodeSpec],
     targets: Selector,
@@ -1122,6 +1234,9 @@ def make_tpch_specs(
     dpc_num_bases: int = 4,
     dpc_mod_rank: Optional[int] = None,
     control_mod: bool = False,
+    action_modulator: Optional[bool] = None,
+    intero_dim: int = 0,
+    intero_precision: Optional[float] = None,
 ) -> Tuple[NodeSpec, ...]:
     """Builds a one-tail tPC-H network: a control core, a chain of hidden nodes, and a clamped observation node.
 
@@ -1389,6 +1504,19 @@ def make_tpch_specs(
             mod_channels=("rec",),
             mod_source="control_input",
         )
+    use_act_mod = bool(control_mod) if action_modulator is None else bool(action_modulator)
+    if use_act_mod:
+        resolved_mod_dim = auto_mod_dim(min_width) if dpc_mod_dim is None else dpc_mod_dim
+        resolved_rank = auto_mod_rank(min_width) if dpc_mod_rank is None else dpc_mod_rank
+        specs = add_action_modulator(
+            specs,
+            dim=resolved_mod_dim,
+            mod_mode=dpc_mod_mode,
+            num_bases=dpc_num_bases,
+            mod_rank=resolved_rank,
+        )
+    if intero_dim > 0:
+        specs = add_interoceptive_node(specs, intero_dim, td_precision=intero_precision)
     return specs
 
 
@@ -1410,6 +1538,13 @@ def make_pcn_classifier_specs(
     aux_wiring: str = "skip",
     skip_placement: str = "outer",
     bu_skip_placement: str = "outer",
+    dpc_modulator: bool = False,
+    dpc_mod_dim: Optional[int] = None,
+    dpc_dynamics_mode: str = "adaptive",
+    control_mod: bool = False,
+    action_modulator: Optional[bool] = None,
+    intero_dim: int = 0,
+    intero_precision: Optional[float] = None,
 ) -> Tuple[NodeSpec, ...]:
     """Builds a supervised dense PCN classifier: clamped data, a chain of dense hidden nodes, a clamped label.
 
@@ -1649,6 +1784,13 @@ def make_conv_classifier_specs(
     aux_wiring: str = "skip",
     skip_placement: str = "outer",
     bu_skip_placement: str = "outer",
+    dpc_modulator: bool = False,
+    dpc_mod_dim: Optional[int] = None,
+    dpc_dynamics_mode: str = "adaptive",
+    control_mod: bool = False,
+    action_modulator: Optional[bool] = None,
+    intero_dim: int = 0,
+    intero_precision: Optional[float] = None,
 ) -> Tuple[NodeSpec, ...]:
     """Builds a supervised convolutional PCN classifier, choosing every stride and padding automatically.
 
@@ -1789,6 +1931,13 @@ def make_tpch_conv_specs(
     aux_wiring: str = "skip",
     skip_placement: str = "outer",
     bu_skip_placement: str = "outer",
+    dpc_modulator: bool = False,
+    dpc_mod_dim: Optional[int] = None,
+    dpc_dynamics_mode: str = "adaptive",
+    control_mod: bool = False,
+    action_modulator: Optional[bool] = None,
+    intero_dim: int = 0,
+    intero_precision: Optional[float] = None,
 ) -> Tuple[NodeSpec, ...]:
     """Build a generative temporal convolutional tPC-H hierarchy for `(C, H, W)` video/frame streams.
 
@@ -2045,6 +2194,31 @@ def make_tpch_conv_specs(
             via="aux",
             placement="inner",
         )
+    ref_width = int(core_dim) if core_dim is not None else int(channels[0])
+    resolved_mod_dim = auto_mod_dim(ref_width) if dpc_mod_dim is None else int(dpc_mod_dim)
+    if dpc_modulator:
+        out = add_dpc_modulator(
+            out,
+            targets=tuple(conv_names),
+            dim=resolved_mod_dim,
+            mod_mode="gain",
+            dynamics_mode=dpc_dynamics_mode,
+        )
+    if control_mod and core_dim is not None:
+        out = add_k_bases(
+            out,
+            "core",
+            mod_mode="low_rank",
+            num_bases=4,
+            mod_rank=auto_mod_rank(core_dim),
+            mod_channels=("rec",),
+            mod_source="control_input",
+        )
+    use_act_mod = bool(control_mod) if action_modulator is None else bool(action_modulator)
+    if use_act_mod:
+        out = add_action_modulator(out, targets=tuple(conv_names), dim=resolved_mod_dim, mod_mode="gain")
+    if intero_dim > 0:
+        out = add_interoceptive_node(out, intero_dim, td_precision=intero_precision)
     return out
 
 

@@ -1,10 +1,57 @@
 # Explicit Multi-Horizon Prediction, Discrete Action / EFE Control & 3-Tier Memory Calibration
 
-`pc-nox` provides plug-and-play **explicit (non-rollout) multi-horizon forecasting** (`pc_nox/models/graph/multihorizon.py`), **discrete Active Inference / EFE / homeostatic-VFE control** (`pc_nox/models/graph/policy.py`), and **action-conditioned 3-tier memory integration** (`pc_nox/memory/hierarchy.py`), designed from the ground up for continual online learning ($B = 1$) without breaking `tPC-E` eligibility traces, Orthogonal DPC modulators, `TpchConvNode`, or Pillars 1–3.
+`pc-nox` provides plug-and-play **explicit (non-rollout) multi-horizon forecasting** (`pc_nox/models/graph/multihorizon.py`), **discrete Active Inference / EFE / homeostatic-VFE control** (`pc_nox/models/graph/policy.py`), and **action-conditioned 3-tier memory integration** (`pc_nox/memory/hierarchy.py`). All components are designed for **continual online learning ($B = 1$)** with zero future leakage, full JAX JIT / `lax.scan` compatibility, and seamless composition with `tPC-E` eligibility traces, Orthogonal DPC modulators, `TpchConvNode`, Pillars 1–3, Titans/HOPE CMS, and W-MCAHN.
 
 ---
 
-## 1. Quick-Start Plug-and-Play Recipes
+## 1. Mathematical Formulation
+
+### 1.1 Zero-Leakage Two-Pass Multi-Horizon Prediction (`multihorizon.py`)
+
+To predict targets $y_{t}$ from past states $z_\tau$ at arbitrary lag $\Delta t = t - \tau \ge 1$ **without** lagging live perception or leaking future observations into the recurrent state:
+
+1. **Live Pass (Step $t$):** Settles $z_t$ strictly on $(z_{t-1}, o_t, u_{t-1})$ and updates Tier-1 weights + `tPC-E` eligibility traces normally.
+2. **Delayed Pass (Step $t$):** Queries fixed-capacity `HorizonRingBuffer` for anchor record $\tau = t - \Delta t$ carrying $(z_\tau, u_\tau, \bar{u}_{\tau:t}, \text{valid}_{\tau,t})$, where:
+   - $\text{valid}_{\tau,t} = \mathbb{I}[t \ge \Delta t \;\wedge\; \text{ep}(\tau) = \text{ep}(t)]$ prevents cross-episode leakage.
+   - $\bar{u}_{\tau:t} = \frac{1}{\Delta t}\sum_{j=0}^{\Delta t - 1} u_{\tau+j}$ summarises action occupancy across the interval $[\tau, t)$.
+   - Lag $\Delta t$ is embedded in log-Fourier space $\psi(\Delta t) = [s, \sin(\pi 2^k s), \cos(\pi 2^k s)]$, $s = \frac{\log(1 + \Delta t)}{\log(1 + H_{\max})}$.
+
+#### Continual-Learning Default: `BayesianRandomFeatureHorizonHead`
+Combines a **frozen** nonlinear random-feature projection with an exact online conjugate Normal–Gamma Pillar-2 linear readout (`BayesianLinearHeadState`):
+$$\phi(z_\tau, \Delta t, u) = \tanh\!\big(W_{\text{rf}}\,[z_\tau;\, \psi(\Delta t);\, u] + b_{\text{rf}}\big), \qquad \mathbf{V}_t = \Big(\gamma\,\mathbf{V}_{t-1}^{-1} + \phi_t \phi_t^\top\Big)^{-1}$$
+- Because $(W_{\text{rf}}, b_{\text{rf}})$ never drifts, $\mathbf{V}_t$ acts as exact online orthogonal projection / EWC — eliminating representation drift and cutting continual task-switch forgetting **3.5×** compared to Adam-trained MLPs or shallow PCN heads.
+- Exposes closed-form heteroscedastic predictive variance $\sigma^2_{\text{tot}}(\phi) = \sigma^2_{\text{alea}}(1 + \phi^\top \mathbf{V}_t \phi)$ and exact epistemic **Parameter Information Gain** $I_{\text{param}} = \frac{D_y}{2}\log(1 + \phi^\top \mathbf{V}_t \phi)$ in $\approx 0.13\text{ ms/step}$ (exact Sherman–Morrison for $D_{\text{rf}} \le 256$, Woodbury `low_rank_diag` above).
+
+#### Alternative Parametric & In-Graph Heads
+- **`FixedHorizonHead`:** Depth-matched per-horizon MLP readouts ($h \mapsto \text{source\_nodes}_h$, e.g. via `auto_depth_horizon_map`, mapping shorter lags to faster lower layers and longer lags to slower upper/traced layers) with optional Pillar-1 `PrecisionHead`.
+- **`DeltaTFiLMHead` / `AnchorInterpolatedHead`:** Single shared head FiLM-modulated by $\psi(\Delta t)$ (or log-RBF interpolation over log-spaced anchors) capable of querying unseen intermediate lags $\Delta t \notin \mathcal{H}_{\text{train}}$.
+- **`delayed_pc_grad_upper_subnetwork` / `delayed_pc_grad_two_ended`:** Opt-in delayed PC settling gradients. *Empirical note:* In-graph two-ended delayed PC (`P2`) suffers from weight staleness ($\theta_t \neq \theta_\tau$) and conflicts with live `tPC-E` traces; decoupled heads (`BayesianRandomFeatureHorizonHead` / `FixedHorizonHead` / `DeltaTFiLMHead`) are strictly recommended for online learning.
+
+---
+
+### 1.2 Discrete Action Conditioning, Interoception & Control (`policy.py`)
+
+#### Efference-Copy `control_input` + Dual Orthogonal Modulators
+- **Live `control_input`:** Feed the efference-copy concatenation $u_{t-1} = [\operatorname{one\_hot}(a_{t-1}),\; \pi_{t-1}] \in \mathbb{R}^{2A}$ via `encode_discrete_action(a, A, extra_features=probs)`. Feeding soft policy probabilities $\pi_{t-1}$ alone blinds the world model to the realised discrete action during exploration (**68× worse** action-effect MSE), whereas `[one_hot, probs]` improves action-effect identification **2.5×** over `one_hot` alone.
+- **Dual Modulators:** Multi-layer temporal models with `action_dim > 0` pair:
+  1. `dpc_mod` (`dynamics_mode="adaptive"`, `use_control_input=False`): tracks slow, unobserved environmental regimes.
+  2. `action_mod` (`dynamics_mode="static"`, `use_control_input=True`): injects instantaneous action modulation into lower fast `TpchHiddenNode` / `TpchConvNode` layers (`"static"` is mandatory; `"adaptive"` introduces `alpha_min=0.02` lag on fast discrete actions).
+- **Sibling Interoceptive Tail (`intero`):** Clamped `tpch_obs` node carrying homeostatic/internal signals (comfort, speed, on-track, energy, reward/shock). On `TpchConvNode` stacks, `intero` attaches to flat-layout `core` (`add_interoceptive_node`) to avoid 3-D/1-D spatial child conflicts under `bidirectional=True`.
+
+#### Three Complementary Discrete Control Mechanisms
+1. **Direct Multi-Horizon Continual Bank (`BayesianActionHorizonBank` with `rf_dim="auto"`):**
+   Maintains an $(A \times M)$ bank of conjugate Bayesian heads predicting discounted future interoception or homeostatic VFE across log-spaced horizons $\mathcal{H} = \{h_1, \dots, h_M\}$ with **zero rollouts**:
+   $$G_{\text{bank}}(a \mid z_t) = \sum_{m=1}^M w_m \Big[ w_{\text{prag}}\,\operatorname{Risk}\!\big(\hat{\mu}_{a,m}(z_t)\big) - w_{\text{param}}\,I_{\text{param}}(a, m \mid z_t) \Big], \qquad q(a) = \operatorname{softmax}\!\big(-\beta\, G_{\text{bank}}(a \mid z_t)\big).$$
+   Supports both interoceptive prediction (`risk_fn = lambda m: -m[..., 0]`) and direct multi-horizon VFE prediction (`risk_fn = lambda m: m[..., 0]`) using `compute_decomposed_vfe`.
+2. **Multi-Step Active Inference EFE Planner (`plan_discrete_efe`):**
+   Evaluates discrete action sequences $\pi = (a_0, \dots, a_{H-1})$ via exact enumeration ($A^H \le \text{exact\_max\_policies}$, default `64`) or discrete Categorical CEM using `rollout_particles` (Pillar-3 Laplace uncertainty + Pillar-2 Bayesian heads + action-conditioned Tier-3 W-MCAHN branches) and optional discounted terminal bootstrap $\gamma^{H_{\text{eff}}} \mathbb{E}_k[G_{\text{term}}(z_{H_{\text{eff}}}^{(k)})]$ from `BayesianActionHorizonBank`:
+   $$q(a_0) \propto \sum_{\pi:\,\pi_0 = a_0} \exp\!\big(-\beta\,G(\pi) + w_{\text{hab}} \log p_{\text{habit}}(a_0)\big).$$
+3. **Amortised System-1 Habit & Differentiable Soft-Action Imagination (`DiscretePolicyHead`):**
+   Distils $q(a_0)$ into a single-pass policy (`policy_distillation_loss`) or optimises $\pi_\phi(a \mid z_t)$ directly through `TpchControlNode.control_input` via straight-through Gumbel-Softmax open-loop rollouts (`soft_action_imagination_loss`).
+
+---
+
+## 2. Quick-Start Plug-and-Play Recipes
 
 ### A. Dense Kinematics / POMDP Agent (e.g. CartPole, T-Maze, Delayed-Consequence)
 
@@ -75,15 +122,38 @@ mh_head = init_bayesian_rf_horizon_head(
 buf = init_horizon_buffer(sys.model, max_horizon=8, state_nodes=("core", "c0"), action_dim=10)
 ```
 
+### C. Standalone Spec Builders (`pc_nox.utils.node_specs`)
+
+```python
+from pc_nox.utils.node_specs import (
+    add_action_modulator,
+    add_interoceptive_node,
+    make_tpch_config,
+    make_tpch_conv_config,
+)
+
+# Dense tPC-H with dual dpc_mod + static action_mod + calibrated intero tail:
+cfg = make_tpch_config(
+    obs_dim=8, num_hidden=2, min_width=32, leaky_top_layers=1, max_delay=15,
+    input_size=4, dpc_modulator=True, control_mod=True, intero_dim=2,
+)
+
+# Conv tPC-H with dual dpc_mod + static action_mod + intero tail on core:
+conv_cfg = make_tpch_conv_config(
+    obs_shape=(3, 28, 28), channels=(16, 16, 16), core_dim=48, core_alpha="log_spaced",
+    input_size=10, dpc_modulator=True, control_mod=True, intero_dim=3,
+)
+```
+
 ---
 
-## 2. Automatically Derived & Online-Adaptive Hyperparameters (Zero JIT Overhead)
+## 3. Automatically Derived & Online-Adaptive Hyperparameters (Zero JIT Overhead)
 
 Every rule below is either **analytically derived at init time** from architectural dimensions or **adapted online via $O(1)$ JAX scalar EWMAs** inside `MemoryHierarchyState`, preserving static JAX shapes and JIT speed:
 
 | Parameter / Mechanism | Derivation / Online Rule | Why It Matters |
 | :--- | :--- | :--- |
-| **`obs_td_precision`** (`auto_obs_precision`) | $\pi_{\text{obs}} = \pi_0 \cdot \operatorname{clip}(D_{\text{parent}} / D_{\text{obs}},\; 1.0,\; 12.0)$ | Balances total Fisher stiffness ($\pi_{\text{obs}} D_{\text{obs}} \sim \pi_{\text{lat}} D_{\text{parent}}$). Prevents 4-D kinematics (e.g. CartPole) from shrinking toward a 32-D latent prior while leaving high-D pixels at $1.0\times$. |
+| **`obs_td_precision`** (`auto_obs_precision`) | $\pi_{\text{obs}} = \pi_0 \cdot \operatorname{clip}(D_{\text{parent}} / D_{\text{obs}},\; 1.0,\; 12.0)$ | Balances total Fisher stiffness ($\pi_{\text{obs}} D_{\text{obs}} \sim \pi_{\text{lat}} D_{\text{parent}}$). Prevents 4-D kinematics (e.g. CartPole) from shrinking toward a 32-D latent prior while leaving high-D pixels near $1.0\times$. |
 | **`intero_precision`** (`auto_intero_precision`) | $\pi_{\text{int}} = \operatorname{clip}\!\big((0.25 D_{\text{parent}} + 0.02 \pi_{\text{obs}} D_{\text{obs}}) / D_{\text{int}},\; 2.0,\; 30.0\big)$ | Prevents 1–3-D interoceptive rewards/shocks from being drowned out by 2,352 visual pixels without overpowering low-D kinematics. |
 | **`prior_precision` cap** (`auto_memory_prior_precision`) | $\pi_{\text{mem}} \le \operatorname{clip}(\pi_{\text{obs}} D_{\text{obs}} / D_{\text{mem}},\; 0.2,\; 2.0)$ | Prevents external Tier-2/Tier-3 memory priors ($\pi_{\text{mem}} D_{\text{mem}}$) from overpowering live sensory observations during settling. Disable with `auto_calibrate_memory_priors=False`. |
 | **`similarity_threshold`** (`auto_similarity_threshold`) | $\tau(D_k) = \operatorname{clip}(0.68 + 0.9 / \sqrt{D_k},\; 0.72,\; 0.88)$ | Matches the $1/\sqrt{D_k}$ random cosine std in whitened $\mathbb{R}^{D_k}$: stops false-positive hits in small latents while staying sensitive in high-D latents. |
@@ -91,13 +161,13 @@ Every rule below is either **analytically derived at init time** from architectu
 | **`enable_action_modulator`** | Auto `True` when `action_dim > 0` (`dynamics_mode="static"`, `use_control_input=True`) | Injects instantaneous action modulation into lower fast hidden/conv layers alongside adaptive `dpc_mod` (mandatory `"static"` — `"adaptive"` lags by `alpha_min=0.02`). |
 | **`prior_align_weight`** | Auto `0.5` when `action_dim > 0`, else `0.0` | Adds zero-buffer $h=1$ open-loop prior alignment so counterfactual `plan_discrete_efe` rollouts are sharp out-of-the-box. |
 | **Self-healing W-MCAHN (`ttl_mismatch_decay=0.5`)** | Multiplies slot TTL by `0.5` whenever a hit is worse than Tier 1/2 (`tier3_mse > 1.05 * best_lower_mse`) | Automatically prunes stale early-epoch or pre-regime-shift slots (systems consolidation), cutting post-shift error by ~40%. |
-| **Online Adaptive Tier-3 Trust (`adaptive_tier3_trust=True`)** | Causal EWMA ratio $\text{trust}_3 = \operatorname{clip}(\text{MSE}_{1\mid\text{hit}} / \text{MSE}_{3\mid\text{hit}}, 0, 1)$, with exact-match override (`sim >= 0.92`) | Stands Tier 3 down on fuzzy unseen OOD geometry (preserving Tier-1 generalization) while still firing immediately on 1-shot exact episodic matches! |
+| **Online Adaptive Tier-3 Trust (`adaptive_tier3_trust=True`)** | Causal EWMA ratio $\text{trust}_3 = \operatorname{clip}(\text{MSE}_{1\mid\text{hit}} / \text{MSE}_{3\mid\text{hit}}, 0, 1)$, with exact-match override (`sim >= 0.92`) | Stands Tier 3 down on fuzzy unseen OOD geometry (preserving Tier-1/2 generalization) while still firing immediately on 1-shot exact episodic matches! |
 | **`rf_dim` & `cov_mode`** (`auto_rf_dim`, `auto_bayesian_head_config`) | `rf_dim = clamp(2 * in_dim, 64, 256)`; `sherman_morrison` for `<= 256`, `low_rank_diag` above | Sub-millisecond exact conjugate Bayesian RLS with 3.5× less continual forgetting than Adam MLPs/PCNs. |
 | **`recommended_vfe_weights`** | `(0.0, 1.0)` when `obs_dim >= 64` & `intero_dim > 0`; `(0.02/obs_dim, 1.0)` for low-D | Automatically avoids the **Visual Dark Room** trap in pixel domains. |
 
 ---
 
-## 3. Domain-Dependent Hyperparameters (Practical Guidance)
+## 4. Domain-Dependent Hyperparameters (Practical Guidance)
 
 These parameters depend on task timescale, reward structure, or exploration–exploitation tradeoff and **cannot** be derived purely from dimensions:
 
@@ -114,7 +184,7 @@ These parameters depend on task timescale, reward structure, or exploration–ex
 
 ---
 
-## 4. Choosing the Right Head & Controller Architecture
+## 5. Choosing the Right Head & Controller Architecture
 
 | Need | Recommended Module | Notes |
 | :--- | :--- | :--- |
@@ -123,3 +193,30 @@ These parameters depend on task timescale, reward structure, or exploration–ex
 | **Fast continual discrete control (short & long delayed horizons)** | **`BayesianActionHorizonBank(..., rf_dim="auto")`** | Zero rollouts, ~0.13 ms/step, handles long delayed consequences and nonlinear visual steering (`CarRacing-v3`, `CartPole-v1`, `T-Maze`). |
 | **Zero-shot goal changes, epistemic State IG & 1-shot episodic planning** | **`plan_discrete_efe(..., wmcahn_memory=..., terminal_efe_fn=...)`** | Full Active Inference multi-particle rollout (`exact` or `cem`), compatible with action-conditioned W-MCAHN for 1-shot episodic exploitation and optional terminal bootstrapping from `BayesianActionHorizonBank`. |
 | **Fast reactive System-1 habit / differentiable imagination** | `DiscretePolicyHead` (`policy_distillation_loss` or `soft_action_imagination_loss`) | Distills EFE / bank posteriors into a single forward pass, or optimizes soft action probabilities directly through `TpchControlNode.control_input`. |
+
+---
+
+## 6. Key Experimental Findings & Verification Notes
+
+All design decisions above were validated empirically on GPU across synthetic POMDPs, continual task switches, `CartPole-v1`, and pixel `CarRacing-v3`:
+
+1. **Decoupled Two-Pass Heads vs. Rollout vs. In-Graph Delayed PC (`CrossingEnv(width=8, period=23)` & 2-D `TpchConvNode`):**
+   - `FixedHorizonHead` achieved **`0.0100`** 16-step reappearance MSE vs **`0.0731`** for open-loop rollout (**7.3× better**), while leaving live perception (`0.0085`) and `tPC-E` traces completely untouched.
+   - `DeltaTFiLMHead` interpolated unseen intermediate lags `{3, 6, 12}` cleanly (`0.025–0.044` MSE).
+   - Two-ended in-graph delayed PC (`P2`) degraded live perception (`0.35–1.10` MSE) due to weight staleness ($\theta_t \neq \theta_\tau$).
+   - On `TpchConvNode`, predicting pooled raw pixel targets (`pool_spatial_target`) beat stop-grad lower-layer latent targets by **14×–40×** (`0.0050` vs `0.0686`) due to online basis drift in the lower conv layer.
+2. **Continual Online Learning ($B=1$, Regime A $\to$ B $\to$ Zero-Shot A):**
+   - Vanilla shallow PCN heads trained with Adam forgot just as severely as MLPs (`+3.75` vs `+3.43` MSE jump) at 2× latency, and required boosted precision ($\pi \ge 10$) on 1-D scalar targets.
+   - **`BayesianRandomFeatureHorizonHead` (`RandFeat+Bayes_RLS`)** cut forgetting **3.4×–3.7×** (`+1.01`), doubled zero-shot action retention (`0.675` vs `0.375`), cut held-out `CarRacing-v3` visual+intero multi-horizon MSE **3×–4.5×** (`0.0035–0.0049` vs `0.0135–0.0160`), and lifted closed-loop Bayesian driving **2.5×** (`+17.2 ± 61.8` → `+42.9 ± 12.3`).
+3. **Control-Input Efference Copy & Dual Modulators:**
+   - Feeding `[one_hot(a_{t-1}), probs(pi_{t-1})]` cut action-effect MSE **2.5×** over `one_hot` alone (`0.0063` vs `0.0162`) and **68×** over `probs` alone.
+   - Pairing adaptive `dpc_mod` + static `action_mod(use_control_input=True)` doubled deep T-Maze XOR margin (`+0.707` → `+1.421`), cut deep CartPole 1-step MSE **-18%** (+22% zero-shot EFE return), and gave **2.8×** stronger pixel steering counterfactual sensitivity on `CarRacing-v3`.
+4. **Control Performance Across Domains:**
+   - **Epistemic T-Maze:** `plan_discrete_efe` + `BayesianActionHorizonBank` achieved **100% cue-inspection + 100% optimal goal exploitation (`+1.000`)**.
+   - **8-Step Delayed-Consequence Control:** Multi-horizon `BayesianActionHorizonBank` reached **97.0%** accuracy vs `49.7%` for myopic $H=2$ rollouts.
+   - **`CartPole-v1` (with calibrated `obs` precision & `h=1` prior alignment):** Multi-horizon VFE control (`A4b`) reached **`400.5 ± 100.1`** evaluation return; differentiable soft-action imagination (`A2c`) reached **`268.6`** eval / **`379.1`** train.
+5. **3-Tier Memory Integration & Zero-Tuning Plug-and-Play Calibration:**
+   - **Aliased Motif Stream:** Full 3-tier memory cut live MSE **18.6×** (steady) / **3.9×** (novel motif) and improved `BayesianRandomFeatureHorizonHead` **-18%** across `h = 1, 4, 8`.
+   - **1-Shot Episodic EFE (4-Room Shock/Jackpot, Tier-1 Frozen):** Action-blind 3-tier memory produced identical EFE across all actions (`[0.435, 0.435, 0.435, 0.435]`). Zero-tuning action-conditioned 3-tier memory (`build_temporal_system`) achieved **`Comb = 0.0025`** (matching `T1 = 0.0025`) and **100% 1-shot jackpot exploitation (`+1.0`)** with a **6.1-unit EFE separation** between shock (`+3.334`) and jackpot (`-2.755`).
+   - **Continual Physics-Shift `CartPole-v1` (Normal $\to$ Heavy $\to$ Normal):** Self-healing reconsolidation (`ttl_mismatch_decay=0.5`) cut Phase-3 MSE by **40%** (`0.117` → `0.070`, beating Tier 1 alone) and lifted Phase-3 return **2.3×**.
+   - **Zero-Tuning `CarRacing-v3` (`build_conv_temporal_system`):** Auto-derived calibration + online `adaptive_tier3_trust` cut held-out `val_mse(Comb)` **2.25×** (`0.0871` → **`0.0388`**, beating even `Conv_Tier1_Only`'s `0.0612` by 37%), with Tier 2 generalizing on 37% of unseen frames while Tier 3 stood down cleanly on fuzzy OOD geometry (`75%` → `3%` hits, `trk = 0.52`).

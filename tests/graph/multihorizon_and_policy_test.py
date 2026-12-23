@@ -482,3 +482,17 @@ def test_derived_auto_calibration_and_online_tier3_trust():
         param_opt_state=opt_s, control_input=jnp.zeros((4,)), key=jr.PRNGKey(3),
     )
     assert 0.0 <= float(info["tier3_trust"]) <= 1.0
+
+    # 5. Standalone spec builders (`make_tpch_config` & `make_tpch_conv_config`) wire action_mod + intero cleanly
+    from pc_nox.utils.node_specs import make_tpch_config, make_tpch_conv_config
+    d_cfg = make_tpch_config(
+        obs_dim=6, num_hidden=2, min_width=16, leaky_top_layers=1, max_delay=10,
+        input_size=4, dpc_modulator=True, control_mod=True, intero_dim=2,
+    )
+    assert "action_mod" in d_cfg.names and "intero" in d_cfg.names
+    c_cfg = make_tpch_conv_config(
+        obs_shape=(3, 16, 16), channels=(8, 8), core_dim=16, core_alpha="log_spaced",
+        input_size=4, dpc_modulator=True, control_mod=True, intero_dim=2,
+    )
+    assert "dpc_mod" in c_cfg.names and "action_mod" in c_cfg.names and "intero" in c_cfg.names
+    assert c_cfg.spec("intero").parents == ("core",)

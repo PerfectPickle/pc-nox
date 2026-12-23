@@ -84,8 +84,10 @@ from pc_nox.models.graph.future_runners import _future_loss_one
 from pc_nox.models.graph.model import EligibilityTraces, GraphModel, States
 from pc_nox.models.graph.optim_utils import grouped_optimiser
 from pc_nox.utils.node_specs import (
+    add_action_modulator,
     add_dpc_modulator,
     add_highways,
+    add_interoceptive_node,
     add_k_bases,
     add_precision_modulator,
     auto_mod_dim,
@@ -442,6 +444,7 @@ def make_recommended_temporal_model(
     else:
         alpha_kwargs["alpha"] = None
 
+    use_action_mod = (action_dim > 0 and num_hidden >= 1) if enable_action_modulator is None else bool(enable_action_modulator)
     specs = make_tpch_specs(
         obs_dim=obs_dim,
         num_hidden=num_hidden,
@@ -459,25 +462,11 @@ def make_recommended_temporal_model(
         dpc_num_bases=num_bases,
         dpc_mod_rank=resolved_rank,
         control_mod=(action_dim > 0),
+        action_modulator=(use_action_mod and action_dim > 0),
         **alpha_kwargs,
     )
     if highway_every is not None and core_highway:
         specs = add_highways(specs, ("core",), sources="obs")
-    use_action_mod = (action_dim > 0 and num_hidden >= 1) if enable_action_modulator is None else bool(enable_action_modulator)
-    if use_action_mod and action_dim > 0:
-        fast_hidden = tuple(s.name for s in specs if s.kind == "tpch_hidden" and s.alpha is None)
-        if fast_hidden:
-            specs = add_dpc_modulator(
-                specs,
-                targets=fast_hidden,
-                name="action_mod",
-                dim=resolved_mod_dim,
-                mod_mode=mod_mode,
-                num_bases=num_bases,
-                mod_rank=resolved_rank,
-                dynamics_mode="static",
-                use_control_input=True,
-            )
     obs_spec = next(s for s in specs if s.name == "obs")
     obs_parent_dim = sum(prod(s.shape) for s in specs if s.name in obs_spec.parents)
     resolved_obs_prec = (
@@ -490,17 +479,8 @@ def make_recommended_temporal_model(
 
     resolved_intero_prec: Optional[float] = None
     if intero_dim > 0:
-        hidden_all = tuple(s.name for s in specs if s.kind == "tpch_hidden")
-        intero_parents = (hidden_all[-1], "core") if hidden_all else ("core",)
-        intero_parent_dim = sum(prod(s.shape) for s in specs if s.name in intero_parents)
-        resolved_intero_prec = (
-            auto_intero_precision(intero_dim, obs_dim, resolved_obs_prec, intero_parent_dim)
-            if intero_precision is None
-            else float(intero_precision)
-        )
-        specs = tuple(specs) + (
-            NodeSpec("intero", "tpch_obs", int(intero_dim), parents=intero_parents, clamped=True, td_precision=resolved_intero_prec),
-        )
+        specs = add_interoceptive_node(specs, intero_dim, td_precision=intero_precision)
+        resolved_intero_prec = float(next(s for s in specs if s.name == "intero").td_precision)
     if enable_precision_modulator:
         prec_opts = {"dynamics_mode": "sticky"} if precision_mod_kind == "dpc_modulator" else {}
         specs = add_precision_modulator(

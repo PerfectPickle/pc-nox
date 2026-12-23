@@ -101,3 +101,14 @@ step = make_memory_hierarchy_step(a_opt, latent_nodes, hier_cfg, param_optim=p_o
 
 model, opt_state, hier, info = step(model, hier, {"obs": frame_t}, param_opt_state=opt_state, key=jr.PRNGKey(t))
 ```
+
+---
+
+## Action-Conditioned 3-Tier Memory, Self-Healing Reconsolidation & Plug-'n-Play Calibration
+
+When `action_dim > 0` or `intero_dim > 0`, `build_temporal_system` and `build_conv_temporal_system` enable four additional integrations by default (see [action_and_multihorizon.md](action_and_multihorizon.md) for full math and experimental tables):
+
+1. **Action-Conditioned Keys (`action_key_conditioning=True`):** Both Tier 2 (`Titans/HOPE`) and Tier 3 (`W-MCAHN`) index $(z_{t-1}, s_a u_{t-1}) \to z_t$ with auto-derived `action_key_scale` $s_a = \operatorname{clip}(0.35\sqrt{D_z/D_a}, 0.5, 2.5)$, and `rollout_particles` / `plan_discrete_efe` automatically append scaled candidate actions when querying `wmcahn_memory` — enabling **1-shot episodic Active Inference** with frozen Tier-1 weights.
+2. **Interoceptive Surprise Monitoring (`intero_node="intero"`):** Tier-1/2/3 prediction error and arbitration incorporate unexpected interoceptive shocks/rewards alongside exteroceptive `obs` MSE.
+3. **Self-Healing W-MCAHN Reconsolidation (`ttl_mismatch_decay=0.5`):** Whenever a recalled Tier-3 slot underperforms lower tiers (`tier3_mse > 1.05 * best_lower_mse`), its TTL is decayed exponentially so stale early-epoch or pre-regime-shift slots self-prune (true systems consolidation).
+4. **Online Causal Tier-3 Trust (`adaptive_tier3_trust=True`) & Dimension Calibration:** Tracks causal hit-step error EWMAs (`tier3_hit_err_ewma` vs `tier1_on_t3_err_ewma`) in `MemoryHierarchyState` ($O(1)$ scalar overhead) to stand Tier 3 down on fuzzy unseen OOD geometry while preserving an exact-match override (`tier3_override_similarity=0.92`) for 1-shot episodic recall. `obs_td_precision`, `intero_precision`, `similarity_threshold`, `prior_precision` cap, and `prior_align_weight` are all auto-derived from architectural dimensions.

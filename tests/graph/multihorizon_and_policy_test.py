@@ -23,9 +23,13 @@ import optax
 import pytest
 
 from pc_nox.memory import (
+    MemoryHierarchyConfig,
+    WhitenedSequenceMemoryConfig,
     build_conv_temporal_system,
     build_temporal_system,
     make_recommended_temporal_model,
+    refresh_whitened_sequence_memory,
+    write_whitened_sequence_memory,
 )
 from pc_nox.models.graph import (
     BayesianHeadConfig,
@@ -42,10 +46,13 @@ from pc_nox.models.graph.multihorizon import (
     delayed_pc_grad_upper_subnetwork,
     get_anchor,
     horizon_prediction_loss,
+    init_bayesian_rf_horizon_head,
     init_horizon_buffer,
     log_dt_embedding,
     pool_spatial_target,
+    predict_bayesian_rf_horizon_head,
     push_horizon_buffer,
+    update_bayesian_rf_horizon_head,
 )
 from pc_nox.models.graph.policy import (
     DiscretePolicyHead,
@@ -280,3 +287,129 @@ def test_conv_tpch_compatibility():
         efe_kwargs={"target_obs": {"obs": obs_img}},
     )
     assert plan.action_probs.shape == (2,) and jnp.isfinite(plan.best_efe)
+
+
+def test_bayesian_rf_horizon_head_and_action_bank_rf():
+    """Verify continual-learning BayesianRandomFeatureHorizonHead and RF BayesianActionHorizonBank."""
+    specs = make_tpch_specs(obs_dim=4, num_hidden=1, min_width=10, alpha=None)
+    model = GraphModel(make_config(specs, input_size=3), key=jr.PRNGKey(0))
+    states = {k: jr.normal(jr.PRNGKey(i), v.shape) for i, (k, v) in enumerate(GraphModel.zero_activities(model.config).items())}
+    act = encode_discrete_action(1, 3)
+    target = jnp.asarray([0.2, -0.4, 0.6, -0.1], dtype=jnp.float32)
+
+    rf_head = init_bayesian_rf_horizon_head(
+        model, ("core", "h"), (4,), max_horizon=8, rf_dim=24, action_dim=3,
+        head_config=BayesianHeadConfig(cov_mode="sherman_morrison", prior_precision=2.0),
+        key=jr.PRNGKey(1),
+    )
+    pred0, bp0 = predict_bayesian_rf_horizon_head(rf_head, states, 4, action_cond=act)
+    assert pred0.mean.shape == (4,) and pred0.precision.shape == (4,)
+    assert jnp.isfinite(bp0.param_ig) and float(bp0.param_ig) >= 0.0
+
+    rf_head2 = update_bayesian_rf_horizon_head(rf_head, states, 4, target, action_cond=act, valid=jnp.asarray(True))
+    pred1, bp1 = predict_bayesian_rf_horizon_head(rf_head2, states, 4, action_cond=act)
+    assert float(jnp.mean((target - pred1.mean) ** 2)) < float(jnp.mean((target - pred0.mean) ** 2))
+    assert float(bp1.param_ig) <= float(bp0.param_ig) + 1e-5
+
+    bank = init_bayesian_action_horizon_bank(
+        model, ("core", "h"), num_actions=3, horizons=(1, 4), out_dim=1, rf_dim=24, key=jr.PRNGKey(2),
+    )
+    assert bank.rf_weight is not None and bank.rf_weight.shape[0] == 24
+    bank2 = update_action_horizon_bank(bank, states, jnp.asarray(1), 0, jnp.asarray([1.5]), jnp.asarray(True))
+    probs, efe_a, prag_a, epi_a = score_actions_from_bank(bank2, states, risk_fn=lambda m: -m[..., 0])
+    assert probs.shape == (3,) and jnp.isclose(jnp.sum(probs), 1.0, atol=1e-4)
+    assert bool(jnp.all(jnp.isfinite(efe_a))) and bool(jnp.all(epi_a >= 0.0))
+
+
+def test_action_conditioned_3tier_memory_intero_and_conv_integration():
+    """Verify action-conditioned Tier-2/Tier-3 keys, intero surprise monitoring, dual action_mod,
+    W-MCAHN refresh action-suffix preservation, and 3-tier conv system end-to-end."""
+    # 1. Dense 3-tier system with action_dim=3, intero_dim=2, action_key_conditioning=True
+    sys = build_temporal_system(
+        obs_dim=4, num_hidden=2, min_width=12,
+        enable_dpc_modulator=True, enable_action_modulator=True,
+        action_dim=3, intero_dim=2, intero_precision=5.0,
+        enable_titans_hope=True, enable_wmcahn=True,
+        param_optim=optax.adam(1e-3), n_infer_steps=6, prior_align_weight=0.5,
+        hier_config=MemoryHierarchyConfig(
+            action_key_conditioning=True, action_key_scale=1.25,
+            wmcahn_config=WhitenedSequenceMemoryConfig(
+                capacity=32, similarity_threshold=0.5, min_write_surprise=0.0,
+            ),
+        ),
+        key=jr.PRNGKey(0),
+    )
+    model, hier = sys.model, sys.hier_state
+    assert "action_mod" in model.nodes and "intero" in model.nodes
+    # Action-conditioned key_dim = latent_dim + action_dim
+    lat_dim = hier.wmcahn.values.shape[1]
+    assert hier.wmcahn.keys.shape[1] == lat_dim + 3
+    assert hier.titans.blocks[0].w1.shape[1] == lat_dim + 3
+    assert sys.hier_config.intero_node == "intero"
+
+    opt_s = optax.adam(1e-3).init(eqx.filter(model, eqx.is_array))
+    for t in range(4):
+        obs_d = {"obs": jr.normal(jr.PRNGKey(t), (4,)), "intero": jnp.asarray([0.5, -0.5])}
+        ctrl = encode_discrete_action(t % 3, 3)
+        model, opt_s, hier, info = sys.step_fn(
+            model, hier, obs_d, param_opt_state=opt_s, control_input=ctrl, key=jr.PRNGKey(100 + t),
+        )
+        assert jnp.isfinite(info["combined_mse"]) and jnp.isfinite(info["tier3_mse"])
+
+    # Verify plan_discrete_efe works with action-conditioned W-MCAHN + wmcahn_action_scale!
+    plan = plan_discrete_efe(
+        model, hier.states, num_actions=3, horizon=2, key=jr.PRNGKey(7),
+        method="exact", n_particles=4,
+        wmcahn_memory=(hier.wmcahn, sys.hier_config.wmcahn_config, sys.latent_nodes),
+        wmcahn_branch_k=3, wmcahn_blend=1.0, wmcahn_action_scale=1.25,
+        modulator_gates={"dpc_mod": jnp.asarray(0.0)},
+        efe_kwargs={"target_obs": {"intero": jnp.asarray([1.0, 1.0])}},
+    )
+    assert plan.action_probs.shape == (3,) and jnp.isfinite(plan.best_efe)
+
+    # Verify refresh_whitened_sequence_memory preserves action suffix when obs_anchor_dim > 0!
+    wm_cfg = WhitenedSequenceMemoryConfig(capacity=8, min_write_surprise=0.0)
+    from pc_nox.memory.whitened_sequence import init_whitened_sequence_memory
+    wm = init_whitened_sequence_memory(lat_dim, wm_cfg, key_dim=lat_dim + 3, obs_anchor_dim=4)
+    ctrl_tag = jnp.asarray([0.0, 1.25, 0.0], dtype=jnp.float32)
+    k_vec = jnp.concatenate([jnp.ones((lat_dim,)), ctrl_tag])
+    wm = write_whitened_sequence_memory(
+        wm, k_vec, jnp.ones((lat_dim,)), jnp.asarray(1.0), wm_cfg,
+        obs_key=jnp.ones((4,)), obs_val=jnp.zeros((4,)),
+    )
+    wm_ref = refresh_whitened_sequence_memory(
+        model, wm, sys.latent_nodes, activity_optim=optax.sgd(0.05), n_infer_steps=3, mem_config=wm_cfg,
+    )
+    assert jnp.allclose(wm_ref.keys[0, lat_dim:], ctrl_tag)
+
+    # Verify ttl_mismatch_decay prunes penalized stale slots cleanly
+    from pc_nox.memory.whitened_sequence import reconsolidate_whitened_sequence_memory
+    wm_decay_cfg = WhitenedSequenceMemoryConfig(capacity=8, ttl_mismatch_decay=0.5)
+    ttl_before = float(wm.ttl[0])
+    wm_pen = reconsolidate_whitened_sequence_memory(
+        wm, jnp.asarray(0, dtype=jnp.int32), jnp.asarray(False), wm_decay_cfg, penalize=jnp.asarray(True),
+    )
+    assert abs(float(wm_pen.ttl[0]) - 0.5 * ttl_before) < 1e-4
+
+    # 2. Conv 3-tier system with action_dim=4, intero_dim=2, dual dpc_mod + action_mod
+    csys = build_conv_temporal_system(
+        obs_shape=(3, 16, 16), channels=(8, 8), core_dim=16, top_spatial=4,
+        action_dim=4, intero_dim=2, bidirectional=True,
+        enable_dpc_modulator=True, enable_action_modulator=True,
+        enable_titans_hope=True, enable_wmcahn=True,
+        param_optim=optax.adam(1e-3), n_infer_steps=4, prior_align_weight=0.5,
+        key=jr.PRNGKey(1),
+    )
+    assert "action_mod" in csys.model.nodes and "intero" in csys.model.nodes
+    assert csys.hier_state.wmcahn.keys.shape[1] == csys.hier_state.wmcahn.values.shape[1] + 4
+    copt = optax.adam(1e-3).init(eqx.filter(csys.model, eqx.is_array))
+    cm, ch = csys.model, csys.hier_state
+    for t in range(3):
+        cm, copt, ch, cinfo = csys.step_fn(
+            cm, ch,
+            {"obs": jnp.zeros((3, 16, 16)), "intero": jnp.asarray([0.1, 0.9])},
+            param_opt_state=copt,
+            control_input=encode_discrete_action(t % 4, 4),
+            key=jr.PRNGKey(200 + t),
+        )
+        assert jnp.isfinite(cinfo["combined_mse"])

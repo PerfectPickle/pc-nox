@@ -88,6 +88,7 @@ class WhitenedSequenceMemoryConfig:
     ttl_decay_step: float = 0.0
     ttl_evict_threshold: float = 1.0
     ttl_recall_boost: float = 40.0
+    ttl_mismatch_decay: float = 1.0        # multiplier (<1.0 decays stale slots that hurt vs lower tiers)
     min_write_surprise: float = 0.0
     surprise_gated_writes: bool = False    # if True, only write transitions when online z-score >= write_z_threshold
     write_z_threshold: float = 1.0
@@ -118,6 +119,8 @@ class WhitenedSequenceMemoryConfig:
             raise ValueError(f"recall_mode must be one of {RECALL_MODES}, got {self.recall_mode!r}")
         if not (0.0 < self.ttl_decay_rate <= 1.0):
             raise ValueError(f"ttl_decay_rate must be in (0, 1], got {self.ttl_decay_rate}")
+        if not (0.0 < self.ttl_mismatch_decay <= 1.0):
+            raise ValueError(f"ttl_mismatch_decay must be in (0, 1], got {self.ttl_mismatch_decay}")
         if not (0.0 < self.surprise_ewma_decay <= 1.0):
             raise ValueError(f"surprise_ewma_decay must be in (0, 1], got {self.surprise_ewma_decay}")
 
@@ -174,38 +177,44 @@ def init_whitened_sequence_memory(
     dim: int,
     config: WhitenedSequenceMemoryConfig = WhitenedSequenceMemoryConfig(),
     *,
+    key_dim: Optional[int] = None,
     obs_anchor_dim: int = 0,
 ) -> WhitenedSequenceMemoryState:
     """Allocate an empty fixed-capacity `WhitenedSequenceMemoryState`.
 
     Args:
-        dim: Packed latent dimension $D$.
+        dim: Packed value (next-latent) dimension $D_{\\text{val}}$.
         config: Static `WhitenedSequenceMemoryConfig`.
+        key_dim: Optional key dimension $D_{\\text{key}}$ (defaults to `dim`).
+            Setting `key_dim = dim + action_dim` enables action-conditioned
+            `(z_{t-1}, u_{t-1}) -> z_t` episodic sequence recall.
         obs_anchor_dim: Optional flattened observation dimension to cache
             `(obs_{t-1}, obs_t)` per slot for drift-resistant key refresh via
             `refresh_whitened_sequence_memory`. Set `0` (default) to disable.
     """
-    cfg = resolve_wmcahn_config(dim, config)
+    kdim = int(dim) if key_dim is None else int(key_dim)
+    vdim = int(dim)
+    cfg = resolve_wmcahn_config(kdim, config)
     C = cfg.capacity
     inv_ridge = jnp.asarray(1.0 / cfg.whiten_ridge, dtype=jnp.float32)
     # Avoid allocating a D x D matrix when using O(D*r) low_rank_diag or unwhitened modes
     if cfg.whiten_mode == "sherman_morrison":
-        precision = jnp.eye(dim, dtype=jnp.float32) * inv_ridge
+        precision = jnp.eye(kdim, dtype=jnp.float32) * inv_ridge
     else:
         precision = jnp.ones((1, 1), dtype=jnp.float32)
 
-    r = min(int(cfg.whiten_rank), dim) if cfg.whiten_mode == "low_rank_diag" else 1
-    lr_diag = jnp.full((dim,), cfg.whiten_ridge, dtype=jnp.float32)
-    lr_factors = jnp.zeros((dim, r), dtype=jnp.float32)
+    r = min(int(cfg.whiten_rank), kdim) if cfg.whiten_mode == "low_rank_diag" else 1
+    lr_diag = jnp.full((kdim,), cfg.whiten_ridge, dtype=jnp.float32)
+    lr_factors = jnp.zeros((kdim, r), dtype=jnp.float32)
 
     return WhitenedSequenceMemoryState(
-        keys=jnp.zeros((C, dim), dtype=jnp.float32),
-        values=jnp.zeros((C, dim), dtype=jnp.float32),
+        keys=jnp.zeros((C, kdim), dtype=jnp.float32),
+        values=jnp.zeros((C, vdim), dtype=jnp.float32),
         ttl=jnp.zeros((C,), dtype=jnp.float32),
         valid=jnp.zeros((C,), dtype=jnp.bool_),
         recall_count=jnp.zeros((C,), dtype=jnp.int32),
         surprise=jnp.zeros((C,), dtype=jnp.float32),
-        mean=jnp.zeros((dim,), dtype=jnp.float32),
+        mean=jnp.zeros((kdim,), dtype=jnp.float32),
         precision=precision,
         lr_diag=lr_diag,
         lr_factors=lr_factors,
@@ -650,16 +659,32 @@ def reconsolidate_whitened_sequence_memory(
     slot_idx: Array,
     improved: Array,
     config: WhitenedSequenceMemoryConfig = WhitenedSequenceMemoryConfig(),
+    *,
+    penalize: Optional[Array] = None,
 ) -> WhitenedSequenceMemoryState:
-    """Boost TTL and increment `recall_count` of `slot_idx` when recall helped."""
-    do_boost = jnp.asarray(improved, dtype=jnp.bool_) & mem.valid[slot_idx]
+    """Boost TTL and increment `recall_count` of `slot_idx` when recall helped,
+    and optionally decay TTL by `config.ttl_mismatch_decay` when a recalled slot
+    was stale/misleading (`penalize=True` and `not improved`)."""
+    valid_slot = mem.valid[slot_idx]
+    do_boost = jnp.asarray(improved, dtype=jnp.bool_) & valid_slot
     boosted_ttl = jnp.minimum(mem.ttl[slot_idx] + config.ttl_recall_boost, config.ttl_max)
+
+    if penalize is not None and config.ttl_mismatch_decay < 1.0:
+        do_pen = (~do_boost) & jnp.asarray(penalize, dtype=jnp.bool_) & valid_slot
+        decayed_ttl = mem.ttl[slot_idx] * jnp.asarray(config.ttl_mismatch_decay, dtype=mem.ttl.dtype)
+        new_slot_ttl = jnp.where(do_boost, boosted_ttl, jnp.where(do_pen, decayed_ttl, mem.ttl[slot_idx]))
+        changed = do_boost | do_pen
+    else:
+        new_slot_ttl = jnp.where(do_boost, boosted_ttl, mem.ttl[slot_idx])
+        changed = do_boost
+
+    new_rc = jnp.where(do_boost, mem.recall_count[slot_idx] + 1, mem.recall_count[slot_idx])
     updated = WhitenedSequenceMemoryState(
         keys=mem.keys,
         values=mem.values,
-        ttl=mem.ttl.at[slot_idx].set(boosted_ttl),
+        ttl=mem.ttl.at[slot_idx].set(new_slot_ttl),
         valid=mem.valid,
-        recall_count=mem.recall_count.at[slot_idx].set(mem.recall_count[slot_idx] + 1),
+        recall_count=mem.recall_count.at[slot_idx].set(new_rc),
         surprise=mem.surprise,
         mean=mem.mean,
         precision=mem.precision,
@@ -672,7 +697,7 @@ def reconsolidate_whitened_sequence_memory(
         obs_keys=mem.obs_keys,
         obs_vals=mem.obs_vals,
     )
-    return jax.tree_util.tree_map(lambda a, b: jnp.where(do_boost, a, b), updated, mem)
+    return jax.tree_util.tree_map(lambda a, b: jnp.where(changed, a, b), updated, mem)
 
 
 def _update_online_surprise(
@@ -725,6 +750,7 @@ def refresh_whitened_sequence_memory(
     n_infer_steps: int = 15,
     obs_node: str = "obs",
     modulator_gates: Optional[Mapping[str, Array]] = None,
+    action_key_scale: float = 1.0,
 ) -> WhitenedSequenceMemoryState:
     """Re-encode stored observation anchors through updated `GraphModel` weights
     and rebuild whitening statistics to prevent representational drift.
@@ -742,38 +768,61 @@ def refresh_whitened_sequence_memory(
     a_opt = optax.sgd(0.15) if activity_optim is None else activity_optim
     obs_shape = model.config.spec(obs_node).shape
     zeros = GraphModel.zero_activities(model.config)
-    dim = mem.keys.shape[1]
+    kdim = mem.keys.shape[1]
+    vdim = mem.values.shape[1]
+    has_action_suffix = kdim > vdim
 
     @eqx.filter_jit
     def _refresh(m, mem_in):
         # Re-encode each slot's (obs_prev, obs_curr) pair through current model weights.
         # When consecutive valid slots chain (`obs_keys[i] == obs_vals[i-1]`), carry
         # the settled recurrent state forward so de-aliased history is preserved.
+        # If keys carry an action suffix (`kdim > vdim`), preserve that suffix unchanged.
+        zero_ctrl = (
+            jnp.zeros((m.config.input_size,), dtype=jnp.float32)
+            if m.config.input_size > 0
+            else None
+        )
+        inv_scale = 1.0 / max(float(action_key_scale), 1e-6)
+
         def encode_body(carry, slot_data):
             prev_st1, prev_obs_v, prev_valid = carry
-            ok_flat, ov_flat, is_v = slot_data
+            ok_flat, ov_flat, old_k, is_v = slot_data
             ok = jnp.reshape(ok_flat, obs_shape)
             ov = jnp.reshape(ov_flat, obs_shape)
+            raw_suffix = old_k[vdim:] if has_action_suffix else None
+            ctrl_i = (
+                raw_suffix * inv_scale
+                if (has_action_suffix and m.config.input_size == (kdim - vdim))
+                else zero_ctrl
+            )
 
             is_chained = prev_valid & is_v & (jnp.max(jnp.abs(ok_flat - prev_obs_v)) < 1e-5)
             st0_fresh = m.settle_scan(
-                a_opt, zeros, {obs_node: ok}, n_steps=n_infer_steps, modulator_gates=modulator_gates,
+                a_opt, zeros, {obs_node: ok}, control_input=zero_ctrl,
+                n_steps=n_infer_steps, modulator_gates=modulator_gates,
             )
             st0 = jax.tree_util.tree_map(lambda a, b: jnp.where(is_chained, a, b), prev_st1, st0_fresh)
             st1 = m.settle_scan(
-                a_opt, st0, {obs_node: ov}, n_steps=n_infer_steps, modulator_gates=modulator_gates,
+                a_opt, st0, {obs_node: ov}, control_input=ctrl_i,
+                n_steps=n_infer_steps, modulator_gates=modulator_gates,
             )
-            k_vec = pack_context(st0, nodes)
+            k_lat = pack_context(st0, nodes)
+            k_vec = jnp.concatenate([k_lat, raw_suffix]) if has_action_suffix else k_lat
             v_vec = pack_context(st1, nodes)
             return (st1, ov_flat, is_v), (k_vec, v_vec)
 
         init_enc = (zeros, jnp.zeros((mem_in.obs_vals.shape[1],), dtype=jnp.float32), jnp.asarray(False))
-        _, (new_k, new_v) = jax.lax.scan(encode_body, init_enc, (mem_in.obs_keys, mem_in.obs_vals, mem_in.valid))
+        _, (new_k, new_v) = jax.lax.scan(
+            encode_body, init_enc, (mem_in.obs_keys, mem_in.obs_vals, mem_in.keys, mem_in.valid)
+        )
         keys_out = jnp.where(mem_in.valid[:, None], new_k, mem_in.keys)
         vals_out = jnp.where(mem_in.valid[:, None], new_v, mem_in.values)
 
         # Rebuild fresh whitening stats cleanly over currently valid refreshed keys
-        fresh = init_whitened_sequence_memory(dim, mem_config, obs_anchor_dim=mem_in.obs_keys.shape[1])
+        fresh = init_whitened_sequence_memory(
+            vdim, mem_config, key_dim=kdim, obs_anchor_dim=mem_in.obs_keys.shape[1]
+        )
 
         def rebuild_body(carry, slot_data):
             mu_c, P_c, d_c, U_c, cnt_c = carry
@@ -826,8 +875,10 @@ def _decode_latent_to_obs(
     *,
     control_input: Optional[Array] = None,
     obs_node: str = "obs",
-) -> Tuple[States, Array]:
-    """Unpack recalled `latent_vec` into a full `States` dict and decode `obs_node`."""
+    return_all_y_hat: bool = False,
+):
+    """Unpack recalled `latent_vec` into a full `States` dict and decode `obs_node`
+    (or full `y_hat` dict when `return_all_y_hat=True`)."""
     recalled = unpack_context(model, latent_vec, latent_nodes)
     latent_set = set(latent_nodes)
     known: Dict[str, Array] = {}
@@ -847,7 +898,7 @@ def _decode_latent_to_obs(
         st_next[spec.name] = val
         known[spec.name] = val
     _, y_hat = model.predict(states_prev, st_next, control_input, None)
-    return st_next, y_hat[obs_node]
+    return st_next, (y_hat if return_all_y_hat else y_hat[obs_node])
 
 
 def memorise_sequence_oneshot(

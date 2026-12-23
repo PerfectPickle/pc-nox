@@ -327,6 +327,7 @@ def rollout_particles(
     wmcahn_memory: Optional[Tuple[Any, Any, Sequence[str]]] = None,
     wmcahn_branch_k: int = 4,
     wmcahn_blend: float = 1.0,
+    wmcahn_action_scale: float = 1.0,
     modulator_gates: Optional[Mapping[str, Array]] = None,
     attention_gains: Optional[AttentionGains] = None,
 ) -> ParticleRollout:
@@ -402,9 +403,16 @@ def rollout_particles(
             )
 
             # Optional Tier-3 W-MCAHN branch-aware multimodal jump
+            # Automatically appends `ctrl_t` when W-MCAHN was initialised with
+            # action-conditioned keys (`keys.shape[1] > q_prev.shape[0]`).
             if wm_state is not None:
                 step_key, k_br = jr.split(step_key)
                 q_prev = pack_context(s_prev, wm_nodes)
+                if ctrl_t is not None and wm_state.keys.shape[1] > q_prev.shape[0]:
+                    q_prev = jnp.concatenate([
+                        q_prev,
+                        jnp.asarray(wmcahn_action_scale, dtype=q_prev.dtype) * jnp.reshape(ctrl_t, (-1,)),
+                    ])
                 br = query_top_k_branches(wm_state, q_prev, k=wmcahn_branch_k, config=wm_cfg)
                 br_idx = jr.categorical(k_br, jnp.log(jnp.maximum(br.probs, 1e-12)))
                 chosen_lat = br.values[br_idx]
@@ -622,6 +630,7 @@ def evaluate_action_sequences(
     wmcahn_memory: Optional[Tuple[Any, Any, Sequence[str]]] = None,
     wmcahn_branch_k: int = 4,
     wmcahn_blend: float = 1.0,
+    wmcahn_action_scale: float = 1.0,
     modulator_gates: Optional[Mapping[str, Array]] = None,
     attention_gains: Optional[AttentionGains] = None,
     efe_kwargs: Optional[Mapping[str, Any]] = None,
@@ -645,6 +654,7 @@ def evaluate_action_sequences(
             wmcahn_memory=wmcahn_memory,
             wmcahn_branch_k=wmcahn_branch_k,
             wmcahn_blend=wmcahn_blend,
+            wmcahn_action_scale=wmcahn_action_scale,
             modulator_gates=modulator_gates,
             attention_gains=attention_gains,
         )
@@ -676,6 +686,9 @@ def plan_cem_efe(
         Mapping[str, Tuple[BayesianLinearHeadState, BayesianHeadConfig, Sequence[str]]]
     ] = None,
     wmcahn_memory: Optional[Tuple[Any, Any, Sequence[str]]] = None,
+    wmcahn_branch_k: int = 4,
+    wmcahn_blend: float = 1.0,
+    wmcahn_action_scale: float = 1.0,
     modulator_gates: Optional[Mapping[str, Array]] = None,
     attention_gains: Optional[AttentionGains] = None,
     efe_kwargs: Optional[Mapping[str, Any]] = None,
@@ -714,6 +727,9 @@ def plan_cem_efe(
             latent_noise_scale=latent_noise_scale,
             bayesian_heads=bayesian_heads,
             wmcahn_memory=wmcahn_memory,
+            wmcahn_branch_k=wmcahn_branch_k,
+            wmcahn_blend=wmcahn_blend,
+            wmcahn_action_scale=wmcahn_action_scale,
             modulator_gates=modulator_gates,
             attention_gains=attention_gains,
             efe_kwargs=efe_kwargs,

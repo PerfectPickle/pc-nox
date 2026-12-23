@@ -140,7 +140,8 @@ class NeuralMemoryBlock(eqx.Module):
         else:
             h = jax.nn.silu(jnp.matmul(self.w1, q_in, precision=_HI) + self.b1)
             delta = jnp.matmul(self.w2, h, precision=_HI) + self.b2
-        return self.residual_scale * q_flat + delta
+        out_dim = delta.shape[0]
+        return self.residual_scale * q_flat[:out_dim] + delta
 
 
 class TitansRecallResult(NamedTuple):
@@ -179,22 +180,30 @@ def resolve_titans_config(dim: int, config: TitansHopeConfig = TitansHopeConfig(
     return replace(config, hidden_dim=auto_titans_hidden_dim(dim))
 
 
-def _init_block(dim: int, config: TitansHopeConfig, key: PRNGKeyArray) -> NeuralMemoryBlock:
+def _init_block(
+    dim: int,
+    config: TitansHopeConfig,
+    key: PRNGKeyArray,
+    *,
+    key_dim: Optional[int] = None,
+) -> NeuralMemoryBlock:
+    in_dim = int(dim) if key_dim is None else int(key_dim)
+    out_dim = int(dim)
     k1, k2 = jr.split(key)
     if config.num_layers == 1:
-        w1 = jnp.zeros((dim, dim), dtype=jnp.float32)
-        b1 = jnp.zeros((dim,), dtype=jnp.float32)
+        w1 = jnp.zeros((out_dim, in_dim), dtype=jnp.float32)
+        b1 = jnp.zeros((out_dim,), dtype=jnp.float32)
         return NeuralMemoryBlock(
             w1=w1, b1=b1, w2=None, b2=None,
             normalize_keys=config.normalize_keys,
             residual_scale=config.residual_scale,
         )
-    H = auto_titans_hidden_dim(dim) if config.hidden_dim is None else config.hidden_dim
+    H = auto_titans_hidden_dim(max(in_dim, out_dim)) if config.hidden_dim is None else config.hidden_dim
     # Standard Kaiming/He scale on input projection, near-zero output projection so t=0 starts clean
-    w1 = jr.normal(k1, (H, dim), dtype=jnp.float32) * (1.0 / jnp.sqrt(float(dim)))
+    w1 = jr.normal(k1, (H, in_dim), dtype=jnp.float32) * (1.0 / jnp.sqrt(float(in_dim)))
     b1 = jnp.zeros((H,), dtype=jnp.float32)
-    w2 = jr.normal(k2, (dim, H), dtype=jnp.float32) * (0.01 / jnp.sqrt(float(H)))
-    b2 = jnp.zeros((dim,), dtype=jnp.float32)
+    w2 = jr.normal(k2, (out_dim, H), dtype=jnp.float32) * (0.01 / jnp.sqrt(float(H)))
+    b2 = jnp.zeros((out_dim,), dtype=jnp.float32)
     return NeuralMemoryBlock(
         w1=w1, b1=b1, w2=w2, b2=b2,
         normalize_keys=config.normalize_keys,
@@ -212,12 +221,26 @@ def init_titans_hope_memory(
     dim: int,
     config: TitansHopeConfig = TitansHopeConfig(),
     *,
+    key_dim: Optional[int] = None,
     key: PRNGKeyArray = jr.PRNGKey(0),
 ) -> TitansHopeMemoryState:
-    """Initialise a multi-frequency `TitansHopeMemoryState` for latent dimension `dim`."""
+    """Initialise a multi-frequency `TitansHopeMemoryState` mapping `key_dim` -> `dim`.
+
+    When `key_dim` is `None` (default), `key_dim == dim` (pure latent-to-latent memory).
+    Setting `key_dim = dim + action_dim` enables action-conditioned `(z_prev, u) -> z_curr`
+    associative recall while keeping the residual skip on `z_prev` (`q[:dim]`).
+    """
     L = len(config.chunk_periods)
     keys = jr.split(key, L)
-    blocks = tuple(_init_block(dim, config, keys[i]) for i in range(L))
+    kdim = int(dim) if key_dim is None else int(key_dim)
+    if config.agg_mode == "sequential":
+        # Block 0 consumes key_dim -> dim; subsequent blocks consume dim -> dim
+        blocks = tuple(
+            _init_block(dim, config, keys[i], key_dim=kdim if i == 0 else dim)
+            for i in range(L)
+        )
+    else:
+        blocks = tuple(_init_block(dim, config, keys[i], key_dim=kdim) for i in range(L))
     momentum = tuple(_zero_like_block(b) for b in blocks)
     grad_accum = tuple(_zero_like_block(b) for b in blocks)
     return TitansHopeMemoryState(

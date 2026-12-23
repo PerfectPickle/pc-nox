@@ -78,12 +78,14 @@ from pc_nox.models.graph.adaptive_dpc import (
     init_surprise_state,
     update_surprise_state,
 )
+from pc_nox.models.graph.config import NodeSpec
 from pc_nox.models.graph.future_runners import _future_loss_one
 from pc_nox.models.graph.model import EligibilityTraces, GraphModel, States
 from pc_nox.models.graph.optim_utils import grouped_optimiser
 from pc_nox.utils.node_specs import (
     add_dpc_modulator,
     add_highways,
+    add_k_bases,
     add_precision_modulator,
     auto_mod_dim,
     auto_mod_rank,
@@ -116,6 +118,7 @@ class MemoryHierarchyConfig:
         write_z_threshold=1.0,
         ttl_base=40.0,
         ttl_surprise_scale=80.0,
+        ttl_mismatch_decay=0.5,
         ttl_decay_rate=0.996,
         ttl_recall_boost=40.0,
         prior_precision=1.5,
@@ -127,6 +130,10 @@ class MemoryHierarchyConfig:
     surprise_z_temp: float = 0.5
     surprise_warmup_steps: int = 5
     surprise_ewma_decay: float = 0.05
+    action_key_conditioning: bool = True
+    action_key_scale: float = 1.0
+    intero_node: Optional[str] = None
+    intero_surprise_weight: float = 1.0
 
 
 class MemoryHierarchyState(eqx.Module):
@@ -308,12 +315,15 @@ def make_recommended_temporal_model(
     max_delay: Optional[float] = 15,
     max_delay_bottom: Optional[float] = None,
     enable_dpc_modulator: bool = True,
+    enable_action_modulator: Optional[bool] = None,
     mod_dim: Optional[int] = None,
     mod_mode: str = "gain",
     num_bases: int = 4,
     mod_rank: Optional[int] = None,
     dynamics_mode: str = "adaptive",
     action_dim: int = 0,
+    intero_dim: int = 0,
+    intero_precision: float = 5.0,
     bidirectional: Optional[bool] = None,
     td_precision: float = 1.0,
     bu_precision: float = 0.001,
@@ -378,6 +388,27 @@ def make_recommended_temporal_model(
     )
     if highway_every is not None and core_highway:
         specs = add_highways(specs, ("core",), sources="obs")
+    use_action_mod = (action_dim > 0 and num_hidden >= 1) if enable_action_modulator is None else bool(enable_action_modulator)
+    if use_action_mod and action_dim > 0:
+        fast_hidden = tuple(s.name for s in specs if s.kind == "tpch_hidden" and s.alpha is None)
+        if fast_hidden:
+            specs = add_dpc_modulator(
+                specs,
+                targets=fast_hidden,
+                name="action_mod",
+                dim=resolved_mod_dim,
+                mod_mode=mod_mode,
+                num_bases=num_bases,
+                mod_rank=resolved_rank,
+                dynamics_mode="static",
+                use_control_input=True,
+            )
+    if intero_dim > 0:
+        hidden_all = tuple(s.name for s in specs if s.kind == "tpch_hidden")
+        intero_parents = (hidden_all[-1], "core") if hidden_all else ("core",)
+        specs = tuple(specs) + (
+            NodeSpec("intero", "tpch_obs", int(intero_dim), parents=intero_parents, clamped=True, td_precision=float(intero_precision)),
+        )
     if enable_precision_modulator:
         prec_opts = {"dynamics_mode": "sticky"} if precision_mod_kind == "dpc_modulator" else {}
         specs = add_precision_modulator(
@@ -464,21 +495,25 @@ def init_memory_hierarchy(
     """Initialise the unified 3-tier `MemoryHierarchyState` for `model`."""
     nodes = default_latent_nodes(model) if latent_nodes is None else tuple(latent_nodes)
     dim = context_dim(model, nodes)
+    ctrl_dim = int(model.config.input_size)
+    use_act_key = bool(config.action_key_conditioning and ctrl_dim > 0)
+    key_dim = dim + ctrl_dim if use_act_key else dim
     obs_shape = model.config.spec(obs_node).shape
     obs_dim = prod(obs_shape)
 
-    titans_cfg = resolve_titans_config(dim, config.titans_config)
+    titans_cfg = resolve_titans_config(key_dim, config.titans_config)
     wm_cfg = resolve_wmcahn_config(
-        dim, config.wmcahn_config, low_rank_threshold=config.auto_low_rank_dim_threshold,
+        key_dim, config.wmcahn_config, low_rank_threshold=config.auto_low_rank_dim_threshold,
     )
-    if dim > config.auto_low_rank_dim_threshold and wm_cfg.whiten_mode == "sherman_morrison":
+    if key_dim > config.auto_low_rank_dim_threshold and wm_cfg.whiten_mode == "sherman_morrison":
         wm_cfg = replace(wm_cfg, whiten_mode="low_rank_diag")
     resolved_cfg = replace(config, titans_config=titans_cfg, wmcahn_config=wm_cfg)
 
-    titans_state = init_titans_hope_memory(dim, resolved_cfg.titans_config, key=key)
+    titans_state = init_titans_hope_memory(dim, resolved_cfg.titans_config, key_dim=key_dim, key=key)
     wmcahn_state = init_whitened_sequence_memory(
         dim,
         resolved_cfg.wmcahn_config,
+        key_dim=key_dim,
         obs_anchor_dim=obs_dim if resolved_cfg.cache_obs_anchors else 0,
     )
     surp_state = init_surprise_state(model)
@@ -511,12 +546,15 @@ def build_temporal_system(
     max_delay: Optional[float] = 15,
     max_delay_bottom: Optional[float] = None,
     enable_dpc_modulator: bool = True,
+    enable_action_modulator: Optional[bool] = None,
     enable_titans_hope: bool = True,
     enable_wmcahn: bool = True,
     mod_dim: Optional[int] = None,
     mod_mode: str = "gain",
     dynamics_mode: str = "adaptive",
     action_dim: int = 0,
+    intero_dim: int = 0,
+    intero_precision: float = 5.0,
     bidirectional: Optional[bool] = None,
     td_precision: float = 1.0,
     bu_precision: float = 0.001,
@@ -542,6 +580,7 @@ def build_temporal_system(
     pc_weight: float = 1.0,
     future_weight: float = 1.0,
     future_weights: Optional[Mapping[int, float]] = None,
+    prior_align_weight: float = 0.0,
     hier_config: Optional[MemoryHierarchyConfig] = None,
     latent_nodes: Optional[Sequence[str]] = None,
     key: PRNGKeyArray = jr.PRNGKey(0),
@@ -558,10 +597,13 @@ def build_temporal_system(
         max_delay=max_delay,
         max_delay_bottom=max_delay_bottom,
         enable_dpc_modulator=enable_dpc_modulator,
+        enable_action_modulator=enable_action_modulator,
         mod_dim=mod_dim,
         mod_mode=mod_mode,
         dynamics_mode=dynamics_mode,
         action_dim=action_dim,
+        intero_dim=intero_dim,
+        intero_precision=intero_precision,
         bidirectional=bidirectional,
         td_precision=td_precision,
         bu_precision=bu_precision,
@@ -589,6 +631,7 @@ def build_temporal_system(
         base_hcfg,
         enable_titans_hope=enable_titans_hope,
         enable_wmcahn=enable_wmcahn,
+        intero_node="intero" if (intero_dim > 0 and base_hcfg.intero_node is None) else base_hcfg.intero_node,
     )
     hier_state, nodes, resolved_hcfg = init_memory_hierarchy(
         model, latent_nodes=latent_nodes, config=base_hcfg, key=k_hier,
@@ -604,6 +647,7 @@ def build_temporal_system(
         pc_weight=pc_weight,
         future_weight=future_weight,
         future_weights=future_weights,
+        prior_align_weight=prior_align_weight,
     )
     meta = hierarchy_metadata(
         model,
@@ -644,9 +688,12 @@ def make_recommended_conv_temporal_model(
     top_spatial: int = 4,
     strides: Optional[Sequence[int]] = None,
     enable_dpc_modulator: bool = True,
+    enable_action_modulator: Optional[bool] = None,
     mod_dim: Optional[int] = None,
     dynamics_mode: str = "adaptive",
     action_dim: int = 0,
+    intero_dim: int = 0,
+    intero_precision: float = 20.0,
     bidirectional: Optional[bool] = None,
     td_precision: float = 1.0,
     bu_precision: float = 0.05,
@@ -715,6 +762,30 @@ def make_recommended_conv_temporal_model(
             dim=resolved_mod_dim,
             mod_mode="gain",
             dynamics_mode=dynamics_mode,
+        )
+    use_action_mod = (action_dim > 0) if enable_action_modulator is None else bool(enable_action_modulator)
+    if action_dim > 0 and core_dim is not None:
+        specs = add_k_bases(
+            specs, "core", mod_mode="low_rank", num_bases=4, mod_rank=auto_mod_rank(core_dim),
+            mod_channels=("rec",), mod_source="control_input",
+        )
+    if use_action_mod and action_dim > 0:
+        conv_targets = tuple(s.name for s in specs if s.kind == "tpch_conv")
+        if conv_targets:
+            specs = add_dpc_modulator(
+                specs,
+                targets=conv_targets,
+                name="action_mod",
+                dim=resolved_mod_dim,
+                mod_mode="gain",
+                dynamics_mode="static",
+                use_control_input=True,
+            )
+    if intero_dim > 0:
+        # Attach 1-D intero tail to flat-layout `core` (avoids 3-D/1-D spatial child conflicts under bPC)
+        intero_parent = ("core",) if core_dim is not None else (specs[0].name,)
+        specs = tuple(specs) + (
+            NodeSpec("intero", "tpch_obs", int(intero_dim), parents=intero_parent, clamped=True, td_precision=float(intero_precision)),
         )
     if enable_precision_modulator:
         prec_opts = {"dynamics_mode": "sticky"} if precision_mod_kind == "dpc_modulator" else {}
@@ -828,11 +899,14 @@ def build_conv_temporal_system(
     top_spatial: int = 4,
     strides: Optional[Sequence[int]] = None,
     enable_dpc_modulator: bool = True,
+    enable_action_modulator: Optional[bool] = None,
     enable_titans_hope: bool = True,
     enable_wmcahn: bool = True,
     mod_dim: Optional[int] = None,
     dynamics_mode: str = "adaptive",
     action_dim: int = 0,
+    intero_dim: int = 0,
+    intero_precision: float = 20.0,
     bidirectional: Optional[bool] = None,
     td_precision: float = 1.0,
     bu_precision: float = 0.05,
@@ -862,6 +936,7 @@ def build_conv_temporal_system(
     pc_weight: float = 1.0,
     future_weight: float = 1.0,
     future_weights: Optional[Mapping[int, float]] = None,
+    prior_align_weight: float = 0.0,
     hier_config: Optional[MemoryHierarchyConfig] = None,
     latent_nodes: Optional[Sequence[str]] = None,
     key: PRNGKeyArray = jr.PRNGKey(0),
@@ -886,9 +961,12 @@ def build_conv_temporal_system(
         top_spatial=top_spatial,
         strides=strides,
         enable_dpc_modulator=enable_dpc_modulator,
+        enable_action_modulator=enable_action_modulator,
         mod_dim=mod_dim,
         dynamics_mode=dynamics_mode,
         action_dim=action_dim,
+        intero_dim=intero_dim,
+        intero_precision=intero_precision,
         bidirectional=bidirectional,
         td_precision=td_precision,
         bu_precision=bu_precision,
@@ -920,6 +998,7 @@ def build_conv_temporal_system(
         base_hcfg,
         enable_titans_hope=enable_titans_hope,
         enable_wmcahn=enable_wmcahn,
+        intero_node="intero" if (intero_dim > 0 and base_hcfg.intero_node is None) else base_hcfg.intero_node,
     )
     hier_state, nodes, resolved_hcfg = init_memory_hierarchy(
         model, latent_nodes=latent_nodes, config=base_hcfg, key=k_hier,
@@ -935,6 +1014,7 @@ def build_conv_temporal_system(
         pc_weight=pc_weight,
         future_weight=future_weight,
         future_weights=future_weights,
+        prior_align_weight=prior_align_weight,
     )
     meta = hierarchy_metadata(
         model,
@@ -1088,6 +1168,7 @@ def make_memory_hierarchy_step(
     pc_weight: float = 1.0,
     future_weight: float = 1.0,
     future_weights: Optional[Mapping[int, float]] = None,
+    prior_align_weight: float = 0.0,
 ):
     """Build a single JIT-compiled online step executing the full 3-tier hierarchy.
 
@@ -1123,7 +1204,15 @@ def make_memory_hierarchy_step(
         # 1. Tier 1 unassisted prior & online adaptive surprise gates
         st_prior = model.init_activities(states_prev, control_input, observation, "td")
         _, y_hat_t1 = model.predict(states_prev, st_prior, control_input, observation)
-        tier1_mse = jnp.mean((obs_curr - y_hat_t1[obs_node]) ** 2)
+        intero_name = config.intero_node
+        has_intero = (intero_name is not None) and (intero_name in observation) and (intero_name in y_hat_t1)
+        intero_w = float(config.intero_surprise_weight)
+        tier1_obs_mse = jnp.mean((obs_curr - y_hat_t1[obs_node]) ** 2)
+        tier1_mse = (
+            tier1_obs_mse + intero_w * jnp.mean((observation[intero_name] - y_hat_t1[intero_name]) ** 2)
+            if has_intero
+            else tier1_obs_mse
+        )
 
         gates, raw_errors = compute_surprise_gates(
             model, hier_state.surprise, observation, y_hat_t1,
@@ -1140,13 +1229,35 @@ def make_memory_hierarchy_step(
 
         energy_before = model.energy_fn(states_prev, st_prior, observation, control_input, modulator_gates=mod_gates)
         z_prev = pack_context(states_prev, nodes)
+        # Action-conditioned key `(z_prev, action_scale * control_input)` when enabled & action_dim > 0
+        use_act_key = (
+            config.action_key_conditioning
+            and (model.config.input_size > 0)
+            and (hier_state.wmcahn.keys.shape[1] > z_prev.shape[0])
+        )
+        if use_act_key:
+            ctrl_vec = (
+                jnp.zeros((model.config.input_size,), dtype=z_prev.dtype)
+                if control_input is None
+                else jnp.reshape(jnp.asarray(control_input, dtype=z_prev.dtype), (model.config.input_size,))
+            )
+            mem_key = jnp.concatenate([z_prev, float(config.action_key_scale) * ctrl_vec])
+        else:
+            mem_key = z_prev
 
         # 2. Query Tier 2 (Titans/HOPE CMS)
-        t2_res = query_titans_hope_memory(hier_state.titans, z_prev, config.titans_config)
-        _, y_hat_t2 = _decode_latent_to_obs(
-            model, states_prev, t2_res.value, nodes, control_input=control_input, obs_node=obs_node,
+        t2_res = query_titans_hope_memory(hier_state.titans, mem_key, config.titans_config)
+        _, y_hat_t2_all = _decode_latent_to_obs(
+            model, states_prev, t2_res.value, nodes, control_input=control_input,
+            obs_node=obs_node, return_all_y_hat=True,
         )
-        tier2_mse = jnp.mean((obs_curr - y_hat_t2) ** 2)
+        y_hat_t2 = y_hat_t2_all[obs_node]
+        tier2_obs_mse = jnp.mean((obs_curr - y_hat_t2) ** 2)
+        tier2_mse = (
+            tier2_obs_mse + intero_w * jnp.mean((observation[intero_name] - y_hat_t2_all[intero_name]) ** 2)
+            if has_intero
+            else tier2_obs_mse
+        )
 
         # 3. Query Tier 3 (Upgraded W-MCAHN) using residual lower-tier error
         best_lower_mse = jnp.minimum(
@@ -1159,12 +1270,19 @@ def make_memory_hierarchy_step(
         )
         wm_state = jax.tree_util.tree_map(lambda a, b: jnp.where(has_prev, a, b), wm_upd_surp, wm_state)
 
-        t3_res = query_whitened_sequence_memory(wm_state, z_prev, config.wmcahn_config, key=key)
+        t3_res = query_whitened_sequence_memory(wm_state, mem_key, config.wmcahn_config, key=key)
         t3_hit = jnp.asarray(config.enable_wmcahn) & t3_res.hit & has_prev
-        _, y_hat_t3 = _decode_latent_to_obs(
-            model, states_prev, t3_res.value, nodes, control_input=control_input, obs_node=obs_node,
+        _, y_hat_t3_all = _decode_latent_to_obs(
+            model, states_prev, t3_res.value, nodes, control_input=control_input,
+            obs_node=obs_node, return_all_y_hat=True,
         )
-        tier3_mse = jnp.mean((obs_curr - y_hat_t3) ** 2)
+        y_hat_t3 = y_hat_t3_all[obs_node]
+        tier3_obs_mse = jnp.mean((obs_curr - y_hat_t3) ** 2)
+        tier3_mse = (
+            tier3_obs_mse + intero_w * jnp.mean((observation[intero_name] - y_hat_t3_all[intero_name]) ** 2)
+            if has_intero
+            else tier3_obs_mse
+        )
 
         # 4. Confidence-arbitrated routing across the 3 tiers
         t2_beats_t1 = (
@@ -1235,6 +1353,18 @@ def make_memory_hierarchy_step(
                 grads_pc = model.param_grad(
                     states_prev, states_curr, observation, control_input, modulator_gates=mod_gates,
                 )
+            if prior_align_weight > 0.0:
+                closed_g = {n: jnp.asarray(0.0, dtype=jnp.float32) for n in (mod_gates or {})} or None
+                def _prior_align_loss(m):
+                    sn = m.init_activities(states_prev, control_input, None, "td", modulator_gates=closed_g)
+                    _, yh = m.predict(states_prev, sn, control_input, None, modulator_gates=closed_g)
+                    loss = 0.5 * jnp.sum((obs_curr - yh[obs_node]) ** 2)
+                    if has_intero:
+                        loss = loss + 0.5 * intero_w * jnp.sum((observation[intero_name] - yh[intero_name]) ** 2)
+                    return jnp.where(has_prev, loss, 0.0)
+                grads_pa = eqx.filter_grad(_prior_align_loss)(model)
+                grads_pc = jax.tree_util.tree_map(lambda a, b: a + float(prior_align_weight) * b, grads_pc, grads_pa)
+
             if horizons:
                 if anchors is None or valid is None:
                     raise ValueError("`anchors` and `valid` must be supplied when `future_horizons` is non-empty.")
@@ -1253,28 +1383,30 @@ def make_memory_hierarchy_step(
                 model, anchors, valid, observation, control_input, horizons, h_weights,
             )
 
-        # 7. Update Tier 2 (Titans/HOPE CMS) online with surprise signal
+        # 7. Update Tier 2 (Titans/HOPE CMS) online with surprise signal (action-conditioned key)
         if config.enable_titans_hope:
             surp_sig = jnp.maximum(max_gate, jax.nn.sigmoid(surprise_z - 1.0))
             titans_next, t2_lat_mse = update_titans_hope_memory(
-                hier_state.titans, z_prev, z_curr, config.titans_config,
+                hier_state.titans, mem_key, z_curr, config.titans_config,
                 surprise_gate=surp_sig, should_update=has_prev,
             )
         else:
             titans_next = hier_state.titans
             t2_lat_mse = jnp.asarray(0.0, dtype=jnp.float32)
 
-        # 8. Update Tier 3 (W-MCAHN: reconsolidate, residual-gated write, TTL decay)
+        # 8. Update Tier 3 (W-MCAHN: reconsolidate + stale-slot pruning, residual-gated write, TTL decay)
         if config.enable_wmcahn:
             t3_improved = t3_hit & (tier3_mse < best_lower_mse * 0.98)
+            t3_mismatch = t3_hit & (tier3_mse > best_lower_mse * 1.05)
             wm_state = reconsolidate_whitened_sequence_memory(
                 wm_state, t3_res.top_idx, t3_improved, config.wmcahn_config,
+                penalize=t3_mismatch,
             )
             write_gate = has_prev
             if config.wmcahn_config.surprise_gated_writes:
                 write_gate = write_gate & is_surprising
             wm_state = write_whitened_sequence_memory(
-                wm_state, z_prev, z_curr, best_lower_mse, config.wmcahn_config,
+                wm_state, mem_key, z_curr, best_lower_mse, config.wmcahn_config,
                 should_write=write_gate,
                 obs_key=hier_state.prev_obs if config.cache_obs_anchors else None,
                 obs_val=obs_curr if config.cache_obs_anchors else None,

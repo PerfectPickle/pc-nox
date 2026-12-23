@@ -160,6 +160,9 @@ def plan_discrete_efe(
         Mapping[str, Tuple[Any, Any, Sequence[str]]]
     ] = None,
     wmcahn_memory: Optional[Tuple[Any, Any, Sequence[str]]] = None,
+    wmcahn_branch_k: int = 4,
+    wmcahn_blend: float = 1.0,
+    wmcahn_action_scale: float = 1.0,
     modulator_gates: Optional[Mapping[str, Array]] = None,
     attention_gains: Optional[AttentionGains] = None,
     efe_kwargs: Optional[Mapping[str, Any]] = None,
@@ -204,6 +207,9 @@ def plan_discrete_efe(
                 latent_noise_scale=latent_noise_scale,
                 bayesian_heads=bayesian_heads,
                 wmcahn_memory=wmcahn_memory,
+                wmcahn_branch_k=wmcahn_branch_k,
+                wmcahn_blend=wmcahn_blend,
+                wmcahn_action_scale=wmcahn_action_scale,
                 modulator_gates=modulator_gates,
                 attention_gains=attention_gains,
             )
@@ -444,6 +450,8 @@ class BayesianActionHorizonBank(eqx.Module):
     """
 
     heads: BayesianLinearHeadState       # batched PyTree with leading axes (A, M, ...)
+    rf_weight: Optional[Array]           # optional (rf_dim, z_dim) fixed random nonlinear basis
+    rf_bias: Optional[Array]             # optional (rf_dim,) fixed random bias
     source_nodes: Tuple[str, ...] = eqx.field(static=True)
     num_actions: int = eqx.field(static=True)
     horizons: Tuple[int, ...] = eqx.field(static=True)
@@ -458,16 +466,36 @@ def init_bayesian_action_horizon_bank(
     horizons: Sequence[int],
     out_dim: int,
     *,
+    rf_dim: Optional[int] = None,
+    key: PRNGKeyArray = jr.PRNGKey(0),
     head_config: BayesianHeadConfig = BayesianHeadConfig(
         cov_mode="auto", prior_precision=1.0, alpha0=2.0, beta0=0.5, forgetting=0.995
     ),
     dtype=jnp.float32,
 ) -> BayesianActionHorizonBank:
-    """Initialise a `(num_actions, len(horizons))` conjugate Bayesian predictor bank."""
+    """Initialise a `(num_actions, len(horizons))` conjugate Bayesian predictor bank.
+
+    When `rf_dim` is set (e.g. `128`), precedes the conjugate Bayesian heads with a
+    fixed nonlinear random-feature basis $\\phi(z) = \\tanh(W_{\\text{rf}} z + b_{\\text{rf}})$,
+    unlocking nonlinear spatial/visual policies (e.g. `CarRacing-v3`) with zero
+    representation drift and exact continual-learning covariance protection.
+    """
     cfg = getattr(model_or_config, "config", model_or_config)
     nodes = tuple(source_nodes)
     hs = tuple(sorted(set(int(h) for h in horizons)))
-    in_dim = sum(int(math.prod(cfg.spec(n).shape)) for n in nodes)
+    z_dim = sum(int(math.prod(cfg.spec(n).shape)) for n in nodes)
+    if rf_dim is not None:
+        if rf_dim < 1:
+            raise ValueError(f"rf_dim must be >= 1, got {rf_dim}")
+        kw, kb = jr.split(key)
+        rf_w = jr.normal(kw, (int(rf_dim), z_dim), dtype=dtype) / math.sqrt(z_dim)
+        rf_b = jr.uniform(kb, (int(rf_dim),), minval=-0.5, maxval=0.5, dtype=dtype)
+        in_dim = int(rf_dim)
+    else:
+        rf_w = None
+        rf_b = None
+        in_dim = z_dim
+
     single_state, resolved_cfg = init_bayesian_linear_head(in_dim, out_dim, head_config, dtype=dtype)
     batched = jax.tree_util.tree_map(
         lambda a: jnp.broadcast_to(a[None, None, ...], (int(num_actions), len(hs)) + a.shape).copy(),
@@ -475,12 +503,21 @@ def init_bayesian_action_horizon_bank(
     )
     return BayesianActionHorizonBank(
         heads=batched,
+        rf_weight=rf_w,
+        rf_bias=rf_b,
         source_nodes=nodes,
         num_actions=int(num_actions),
         horizons=hs,
         out_dim=int(out_dim),
         head_config=resolved_cfg,
     )
+
+
+def _bank_feature(bank: BayesianActionHorizonBank, states: Mapping[str, Array]) -> Array:
+    z = extract_graph_features(states, bank.source_nodes)
+    if bank.rf_weight is not None and bank.rf_bias is not None:
+        return jnp.tanh(jnp.matmul(bank.rf_weight, z, precision=jax.lax.Precision.HIGHEST) + bank.rf_bias)
+    return z
 
 
 def predict_action_horizon_bank(
@@ -494,7 +531,7 @@ def predict_action_horizon_bank(
         param_igs: `(A, M)` non-negative epistemic novelty
         aleatoric_vars: `(A, M, out_dim)`
     """
-    feat = extract_graph_features(states, bank.source_nodes)
+    feat = _bank_feature(bank, states)
 
     def _pred_one(h_state):
         pr = predict_bayesian_linear_head(h_state, feat, bank.head_config)
@@ -513,7 +550,7 @@ def update_action_horizon_bank(
 ) -> BayesianActionHorizonBank:
     """Update the single `(action_idx, horizon_idx)` conjugate Bayesian head in-place
     (pure JAX, gated by `valid`)."""
-    feat = extract_graph_features(anchor_states, bank.source_nodes)
+    feat = _bank_feature(bank, anchor_states)
     a_i = jnp.asarray(action_idx, dtype=jnp.int32)
     h_i = int(horizon_idx)
     cur_head = jax.tree_util.tree_map(lambda arr: arr[a_i, h_i], bank.heads)

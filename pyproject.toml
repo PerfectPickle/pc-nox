@@ -1,7 +1,7 @@
 [project]
 name = "pc-nox"
-version = "0.3"
-description = "Equinox / JAX implementations of deep, bidirectional, and temporal Predictive Coding architectures built around a unified GraphModel (tPC-H, DPC fusions, bPC, HEP, Meta-PCN, Auxiliary Skip Neurons, Episodic & Sequence Memory)."
+version = "0.3.0"
+description = "Equinox / JAX implementations of deep, bidirectional, and temporal Predictive Coding architectures built around a unified GraphModel (tPC-H, DPC fusions, bPC, HEP, Meta-PCN, 3-Tier Memory, Uncertainty Pillars, Explicit Multi-Horizon Forecasting & Active Inference)."
 readme = "README.md"
 requires-python = ">=3.12,<3.13"
 license = "MIT"
@@ -22,7 +22,10 @@ keywords = [
     "meta-pcn",
     "dynamic-predictive-coding",
     "episodic-memory",
-    "hopfield-networks"
+    "hopfield-networks",
+    "active-inference",
+    "multi-horizon-forecasting",
+    "continual-learning"
 ]
 classifiers = [
     "Intended Audience :: Developers",

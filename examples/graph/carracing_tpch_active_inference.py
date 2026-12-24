@@ -99,10 +99,12 @@ from pc_nox.models.graph import (
     pool_spatial_target,
     predict_bayesian_rf_horizon_head,
     push_horizon_buffer,
+    rollout_particles,
     score_actions_from_bank,
     update_action_horizon_bank,
     update_bayesian_rf_horizon_head,
 )
+from pc_nox.models.graph.policy import sequences_to_control
 
 # CarRacing-v3 discrete actions: 0=noop, 1=right, 2=left, 3=gas, 4=brake
 NUM_ACTIONS = 5
@@ -287,6 +289,84 @@ def save_video(frames: List[np.ndarray], path: Path, fps: int = 30) -> Optional[
             return None
 
 
+def chw_to_uint8_tile(img_chw: np.ndarray, tile_size: int = 112) -> np.ndarray:
+    """Convert a `(3, H, W)` float image in `[-0.5, 0.5]` to a crisp nearest-upscaled `(tile, tile, 3)` uint8 RGB tile."""
+    rgb = np.clip((np.asarray(img_chw, dtype=np.float32) + 0.5) * 255.0, 0.0, 255.0).astype(np.uint8)
+    hwc = np.transpose(rgb, (1, 2, 0))
+    scale = max(1, tile_size // hwc.shape[0])
+    up = np.repeat(np.repeat(hwc, scale, axis=0), scale, axis=1)
+    return up[:tile_size, :tile_size]
+
+
+def make_imagination_strip(
+    actual_chw: np.ndarray,
+    wm_pred_chw: np.ndarray,
+    imagined_h_chw: np.ndarray,
+    mh_far_chw: np.ndarray,
+    *,
+    tile_size: int = 112,
+    border: int = 4,
+) -> np.ndarray:
+    """Assemble horizontal strip `[Actual | WM 1-step | Imag t+1 .. t+H | Explicit MH t+H_max]`."""
+    tiles = [
+        chw_to_uint8_tile(actual_chw, tile_size),
+        chw_to_uint8_tile(wm_pred_chw, tile_size),
+    ]
+    for h_i in range(imagined_h_chw.shape[0]):
+        tiles.append(chw_to_uint8_tile(imagined_h_chw[h_i], tile_size))
+    tiles.append(chw_to_uint8_tile(mh_far_chw, tile_size))
+
+    sep = np.full((tile_size, border, 3), 30, dtype=np.uint8)
+    parts: List[np.ndarray] = []
+    for i, tile in enumerate(tiles):
+        if i > 0:
+            parts.append(sep)
+        parts.append(tile)
+    return np.concatenate(parts, axis=1)
+
+
+def save_counterfactual_storyboard(
+    actual_chw: np.ndarray,
+    counterfactuals: List[Tuple[str, np.ndarray]],
+    path: Path,
+    *,
+    title: str = "",
+) -> Optional[Path]:
+    """Save a labelled PNG grid comparing multi-step imagined frames across candidate actions."""
+    if not counterfactuals:
+        return None
+    path.parent.mkdir(parents=True, exist_ok=True)
+    try:
+        import matplotlib
+        matplotlib.use("Agg")
+        import matplotlib.pyplot as plt
+
+        n_rows = len(counterfactuals)
+        n_h = counterfactuals[0][1].shape[0]
+        fig, axes = plt.subplots(n_rows, n_h + 1, figsize=(2.1 * (n_h + 1), 2.2 * n_rows), squeeze=False)
+        actual_tile = chw_to_uint8_tile(actual_chw, 112)
+        for r_idx, (act_label, roll_chw) in enumerate(counterfactuals):
+            axes[r_idx, 0].imshow(actual_tile)
+            axes[r_idx, 0].set_ylabel(act_label, fontsize=10, fontweight="bold")
+            if r_idx == 0:
+                axes[r_idx, 0].set_title("Actual t", fontsize=10)
+            axes[r_idx, 0].set_xticks([]); axes[r_idx, 0].set_yticks([])
+            for h_i in range(n_h):
+                axes[r_idx, h_i + 1].imshow(chw_to_uint8_tile(roll_chw[h_i], 112))
+                if r_idx == 0:
+                    axes[r_idx, h_i + 1].set_title(f"Imag t+{h_i + 1}", fontsize=10)
+                axes[r_idx, h_i + 1].set_xticks([]); axes[r_idx, h_i + 1].set_yticks([])
+        if title:
+            fig.suptitle(title, fontsize=11)
+        fig.tight_layout()
+        fig.savefig(str(path), dpi=130)
+        plt.close(fig)
+        return path
+    except Exception as exc:
+        print(f"  [imagination] Could not save storyboard ({exc})", flush=True)
+        return None
+
+
 # --------------------------------------------------------------------------- #
 # 3. Homeostatic Signal & Exploration Prior
 # --------------------------------------------------------------------------- #
@@ -444,10 +524,37 @@ def run(args: argparse.Namespace, run_dir: Path) -> None:
             terminal_efe_fn=terminal_bootstrap,
         )
         if greedy:
-            return plan.best_action, plan.action_probs, jnp.asarray(0.0, dtype=jnp.float32)
+            return plan.best_action, plan.action_probs, jnp.asarray(0.0, dtype=jnp.float32), plan.best_sequence
         mixed = (1.0 - explore_eps) * plan.action_probs + explore_eps * gas_prior
         act = jr.categorical(jr.fold_in(rng_k, 1), jnp.log(jnp.maximum(mixed, 1e-8)))
-        return act, plan.action_probs, jnp.asarray(0.0, dtype=jnp.float32)
+        return act, plan.action_probs, jnp.asarray(0.0, dtype=jnp.float32), plan.best_sequence
+
+    @eqx.filter_jit
+    def imagine_sequence_frames(m, wm_state, states, seq_ints, rng_k):
+        """Open-loop imagination rollout returning mean predicted RGB frames `(H, 3, 28, 28)`."""
+        ctrl_seq = sequences_to_control(
+            seq_ints[None, :],
+            NUM_ACTIONS,
+            extra_control=jnp.full((NUM_ACTIONS,), 1.0 / NUM_ACTIONS, dtype=jnp.float32),
+        )[0]
+        wm_arg = (wm_state, wm_cfg, latent_nodes) if args.use_3tier else None
+        roll = rollout_particles(
+            m,
+            states,
+            control_seq=ctrl_seq,
+            key=rng_k,
+            n_particles=args.efe_particles,
+            wmcahn_memory=wm_arg,
+            wmcahn_action_scale=wm_act_scale,
+            modulator_gates=closed_gates,
+        )
+        return jnp.mean(roll.obs_preds["obs"], axis=0)  # (H, 3, 28, 28)
+
+    @eqx.filter_jit
+    def predict_mh_far_rgb(hd, states, ctrl_next):
+        """Explicit non-rollout multi-horizon `(3, 7, 7)` RGB forecast at `max_h` steps ahead."""
+        pred, _ = predict_bayesian_rf_horizon_head(hd, states, max_h, action_cond=ctrl_next)
+        return jnp.reshape(pred.mean[: 3 * 7 * 7], (3, 7, 7))
 
     @eqx.filter_jit
     def update_bank_one(bk, anc_states, a_idx, targets_m):
@@ -477,6 +584,7 @@ def run(args: argparse.Namespace, run_dir: Path) -> None:
         eval_t1, eval_comb, eval_t2, eval_t3, eval_trust = [], [], [], [], []
         eval_mh_list, action_counts = [], np.zeros(NUM_ACTIONS, dtype=np.int64)
         saved_paths: List[Path] = []
+        imag_h = args.efe_horizon if args.controller == "efe" else args.imagination_horizon
 
         for idx in range(args.eval_episodes):
             track_seed = 10_000 + idx  # fixed unseen tracks for apples-to-apples comparisons!
@@ -486,26 +594,55 @@ def run(args: argparse.Namespace, run_dir: Path) -> None:
             ctrl = jnp.zeros((2 * NUM_ACTIONS,), dtype=jnp.float32)
             ep_id = jnp.asarray(idx, dtype=jnp.int32)
             video_frames: List[np.ndarray] = [rgb0] if (rgb0 is not None and idx == 0) else []
+            imag_frames: List[np.ndarray] = []
+            cf_saved_path: Optional[Path] = None
             if idx == 0 and rgb0 is not None:
                 viewer.show(rgb0, caption=f"pc-nox CarRacing Eval | Ep {ep_completed} | Track {idx + 1}")
 
             ep_ret = 0.0
             speeds, ontracks = [], []
             for st_i in range(args.max_steps):
-                key, ks, ka = jr.split(key, 3)
+                key, ks, ka, ki = jr.split(key, 4)
                 o_j, i_j = jnp.asarray(o_np), jnp.asarray(i_np)
                 _, _, h_eval, info = sys_obj.step_fn(
                     model, h_eval, {"obs": o_j, "intero": i_j},
                     param_opt_state=None, control_input=ctrl, key=ks,
                 )
                 if args.controller == "efe":
-                    a_j, probs, _ = select_action_efe(model, h_eval.wmcahn, bank, h_eval.states, ka, jnp.asarray(0.0), True)
+                    a_j, probs, _, best_seq = select_action_efe(
+                        model, h_eval.wmcahn, bank, h_eval.states, ka, jnp.asarray(0.0), True
+                    )
                 else:
                     a_j, probs, _ = select_action_bank(bank, h_eval.states, ka, jnp.asarray(0.0), True)
+                    best_seq = jnp.full((imag_h,), a_j, dtype=jnp.int32)
                 a = int(a_j)
                 action_counts[a] += 1
                 next_ctrl = encode_discrete_action(a, NUM_ACTIONS, extra_features=probs)
                 _, buf, mh_mse = step_mh_forecaster(mh_head, buf, h_eval.states, next_ctrl, o_j, i_j, ep_id, False)
+
+                # Capture visual imagination strip & mid-episode Left/Gas/Right counterfactuals on track 0
+                if idx == 0 and args.save_imagination:
+                    imag_rgb = np.asarray(imagine_sequence_frames(model, h_eval.wmcahn, h_eval.states, best_seq, ki))
+                    mh_far_rgb = np.asarray(predict_mh_far_rgb(mh_head, h_eval.states, next_ctrl))
+                    imag_frames.append(
+                        make_imagination_strip(o_np, np.asarray(info["y_hat_combined"]), imag_rgb, mh_far_rgb)
+                    )
+                    if cf_saved_path is None and st_i == min(30, max(args.max_steps // 2, 1)):
+                        cf_rows = []
+                        for cf_name, cf_a in (("Left (a=2)", 2), ("Gas (a=3)", 3), ("Right (a=1)", 1)):
+                            cf_seq = jnp.full((imag_h,), cf_a, dtype=jnp.int32)
+                            cf_roll = np.asarray(
+                                imagine_sequence_frames(model, h_eval.wmcahn, h_eval.states, cf_seq, jr.fold_in(ki, cf_a))
+                            )
+                            cf_rows.append((cf_name, cf_roll))
+                        cf_saved_path = save_counterfactual_storyboard(
+                            o_np,
+                            cf_rows,
+                            run_dir / "videos" / f"eval_ep{ep_completed:04d}_counterfactual.png",
+                            title=f"pc-nox Counterfactual Imagination | Ep {ep_completed}, Step {st_i}",
+                        )
+                        if cf_saved_path is not None:
+                            saved_paths.append(cf_saved_path)
 
                 if st_i >= 1:
                     eval_t1.append(float(info["tier1_mse"]))
@@ -536,6 +673,12 @@ def run(args: argparse.Namespace, run_dir: Path) -> None:
                 vid_out = save_video(video_frames, run_dir / "videos" / f"eval_ep{ep_completed:04d}.mp4", fps=30)
                 if vid_out is not None:
                     saved_paths.append(vid_out)
+            if idx == 0 and args.save_imagination and imag_frames:
+                # 1 agent step = action_repeat frames -> ~8-10 FPS matches real-time playback speed
+                imag_fps = max(6, round(30 / max(args.action_repeat, 1)))
+                imag_out = save_video(imag_frames, run_dir / "videos" / f"eval_ep{ep_completed:04d}_imagination.mp4", fps=imag_fps)
+                if imag_out is not None:
+                    saved_paths.append(imag_out)
 
         act_dist = np.round(action_counts / max(action_counts.sum(), 1), 2).tolist()
         mh_mean = np.mean(np.asarray(eval_mh_list), axis=0) if eval_mh_list else np.zeros(len(horizons))
@@ -553,8 +696,8 @@ def run(args: argparse.Namespace, run_dir: Path) -> None:
             flush=True,
         )
         print(f"    actions {ACTION_NAMES} = {act_dist}", flush=True)
-        if saved_paths:
-            print(f"    saved video: {saved_paths[0]}", flush=True)
+        for sp in saved_paths:
+            print(f"    saved visual: {sp}", flush=True)
         if args.save_checkpoints:
             ckpt_dir = save_hierarchy_checkpoint(
                 model, hier, sys_obj.latent_nodes, sys_obj.hier_config,
@@ -632,7 +775,7 @@ def run(args: argparse.Namespace, run_dir: Path) -> None:
                     probs = gas_prior
                     ig_val = 0.0
                 elif args.controller == "efe":
-                    a_j, probs, ig_j = select_action_efe(model, hier.wmcahn, bank, hier.states, ka, explore_eps_j, False)
+                    a_j, probs, ig_j, _ = select_action_efe(model, hier.wmcahn, bank, hier.states, ka, explore_eps_j, False)
                     a, ig_val = int(a_j), float(ig_j)
                 else:
                     a_j, probs, ig_j = select_action_bank(bank, hier.states, ka, explore_eps_j, False)
@@ -758,6 +901,12 @@ def parse_args(argv: Optional[List[str]] = None) -> argparse.Namespace:
     p.add_argument("--save-videos", dest="save_videos", action="store_true", default=True,
                    help="Save rendered eval episodes as .mp4 videos (default: on)")
     p.add_argument("--no-save-videos", dest="save_videos", action="store_false", help="Disable saving eval videos")
+    p.add_argument("--save-imagination", dest="save_imagination", action="store_true", default=True,
+                   help="Save side-by-side imagination rollout .mp4 and Left/Gas/Right counterfactual .png (default: on)")
+    p.add_argument("--no-save-imagination", dest="save_imagination", action="store_false",
+                   help="Disable saving imagination videos and counterfactual storyboards")
+    p.add_argument("--imagination-horizon", type=int, default=4,
+                   help="Number of imagined rollout frames to render when --controller bank (EFE uses --efe-horizon)")
     p.add_argument("--save-checkpoints", action="store_true", help="Save full 3-tier checkpoints every eval")
     p.add_argument("--log-every", type=int, default=10, help="Print training summary every N episodes")
     p.add_argument("--out-dir", type=str, default=None, help="Output directory for logs/videos/checkpoints")

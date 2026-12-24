@@ -88,7 +88,6 @@ from pc_nox.memory import (
     save_hierarchy_checkpoint,
 )
 from pc_nox.models.graph import (
-    BayesianHeadConfig,
     encode_discrete_action,
     get_anchor,
     init_bayesian_action_horizon_bank,
@@ -372,11 +371,16 @@ def save_counterfactual_storyboard(
 # --------------------------------------------------------------------------- #
 
 def homeostatic_utility(intero: np.ndarray, terminated: bool) -> float:
-    """Pure homeostatic / interoceptive utility (no raw pixel VFE -> avoids Visual Dark Room!)."""
+    """Pure homeostatic / interoceptive utility (no raw pixel VFE -> avoids Visual Dark Room!).
+
+    Closely tracks CarRacing's true tile-progress reward plus a gentle on-track
+    speed bonus and mild grass penalty — strong enough to prefer asphalt over grass,
+    mild enough never to scare an early exploratory agent into braking/parking.
+    """
     if terminated:
-        return -1.5
+        return -1.0
     prog, spd_n, on_track = float(intero[0]), float(intero[1]), float(intero[2])
-    return 1.0 * prog + 0.35 * spd_n + 0.65 * on_track - 0.35 * (1.0 - on_track)
+    return 1.25 * prog + 0.15 * min(spd_n, 0.8) * on_track - 0.08 * (1.0 - on_track)
 
 
 def make_gas_prior(prior_gas: float = 0.55) -> jnp.ndarray:
@@ -417,13 +421,17 @@ def run(args: argparse.Namespace, run_dir: Path) -> None:
         activity_optim_fn=optax.adam,
         activity_lr=1.5e-2,
         n_infer_steps=args.n_infer_steps,
+        prior_align_weight=1.0,           # sharper action-conditioned open-loop rollouts
         key=k_sys,
     )
     model, hier = sys_obj.model, sys_obj.hier_state
     wm_opt_state = wm_optim.init(eqx.filter(model, eqx.is_array))
     feat_nodes = ("core", "c0")
+    bank_nodes = ("core", "c0", "intero")  # include current intero(3) [prog, speed, on_track]
 
-    # 2. Continual Nonlinear Bayesian Action-Horizon Bank (zero rollouts, 3.5x less forgetting!)
+    # 2. Continual Nonlinear Bayesian Action-Horizon Bank
+    #    - head_config=None uses `auto_bayesian_head_config` with innovation-gated
+    #      `adaptive_forgetting=True`, automatically tracking online WM drift!
     horizons = log_spaced_horizons(args.max_horizon, 4)   # default: (1, 3, 6, 16)
     max_h = horizons[-1]
     h_weights = jnp.asarray([0.15, 0.25, 0.30, 0.30][: len(horizons)], dtype=jnp.float32)
@@ -431,16 +439,11 @@ def run(args: argparse.Namespace, run_dir: Path) -> None:
 
     bank = init_bayesian_action_horizon_bank(
         model,
-        feat_nodes,
+        bank_nodes,
         num_actions=NUM_ACTIONS,
         horizons=horizons,
         out_dim=1,
         rf_dim="auto",
-        head_config=BayesianHeadConfig(
-            cov_mode="sherman_morrison",
-            prior_precision=2.0,
-            forgetting=args.bayes_forgetting,
-        ),
         key=k_bank,
     )
 
@@ -451,11 +454,6 @@ def run(args: argparse.Namespace, run_dir: Path) -> None:
         target_shape=(150,),              # pooled (3, 7, 7) RGB + intero (3)
         max_horizon=max_h,
         action_dim=2 * NUM_ACTIONS,
-        head_config=BayesianHeadConfig(
-            cov_mode="sherman_morrison",
-            prior_precision=2.0,
-            forgetting=args.bayes_forgetting,
-        ),
         key=k_mh,
     )
 
@@ -494,17 +492,22 @@ def run(args: argparse.Namespace, run_dir: Path) -> None:
         return act, probs, jnp.mean(ig_a)
 
     @eqx.filter_jit
-    def select_action_efe(m, wm_state, bk, states, rng_k, explore_eps, greedy: bool):
+    def select_action_efe(m, wm_state, bk, states, intero_j, rng_k, explore_eps, greedy: bool):
         def terminal_bootstrap(z_end):
+            # Predict terminal intero from z_end for bank bootstrap
+            _, yh_end = m.predict(z_end, z_end, jnp.zeros((2 * NUM_ACTIONS,), dtype=jnp.float32), None, modulator_gates=closed_gates)
+            z_with_i = {**z_end, "intero": yh_end["intero"]}
             _, efe_end, _, _ = score_actions_from_bank(
-                bk, z_end, risk_fn=lambda mu: -mu[..., 0],
+                bk, z_with_i, risk_fn=lambda mu: -mu[..., 0],
                 horizon_weights=h_weights, w_pragmatic=1.0, w_param_ig=0.0, beta=args.beta,
             )
             return jnp.min(efe_end)
 
         def pref_intero(obs_tau, _st_tau, _hs_tau):
             i = obs_tau["intero"]
-            return 1.0 * i[:, 0] + 0.35 * i[:, 1] + 0.65 * i[:, 2]
+            on_trk = i[:, 2]
+            spd_cap = jnp.minimum(i[:, 1], 0.8)
+            return 1.25 * i[:, 0] + 0.15 * spd_cap * on_trk - 0.08 * (1.0 - on_trk)
 
         wm_arg = (wm_state, wm_cfg, latent_nodes) if args.use_3tier else None
         plan = plan_discrete_efe(
@@ -608,26 +611,29 @@ def run(args: argparse.Namespace, run_dir: Path) -> None:
                     model, h_eval, {"obs": o_j, "intero": i_j},
                     param_opt_state=None, control_input=ctrl, key=ks,
                 )
+                st_bank = {**h_eval.states, "intero": i_j}
                 if args.controller == "efe":
                     a_j, probs, _, best_seq = select_action_efe(
-                        model, h_eval.wmcahn, bank, h_eval.states, ka, jnp.asarray(0.0), True
+                        model, h_eval.wmcahn, bank, h_eval.states, i_j, ka, jnp.asarray(0.0), True
                     )
                 else:
-                    a_j, probs, _ = select_action_bank(bank, h_eval.states, ka, jnp.asarray(0.0), True)
+                    a_j, probs, _ = select_action_bank(bank, st_bank, ka, jnp.asarray(0.0), True)
                     best_seq = jnp.full((imag_h,), a_j, dtype=jnp.int32)
                 a = int(a_j)
                 action_counts[a] += 1
                 next_ctrl = encode_discrete_action(a, NUM_ACTIONS, extra_features=probs)
                 _, buf, mh_mse = step_mh_forecaster(mh_head, buf, h_eval.states, next_ctrl, o_j, i_j, ep_id, False)
 
-                # Capture visual imagination strip & mid-episode Left/Gas/Right counterfactuals on track 0
+                # Capture visual imagination strip & on-track Left/Gas/Right counterfactuals on track 0
                 if idx == 0 and args.save_imagination:
                     imag_rgb = np.asarray(imagine_sequence_frames(model, h_eval.wmcahn, h_eval.states, best_seq, ki))
                     mh_far_rgb = np.asarray(predict_mh_far_rgb(mh_head, h_eval.states, next_ctrl))
                     imag_frames.append(
                         make_imagination_strip(o_np, np.asarray(info["y_hat_combined"]), imag_rgb, mh_far_rgb)
                     )
-                    if cf_saved_path is None and st_i == min(30, max(args.max_steps // 2, 1)):
+                    is_good_cf_frame = (st_i >= 10 and float(i_np[2]) >= 0.6 and float(i_np[1]) >= 0.16)
+                    is_fallback_cf_frame = (st_i == min(25, max(args.max_steps // 2, 1)))
+                    if cf_saved_path is None and (is_good_cf_frame or is_fallback_cf_frame):
                         cf_rows = []
                         for cf_name, cf_a in (("Left (a=2)", 2), ("Gas (a=3)", 3), ("Right (a=1)", 1)):
                             cf_seq = jnp.full((imag_h,), cf_a, dtype=jnp.int32)
@@ -751,12 +757,16 @@ def run(args: argparse.Namespace, run_dir: Path) -> None:
             ep_states, ep_actions, ep_utils = [], [], []
             ep_ret, speeds, ontracks, t1_list, comb_list, ig_list = 0.0, [], [], [], [], []
             terminated = truncated = False
+            gamma_td = float(args.gamma)
+            # Precompute discounted normalisation weights per horizon h: sum_{j=0}^{h-1} gamma^j
+            disc_pows = [gamma_td ** j for j in range(max_h)]
+            disc_norms = [sum(disc_pows[:h]) for h in horizons]
 
             for st_i in range(args.max_steps):
                 key, ks, ka = jr.split(key, 3)
                 o_j, i_j = jnp.asarray(o_np), jnp.asarray(i_np)
 
-                # Step 1: Online 3-tier perception + Tier-1/2/3 memory updates
+                # Step 1: Online 3-tier perception + Tier-1/2/3 memory updates (always online!)
                 model, wm_opt_state, hier, info = sys_obj.step_fn(
                     model,
                     hier,
@@ -769,16 +779,18 @@ def run(args: argparse.Namespace, run_dir: Path) -> None:
                     t1_list.append(float(info["tier1_mse"]))
                     comb_list.append(float(info["combined_mse"]))
 
+                st_bank = {**hier.states, "intero": i_j}
+
                 # Step 2: Action selection (pretrain prior -> continual Bayesian bank or EFE planner)
                 if ep < args.wm_pretrain_episodes:
                     a = int(rng_np.choice(NUM_ACTIONS, p=gas_prior_np))
                     probs = gas_prior
                     ig_val = 0.0
                 elif args.controller == "efe":
-                    a_j, probs, ig_j, _ = select_action_efe(model, hier.wmcahn, bank, hier.states, ka, explore_eps_j, False)
+                    a_j, probs, ig_j, _ = select_action_efe(model, hier.wmcahn, bank, hier.states, i_j, ka, explore_eps_j, False)
                     a, ig_val = int(a_j), float(ig_j)
                 else:
-                    a_j, probs, ig_j = select_action_bank(bank, hier.states, ka, explore_eps_j, False)
+                    a_j, probs, ig_j = select_action_bank(bank, st_bank, ka, explore_eps_j, False)
                     a, ig_val = int(a_j), float(ig_j)
 
                 next_ctrl = encode_discrete_action(a, NUM_ACTIONS, extra_features=probs)
@@ -789,7 +801,7 @@ def run(args: argparse.Namespace, run_dir: Path) -> None:
                 )
 
                 # Step 4: Step environment & compute homeostatic utility (no pixel VFE!)
-                ep_states.append(hier.states)
+                ep_states.append(st_bank)
                 ep_actions.append(a)
                 o_np, i_np, raw_r, terminated, truncated, spd, _ = train_env.step(a)
                 ctrl = next_ctrl
@@ -800,12 +812,14 @@ def run(args: argparse.Namespace, run_dir: Path) -> None:
                 ep_utils.append(homeostatic_utility(i_np, terminated))
                 total_steps += 1
 
-                # Step 5: Online delayed conjugate Bayesian bank update as soon as max_h steps elapse
+                # Step 5: Online delayed multi-horizon discounted utility update into bank
+                # Full ground-truth discounted return (no stale bootstrap echo!)
                 ready_idx = len(ep_utils) - max_h
                 if ready_idx >= 0:
                     tg = np.zeros((len(horizons), 1), dtype=np.float32)
                     for hi, h in enumerate(horizons):
-                        tg[hi, 0] = float(np.mean(ep_utils[ready_idx : ready_idx + h]))
+                        disc_u = sum(disc_pows[j] * ep_utils[ready_idx + j] for j in range(h))
+                        tg[hi, 0] = disc_u / disc_norms[hi]
                     bank = update_bank_one(
                         bank, ep_states[ready_idx], jnp.asarray(ep_actions[ready_idx], dtype=jnp.int32), jnp.asarray(tg)
                     )
@@ -819,17 +833,20 @@ def run(args: argparse.Namespace, run_dir: Path) -> None:
                     )
                     break
 
-            # Flush remaining tail transitions (last < max_h steps) into Bayesian bank
+            # Flush remaining tail transitions into Bayesian bank
             T = len(ep_utils)
             tail_start = max(0, T - max_h + 1)
-            term_pad = -1.5 if terminated else (ep_utils[-1] if ep_utils else 0.0)
+            term_pad = -1.0 if terminated else (ep_utils[-1] if ep_utils else 0.0)
             for ti in range(tail_start, T):
                 if ep_states[ti] is None:
                     continue
                 tg = np.zeros((len(horizons), 1), dtype=np.float32)
                 for hi, h in enumerate(horizons):
-                    vals = [ep_utils[ti + j] if (ti + j) < T else term_pad for j in range(h)]
-                    tg[hi, 0] = float(np.mean(vals))
+                    disc_u = sum(
+                        disc_pows[j] * (ep_utils[ti + j] if (ti + j) < T else term_pad)
+                        for j in range(h)
+                    )
+                    tg[hi, 0] = disc_u / disc_norms[hi]
                 bank = update_bank_one(
                     bank, ep_states[ti], jnp.asarray(ep_actions[ti], dtype=jnp.int32), jnp.asarray(tg)
                 )
@@ -879,20 +896,20 @@ def parse_args(argv: Optional[List[str]] = None) -> argparse.Namespace:
     p.add_argument("--efe-horizon", type=int, default=2, help="Rollout horizon H when --controller efe")
     p.add_argument("--efe-particles", type=int, default=2, help="Particles per candidate policy when --controller efe")
     p.add_argument("--max-horizon", type=int, default=16, help="Longest explicit multi-horizon lag")
-    p.add_argument("--wm-lr", type=float, default=1.5e-3, help="World-model Adam learning rate")
+    p.add_argument("--wm-lr", type=float, default=1.0e-3, help="World-model Adam learning rate")
     p.add_argument("--n-infer-steps", type=int, default=8, help="PC settling steps per frame")
     p.add_argument("--wm-pretrain-episodes", type=int, default=10, help="Initial gas-prior episodes to seed WM")
     p.add_argument("--freeze-wm-after", type=int, default=-1, help="Optionally freeze WM weights after N eps (-1=never)")
     p.add_argument("--no-3tier", dest="use_3tier", action="store_false", help="Disable Tier-2 Titans/HOPE & Tier-3 W-MCAHN")
-    p.add_argument("--beta", type=float, default=10.0, help="Active Inference policy precision (inverse temperature)")
+    p.add_argument("--beta", type=float, default=12.0, help="Active Inference policy precision (inverse temperature)")
+    p.add_argument("--gamma", type=float, default=0.95, help="Discount factor for recursive multi-horizon EFE backups")
     p.add_argument("--w-param-ig", type=float, default=0.15, help="Bayesian epistemic Parameter IG exploration weight")
-    p.add_argument("--bayes-forgetting", type=float, default=0.999, help="RLS forgetting factor in (0, 1]")
     p.add_argument("--explore-eps", type=float, default=0.35, help="Initial gas-prior mixing weight")
-    p.add_argument("--explore-eps-end", type=float, default=0.03, help="Final gas-prior mixing weight")
+    p.add_argument("--explore-eps-end", type=float, default=0.05, help="Final gas-prior mixing weight")
     p.add_argument("--explore-decay-episodes", type=int, default=200, help="Episodes to anneal explore-eps")
-    p.add_argument("--prior-gas", type=float, default=0.55, help="Gas probability in exploration prior")
+    p.add_argument("--prior-gas", type=float, default=0.50, help="Gas probability in exploration prior")
     p.add_argument("--action-repeat", type=int, default=4, help="Environment frames per agent step")
-    p.add_argument("--stall-limit", type=int, default=60, help="Truncate after N steps without positive reward")
+    p.add_argument("--stall-limit", type=int, default=30, help="Truncate after N steps without positive reward")
     p.add_argument("--max-steps", type=int, default=250, help="Max agent steps per episode")
     p.add_argument("--domain-randomize", action="store_true", help="Randomise CarRacing track colours")
     p.add_argument("--render-eval", dest="render_eval", action="store_true", default=True,

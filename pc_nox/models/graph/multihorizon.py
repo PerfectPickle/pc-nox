@@ -762,17 +762,30 @@ def auto_bayesian_head_config(
     *,
     prior_precision: float = 2.0,
     forgetting: float = 0.998,
+    adaptive_forgetting: bool = True,
+    forgetting_min: float = 0.992,
     sherman_morrison_limit: int = 256,
 ) -> BayesianHeadConfig:
-    """Choose exact `sherman_morrison` vs `low_rank_diag` Bayesian RLS from `feat_dim`."""
+    """Choose exact `sherman_morrison` vs `low_rank_diag` Bayesian RLS from `feat_dim`,
+    enabling innovation-gated `adaptive_forgetting=True` by default so heads track
+    online-learning world models automatically without needing to freeze weights."""
     d = int(feat_dim)
     if d <= int(sherman_morrison_limit):
         return BayesianHeadConfig(
-            cov_mode="sherman_morrison", prior_precision=float(prior_precision), forgetting=float(forgetting),
+            cov_mode="sherman_morrison",
+            prior_precision=float(prior_precision),
+            forgetting=float(forgetting),
+            adaptive_forgetting=bool(adaptive_forgetting),
+            forgetting_min=float(forgetting_min),
         )
     rank = min(d, max(8, min(32, d // 16)))
     return BayesianHeadConfig(
-        cov_mode="low_rank_diag", rank=rank, prior_precision=float(prior_precision), forgetting=float(forgetting),
+        cov_mode="low_rank_diag",
+        rank=rank,
+        prior_precision=float(prior_precision),
+        forgetting=float(forgetting),
+        adaptive_forgetting=bool(adaptive_forgetting),
+        forgetting_min=float(forgetting_min),
     )
 
 

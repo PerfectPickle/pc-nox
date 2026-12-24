@@ -469,10 +469,24 @@ def test_derived_auto_calibration_and_online_tier3_trust():
     # Auto rf_dim & head_config in RF horizon head and action bank
     rfh = init_bayesian_rf_horizon_head(sys.model, sys.latent_nodes, (4,), max_horizon=8, key=jr.PRNGKey(1))
     assert rfh.rf_dim == auto_rf_dim(rfh.rf_weight.shape[1])
+    assert rfh.head_config.adaptive_forgetting is True
     bank_auto = init_bayesian_action_horizon_bank(
         sys.model, sys.latent_nodes, num_actions=2, horizons=hs, rf_dim="auto", key=jr.PRNGKey(2),
     )
     assert bank_auto.rf_weight is not None and bank_auto.rf_weight.shape[0] >= 64
+    assert bank_auto.head_config.adaptive_forgetting is True
+
+    # Verify adaptive_forgetting + bank_state_value work cleanly under distribution shift
+    from pc_nox.models.graph import bank_state_value
+    st_z = {k: jr.normal(jr.PRNGKey(i + 30), v.shape) for i, (k, v) in enumerate(sys.hier_state.states.items())}
+    for step_i in range(8):
+        bank_auto = update_action_horizon_bank(
+            bank_auto, st_z, jnp.asarray(step_i % 2, dtype=jnp.int32), 0,
+            jnp.asarray([1.0 if step_i < 5 else -5.0], dtype=jnp.float32), jnp.asarray(True),
+        )
+    v_soft = bank_state_value(bank_auto, st_z, risk_fn=lambda m: -m[..., 0], mode="soft")
+    v_max = bank_state_value(bank_auto, st_z, risk_fn=lambda m: -m[..., 0], mode="max")
+    assert jnp.isfinite(v_soft) and jnp.isfinite(v_max) and float(v_max) >= float(v_soft) - 1e-4
 
     # Online causal Tier-3 trust field present & bounded in [0, 1]
     opt_s = optax.adam(1e-3).init(eqx.filter(sys.model, eqx.is_array))

@@ -611,6 +611,39 @@ def score_actions_from_bank(
     return probs, efe, prag, epi
 
 
+def bank_state_value(
+    bank: BayesianActionHorizonBank,
+    states: Mapping[str, Array],
+    *,
+    risk_fn: Callable[[Array], Array],
+    horizon_weights: Optional[Array] = None,
+    beta: float = 8.0,
+    w_param_ig: float = 0.0,
+    mode: str = "soft",
+) -> Array:
+    r"""Compute recursive off-policy state value $V_{\text{bank}}(z)$ for
+    bootstrapped multi-horizon Active Inference / Sophisticated Inference backups:
+
+      * `mode="soft"` (default): Boltzmann-weighted pragmatic value
+        $\mathbb{E}_{a \sim q_\beta}[-\text{Risk}(z, a)]$, smooth and resistant
+        to max-overestimation bias.
+      * `mode="max"`: greedy $\max_a (-\text{Risk}(z, a))$.
+    """
+    probs, _, prag, _ = score_actions_from_bank(
+        bank,
+        states,
+        risk_fn=risk_fn,
+        horizon_weights=horizon_weights,
+        w_pragmatic=1.0,
+        w_param_ig=w_param_ig,
+        beta=beta,
+    )
+    vals = -prag  # utility = -risk
+    if mode == "max":
+        return jnp.max(vals)
+    return jnp.sum(probs * vals)
+
+
 # --------------------------------------------------------------------------- #
 # 5. Live Decomposed VFE Helper (Exteroceptive vs. Interoceptive)
 # --------------------------------------------------------------------------- #

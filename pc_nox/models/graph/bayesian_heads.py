@@ -96,6 +96,8 @@ class BayesianHeadConfig:
     alpha0: float = 2.0
     beta0: float = 1.0
     forgetting: float = 1.0
+    adaptive_forgetting: bool = False
+    forgetting_min: float = 0.992
     use_bias: bool = True
     jitter: float = 1e-6
     auto_low_rank_threshold: int = 256
@@ -205,6 +207,8 @@ def init_bayesian_linear_head(
         alpha0=config.alpha0,
         beta0=config.beta0,
         forgetting=config.forgetting,
+        adaptive_forgetting=config.adaptive_forgetting,
+        forgetting_min=config.forgetting_min,
         use_bias=config.use_bias,
         jitter=config.jitter,
         auto_low_rank_threshold=config.auto_low_rank_threshold,
@@ -222,7 +226,7 @@ def init_bayesian_linear_head(
         cov = (1.0 / lam0) * jnp.eye(feat_dim, dtype=dtype)
         prec_mat = (
             lam0 * jnp.eye(feat_dim, dtype=dtype)
-            if resolved.forgetting < 1.0
+            if (resolved.forgetting < 1.0 or resolved.adaptive_forgetting)
             else jnp.ones((1, 1), dtype=dtype)
         )
         diag_prec = jnp.ones((1,), dtype=dtype)
@@ -308,8 +312,26 @@ def update_bayesian_linear_head(
     y_hat = jnp.matmul(state.mean, feat, precision=_HI)
     err = y_flat - y_hat
 
+    # Optional online Kalman innovation-gated forgetting: automatically softens
+    # gamma when an online-learning world model's latent basis drifts or a task shifts!
+    if config.adaptive_forgetting:
+        u_probe = _apply_cov(state, feat, mode, jitter)
+        h_probe = jnp.maximum(jnp.dot(feat, u_probe, precision=_HI), 0.0)
+        alea_var = state.beta / jnp.maximum(state.alpha - 1.0, 1e-3)
+        pred_var = jnp.maximum(jnp.mean(alea_var) * (1.0 + h_probe), 1e-6)
+        innov_z2 = jnp.mean(err * err) / pred_var
+        gamma_min = min(float(config.forgetting_min), gamma)
+        gamma_raw = gamma - 0.002 * jnp.maximum(innov_z2 - 3.0, 0.0)
+        gamma_eff = jnp.where(
+            state.count >= 5.0,
+            jnp.clip(gamma_raw, gamma_min, gamma),
+            jnp.asarray(gamma, dtype=feat.dtype),
+        )
+    else:
+        gamma_eff = jnp.asarray(gamma, dtype=feat.dtype)
+
     if mode == "sherman_morrison":
-        if gamma == 1.0:
+        if gamma == 1.0 and not config.adaptive_forgetting:
             u = jnp.matmul(state.cov, feat, precision=_HI)
             h = jnp.maximum(jnp.dot(feat, u, precision=_HI), 0.0)
             s = 1.0 + h
@@ -319,9 +341,9 @@ def update_bayesian_linear_head(
             new_prec_mat = state.prec_mat
         else:
             # Prior-anchored exponential forgetting in precision space:
-            # P_prior = gamma * P + (1 - gamma) * lam0 * I >= lam0 * I (zero covariance windup)
+            # P_prior = gamma_eff * P + (1 - gamma_eff) * lam0 * I >= lam0 * I (zero covariance windup)
             eye = jnp.eye(feat_dim, dtype=feat.dtype)
-            p_prior = gamma * state.prec_mat + (1.0 - gamma) * lam0 * eye
+            p_prior = gamma_eff * state.prec_mat + (1.0 - gamma_eff) * lam0 * eye
             p_prior = 0.5 * (p_prior + p_prior.T)
             u = jnp.linalg.solve(p_prior + jitter * eye, feat)
             h = jnp.maximum(jnp.dot(feat, u, precision=_HI), 0.0)
@@ -335,7 +357,7 @@ def update_bayesian_linear_head(
         new_lr = state.lr_factors
 
     elif mode == "diagonal":
-        p_prior = gamma * state.diag_prec + (1.0 - gamma) * lam0
+        p_prior = gamma_eff * state.diag_prec + (1.0 - gamma_eff) * lam0
         u = feat / jnp.maximum(p_prior, jitter)
         h = jnp.maximum(jnp.dot(feat, u, precision=_HI), 0.0)
         s = 1.0 + h
@@ -346,8 +368,8 @@ def update_bayesian_linear_head(
         new_lr = state.lr_factors
 
     else:  # "low_rank_diag"
-        d_prior = gamma * state.diag_prec + (1.0 - gamma) * lam0
-        u_prior = math.sqrt(gamma) * state.lr_factors
+        d_prior = gamma_eff * state.diag_prec + (1.0 - gamma_eff) * lam0
+        u_prior = jnp.sqrt(gamma_eff) * state.lr_factors
         u = _woodbury_apply(d_prior, u_prior, feat, jitter)
         h = jnp.maximum(jnp.dot(feat, u, precision=_HI), 0.0)
         s = 1.0 + h
@@ -371,9 +393,9 @@ def update_bayesian_linear_head(
         new_prec_mat = state.prec_mat
 
     new_mean = state.mean + jnp.outer(err, k_gain)
-    new_alpha = gamma * state.alpha + (1.0 - gamma) * config.alpha0 + 0.5
-    new_beta = gamma * state.beta + (1.0 - gamma) * config.beta0 + 0.5 * (err * err) / s
-    new_count = gamma * state.count + 1.0
+    new_alpha = gamma_eff * state.alpha + (1.0 - gamma_eff) * config.alpha0 + 0.5
+    new_beta = gamma_eff * state.beta + (1.0 - gamma_eff) * config.beta0 + 0.5 * (err * err) / s
+    new_count = gamma_eff * state.count + 1.0
 
     return BayesianLinearHeadState(
         mean=new_mean,

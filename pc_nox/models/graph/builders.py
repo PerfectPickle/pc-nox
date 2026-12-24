@@ -391,7 +391,7 @@ def _build_tpch_conv(ctx: BuildContext) -> NodeBase:
             f"modulator_parents must combine to a 1-D vector, got shape {ctx.modulator_parents_shape}",
         )
         mod_mode = s.opts.get("mod_mode", "gain")
-        _require(mod_mode == "gain", s, f"tpch_conv modulation only supports mod_mode='gain' (channel-wise FiLM), got {mod_mode!r}")
+        _require(mod_mode in ("gain", "basis"), s, f"tpch_conv modulation supports mod_mode='gain' or 'basis', got {mod_mode!r}")
         mod_source = s.opts.get("mod_source", "modulator")
         _require(mod_source == "modulator", s, f"tpch_conv modulation only supports mod_source='modulator', got {mod_source!r}")
         mod_channels = s.opts.get("mod_channels", ("rec",))

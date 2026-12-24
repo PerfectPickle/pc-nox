@@ -726,3 +726,48 @@ def test_build_conv_temporal_system_with_dense_stack():
         )
         assert jnp.isfinite(info["combined_mse"])
         assert jnp.isfinite(info["energy_after"])
+
+
+def test_tpch_conv_k_basis_modulation_and_auto_action_selection():
+    """Verify fused K-basis spatial modulation on TpchConvNode, spectral_clip compatibility,
+    and automatic selection of mod_mode='basis' when action_dim > 0 in build_conv_temporal_system."""
+    from pc_nox.memory import build_conv_temporal_system
+
+    sys_act = build_conv_temporal_system(
+        obs_shape=(3, 16, 16),
+        channels=(6, 4),
+        core_dim=12,
+        top_spatial=4,
+        action_dim=4,
+        intero_dim=2,
+        bidirectional=True,
+        enable_dpc_modulator=True,
+        enable_titans_hope=False,
+        enable_wmcahn=False,
+        param_optim=optax.adam(1e-3),
+        n_infer_steps=4,
+        key=KEY,
+    )
+    assert sys_act.metadata["model_defaults"]["mod_mode"] == "basis"
+    assert sys_act.model.nodes["c0"].mod_mode == "basis"
+    assert sys_act.model.nodes["c1"].op_rec_bases is not None
+    assert len(sys_act.model.nodes["c1"].op_rec_bases) == 4  # K=5 bases total (op_rec + 4 extra)
+
+    # Verify weight_norm="spectral_clip" + step_fn run cleanly with dotted op_rec_bases.{k}.weight paths!
+    opt_st = optax.adam(1e-3).init(eqx.filter(sys_act.model, eqx.is_array))
+    m, h = sys_act.model, sys_act.hier_state
+    for t in range(3):
+        obs = {"obs": jr.normal(jr.fold_in(KEY, t), (3, 16, 16)), "intero": jnp.asarray([0.1, 0.5])}
+        ctrl = jax.nn.one_hot(t % 4, 4)
+        m, opt_st, h, info = sys_act.step_fn(
+            m, h, obs, param_opt_state=opt_st, control_input=ctrl, key=jr.fold_in(KEY, 200 + t),
+        )
+        assert jnp.isfinite(info["combined_mse"])
+
+    # Passive system (action_dim=0) retains default mod_mode='gain' for backwards compatibility
+    sys_passive = build_conv_temporal_system(
+        obs_shape=(1, 16, 16), channels=(6, 4), core_dim=12, top_spatial=4,
+        action_dim=0, enable_titans_hope=False, enable_wmcahn=False, n_infer_steps=3, key=KEY,
+    )
+    assert sys_passive.metadata["model_defaults"]["mod_mode"] == "gain"
+    assert sys_passive.model.nodes["c0"].op_rec_bases is None

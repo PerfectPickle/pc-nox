@@ -788,6 +788,8 @@ def make_recommended_conv_temporal_model(
     enable_dpc_modulator: bool = True,
     enable_action_modulator: Optional[bool] = None,
     mod_dim: Optional[int] = None,
+    conv_mod_mode: Optional[str] = None,
+    conv_num_bases: int = 5,
     dynamics_mode: str = "adaptive",
     action_dim: int = 0,
     intero_dim: int = 0,
@@ -853,13 +855,19 @@ def make_recommended_conv_temporal_model(
     if highway_every is not None and core_highway and core_dim is not None:
         if not any(s.name == "core" and "obs" in s.highway_from_td for s in specs):
             specs = add_highways(specs, ("core",), sources="obs")
+    resolved_conv_mod_mode = (
+        ("basis" if action_dim > 0 else "gain")
+        if conv_mod_mode is None
+        else str(conv_mod_mode)
+    )
     if enable_dpc_modulator:
         conv_targets = tuple(s.name for s in specs if s.kind == "tpch_conv")
         specs = add_dpc_modulator(
             specs,
             targets=conv_targets,
             dim=resolved_mod_dim,
-            mod_mode="gain",
+            mod_mode=resolved_conv_mod_mode,
+            num_bases=int(conv_num_bases),
             dynamics_mode=dynamics_mode,
         )
     use_action_mod = (action_dim > 0) if enable_action_modulator is None else bool(enable_action_modulator)
@@ -876,7 +884,8 @@ def make_recommended_conv_temporal_model(
                 targets=conv_targets,
                 name="action_mod",
                 dim=resolved_mod_dim,
-                mod_mode="gain",
+                mod_mode=resolved_conv_mod_mode,
+                num_bases=int(conv_num_bases),
                 dynamics_mode="static",
                 use_control_input=True,
             )
@@ -974,7 +983,8 @@ def make_recommended_conv_temporal_model(
         "conv_pyramid": conv_pyramid,
         "enable_dpc_modulator": bool(enable_dpc_modulator),
         "mod_dim": int(resolved_mod_dim),
-        "mod_mode": "gain",
+        "mod_mode": resolved_conv_mod_mode,
+        "conv_num_bases": int(conv_num_bases),
         "dynamics_mode": dynamics_mode,
         "enable_precision_modulator": bool(enable_precision_modulator),
         "precision_mod_kind": precision_mod_kind if enable_precision_modulator else None,
@@ -1020,6 +1030,8 @@ def build_conv_temporal_system(
     enable_titans_hope: bool = True,
     enable_wmcahn: bool = True,
     mod_dim: Optional[int] = None,
+    conv_mod_mode: Optional[str] = None,
+    conv_num_bases: int = 5,
     dynamics_mode: str = "adaptive",
     action_dim: int = 0,
     intero_dim: int = 0,
@@ -1081,6 +1093,8 @@ def build_conv_temporal_system(
         enable_dpc_modulator=enable_dpc_modulator,
         enable_action_modulator=enable_action_modulator,
         mod_dim=mod_dim,
+        conv_mod_mode=conv_mod_mode,
+        conv_num_bases=conv_num_bases,
         dynamics_mode=dynamics_mode,
         action_dim=action_dim,
         intero_dim=intero_dim,

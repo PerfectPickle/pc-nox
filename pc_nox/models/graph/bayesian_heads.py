@@ -354,6 +354,8 @@ def update_bayesian_linear_head(
 
     if mode == "sherman_morrison":
         if gamma == 1.0 and not config.adaptive_forgetting:
+            mean_prior = state.mean
+            err = y_flat - jnp.matmul(mean_prior, feat, precision=_HI)
             u = jnp.matmul(state.cov, feat, precision=_HI)
             h = jnp.maximum(jnp.dot(feat, u, precision=_HI), 0.0)
             s = 1.0 + h
@@ -362,12 +364,19 @@ def update_bayesian_linear_head(
             new_cov = 0.5 * (new_cov + new_cov.T)
             new_prec_mat = state.prec_mat
         else:
-            # Prior-anchored exponential forgetting in precision space:
+            # Exact prior-anchored exponential forgetting toward N(0, diag(lam_vec)^{-1}):
             # P_prior = gamma_eff * P + (1 - gamma_eff) * diag(lam_vec) >= diag(lam_vec)
+            # m_prior = P_prior^{-1} (gamma_eff * P * m_old)  (contractive -> prevents TD blowup!)
             eye = jnp.eye(feat_dim, dtype=feat.dtype)
             p_prior = gamma_eff * state.prec_mat + (1.0 - gamma_eff) * jnp.diag(lam_vec)
             p_prior = 0.5 * (p_prior + p_prior.T)
-            u = jnp.linalg.solve(p_prior + jitter * eye, feat)
+            p_reg = p_prior + jitter * eye
+            rhs_mean = gamma_eff * jnp.matmul(state.prec_mat, state.mean.T, precision=_HI)  # (D, O)
+            rhs_all = jnp.concatenate([feat[:, None], rhs_mean], axis=1)                    # (D, 1 + O)
+            sol_all = jnp.linalg.solve(p_reg, rhs_all)
+            u = sol_all[:, 0]
+            mean_prior = sol_all[:, 1:].T                                                   # (O, D)
+            err = y_flat - jnp.matmul(mean_prior, feat, precision=_HI)
             h = jnp.maximum(jnp.dot(feat, u, precision=_HI), 0.0)
             s = 1.0 + h
             k_gain = u / s
@@ -380,6 +389,10 @@ def update_bayesian_linear_head(
 
     elif mode == "diagonal":
         p_prior = gamma_eff * state.diag_prec + (1.0 - gamma_eff) * lam_vec
+        # Exact prior-anchored mean shrinkage: m_prior = (gamma * p_old / p_prior) * m_old
+        shrink = (gamma_eff * state.diag_prec) / jnp.maximum(p_prior, jitter)
+        mean_prior = state.mean * shrink[None, :]
+        err = y_flat - jnp.matmul(mean_prior, feat, precision=_HI)
         u = feat / jnp.maximum(p_prior, jitter)
         h = jnp.maximum(jnp.dot(feat, u, precision=_HI), 0.0)
         s = 1.0 + h
@@ -392,6 +405,15 @@ def update_bayesian_linear_head(
     else:  # "low_rank_diag"
         d_prior = gamma_eff * state.diag_prec + (1.0 - gamma_eff) * lam_vec
         u_prior = jnp.sqrt(gamma_eff) * state.lr_factors
+        # Exact prior-anchored mean shrinkage via Woodbury: m_prior = P_prior^{-1} (gamma * P_old * m_old)
+        def _shrink_row(m_row: Array) -> Array:
+            p_old_m = state.diag_prec * m_row + jnp.matmul(
+                state.lr_factors, jnp.matmul(state.lr_factors.T, m_row, precision=_HI), precision=_HI,
+            )
+            return _woodbury_apply(d_prior, u_prior, gamma_eff * p_old_m, jitter)
+
+        mean_prior = jax.vmap(_shrink_row)(state.mean)
+        err = y_flat - jnp.matmul(mean_prior, feat, precision=_HI)
         u = _woodbury_apply(d_prior, u_prior, feat, jitter)
         h = jnp.maximum(jnp.dot(feat, u, precision=_HI), 0.0)
         s = 1.0 + h
@@ -414,7 +436,7 @@ def update_bayesian_linear_head(
         new_cov = state.cov
         new_prec_mat = state.prec_mat
 
-    new_mean = state.mean + jnp.outer(err, k_gain)
+    new_mean = mean_prior + jnp.outer(err, k_gain)
     new_alpha = gamma_eff * state.alpha + (1.0 - gamma_eff) * config.alpha0 + 0.5
     new_beta = gamma_eff * state.beta + (1.0 - gamma_eff) * config.beta0 + 0.5 * (err * err) / s
     new_count = gamma_eff * state.count + 1.0

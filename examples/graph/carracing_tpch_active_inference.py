@@ -8,9 +8,10 @@ Architecture overview
 ---------------------
 1. **3-Tier Convolutional Temporal World Model (`build_conv_temporal_system`)**
    - **Tier 1 (Neocortex):** Bidirectional `TpchConvNode` pyramid (`16 -> 16 -> 16`,
-     spatial `4x4 -> 7x7 -> 14x14 -> 28x28`) under a leaky log-spaced
-     `TpchControlNode` (`core(48)`, `tPC-E` eligibility traces), spectral-norm
-     clipped (`weight_norm="spectral_clip"`).
+     spatial `4x4 -> 7x7 -> 14x14 -> 28x28`) with **fused $K$-basis spatial conv
+     modulation** (`conv_mod_mode="basis"`, `conv_num_bases=5` — auto-selected
+     when `action_dim > 0`) under a leaky log-spaced `TpchControlNode` (`core(48)`,
+     `tPC-E` eligibility traces), spectral-norm clipped (`weight_norm="spectral_clip"`).
    - **Dual Orthogonal Modulators:** Adaptive surprise-gated `dpc_mod` (tracks
      track/surface regime) + static `action_mod(use_control_input=True)` (injects
      instantaneous discrete action modulation into every conv layer) + `core`
@@ -29,22 +30,26 @@ Architecture overview
 2. **Continual Active Inference Controller (`--controller efe | policy | bank`)**
    - **`efe` (default, recommended — System-2 Imagination + System-1 Habitual Prior):**
      Runs `plan_discrete_efe` (multi-particle open-loop rollouts with
-     action-conditioned `W-MCAHN` branching) combining the System-1
-     `BayesianHabitualPolicyState` habitual prior `habit_logits` with
+     K-basis `TpchConvNode` + action-conditioned `W-MCAHN` branching) combining
+     the System-1 `BayesianHabitualPolicyState` habitual prior `habit_logits` with
      world-model-maturity-gated immediate interoceptive pragmatic preference.
-   - **`policy` (fast System-1 only):** `BayesianHabitualPolicyState`
-     attached automatically via `recommended_policy_nodes(model)` to the finest
-     spatial conv layer `c2 (16, 14, 14)` + `intero(3)` (avoiding spatially
-     collapsed/drifting upper bottlenecks `core`/`c0`). Pairs:
-       * Pure-JAX `RunningFeatureNormState` standardising online-learning latents,
-       * Pillar-2 conjugate Normal–Gamma multi-horizon state-value critic
-         $V_h(z)$ (`horizons=(5, 20, 40)`, `gamma=0.99`, auto dimension-scaled
-         weight prior, unpenalised `bias_prior_precision=1.0`, innovation-gated
-         `adaptive_forgetting=True`) that tracks online WM drift via exact
-         second-order RLS without lagging behind representation changes,
+   - **`policy` (fast System-1 only):** `BayesianHabitualPolicyState` reading
+     `GraphModel`'s **canonical, rotation-drift-free PC Sensory Belief** via
+     `extract_pc_sensory_belief(obs, y_hat_after, y_hat_combined, intero)`
+     (`784`-D settled top-down reconstruction + `196`-D pooled 1-step temporal
+     prediction error / optical flow + `3`-D interoception = `983`-D). Because
+     the sensory belief lives in canonical image coordinates, the 3-tier conv
+     world model can train 100% online at `wm_lr=3e-4` (producing sharp rotating
+     Left/Gas/Right counterfactual imaginations) with ZERO latent basis drift
+     into the policy! Pairs:
+       * Pure-JAX `RunningFeatureNormState`,
+       * Pillar-2 contractive conjugate Normal–Gamma multi-horizon state-value
+         critic $V_h(z)$ (`horizons=(5, 20, 40)`, `gamma=0.99`, exact prior-anchored
+         mean shrinkage, unpenalised `bias_prior_precision=1.0`, innovation-gated
+         `adaptive_forgetting=True`),
        * `DiscretePolicyHead` with EMA acting copy, Active Inference KL-to-EMA
-         habitual trust region (`kl_ema_coef=0.25`), and Shannon entropy bonus
-         (`entropy_coef=0.025`) preventing single-action collapse.
+         habitual trust region (`kl_ema_coef=0.10`), and Shannon entropy bonus
+         (`entropy_coef=0.015`).
    - **`bank` (optional pure-conjugate controller):**
      Zero-rollout `BayesianActionHorizonBank(..., dueling_baseline=True)` over
      `recommended_policy_nodes(model)`.
@@ -101,6 +106,7 @@ from pc_nox.models.graph import (
     BayesianHabitualPolicyConfig,
     act_bayesian_habitual_policy,
     encode_discrete_action,
+    extract_pc_sensory_belief,
     get_anchor,
     init_bayesian_action_horizon_bank,
     init_bayesian_habitual_policy,
@@ -432,17 +438,18 @@ def run(args: argparse.Namespace, run_dir: Path) -> None:
         activity_optim_fn=optax.adam,
         activity_lr=1.5e-2,
         n_infer_steps=args.n_infer_steps,
-        prior_align_weight=0.5,
+        prior_align_weight=1.0,           # crisp action-conditioned K-basis open-loop rollouts!
         key=k_sys,
     )
     model, hier = sys_obj.model, sys_obj.hier_state
     wm_opt_state = wm_optim.init(eqx.filter(model, eqx.is_array))
 
-    # Automatically selects finest spatial conv layer `c2 (16, 14, 14)` + `intero(3)`!
-    policy_nodes = recommended_policy_nodes(model)
+    # Canonical drift-free PC Sensory Belief dim: 28x28 recon + 14x14 pred_err + 3 intero = 983
+    pc_belief_dim = 28 * 28 + 14 * 14 + 3
+    policy_nodes = recommended_policy_nodes(model)  # used by optional --controller bank
     mh_feat_nodes = ("core", "c0")
 
-    # 2. Continual Active Inference Controller (`policy`, `efe`, or `bank`)
+    # 2. Continual Active Inference Controller (`efe`, `policy`, or `bank`)
     value_horizons = (5, 20, 40)
     max_val_h = max(value_horizons)
     pol_cfg_in = BayesianHabitualPolicyConfig(
@@ -452,7 +459,7 @@ def run(args: argparse.Namespace, run_dir: Path) -> None:
         entropy_coef=args.entropy_coef,
     )
     pol_state, pol_optim, pol_cfg = init_bayesian_habitual_policy(
-        model, NUM_ACTIONS, source_nodes=policy_nodes, config=pol_cfg_in, key=k_ctrl,
+        model, NUM_ACTIONS, feature_dim=pc_belief_dim, config=pol_cfg_in, key=k_ctrl,
     )
 
     bank = None
@@ -487,7 +494,9 @@ def run(args: argparse.Namespace, run_dir: Path) -> None:
     print(f"  similarity_threshold = {sys_obj.hier_config.wmcahn_config.similarity_threshold:.3f}")
     print(f"  action_key_scale     = {sys_obj.hier_config.action_key_scale:.3f}")
     print(f"  memory prior_prec    = {sys_obj.hier_config.wmcahn_config.prior_precision:.3f}")
-    print(f"  policy_nodes         = {policy_nodes} (critic cov={pol_cfg.critic_config.cov_mode}, "
+    print(f"  conv_mod_mode        = {sys_obj.metadata['model_defaults']['mod_mode']} "
+          f"(num_bases={sys_obj.metadata['model_defaults']['conv_num_bases']})")
+    print(f"  pc_belief_dim        = {pc_belief_dim} (critic cov={pol_cfg.critic_config.cov_mode}, "
           f"lam_w={pol_cfg.critic_config.prior_precision:.1f}, lam_b={pol_cfg.critic_config.bias_prior_precision})")
     print(f"  controller           = {args.controller} | value_horizons = {value_horizons} | mh_horizons = {mh_horizons}")
     print("=" * 88, flush=True)
@@ -500,10 +509,11 @@ def run(args: argparse.Namespace, run_dir: Path) -> None:
     latent_nodes = sys_obj.latent_nodes
 
     @eqx.filter_jit
-    def step_act_policy(p_st, st_with_i, rng_k, eps, update_norm: bool, eval_mode: bool):
+    def step_act_policy(p_st, o_j, y_after, y_prior, i_j, rng_k, eps, update_norm: bool, eval_mode: bool):
+        belief = extract_pc_sensory_belief(o_j, y_after, y_prior, i_j)
         p_out, phi, logits, probs, vals, act_train = act_bayesian_habitual_policy(
             p_st,
-            st_with_i,
+            features=belief,
             config=pol_cfg,
             key=rng_k,
             explore_eps=eps,
@@ -532,11 +542,11 @@ def run(args: argparse.Namespace, run_dir: Path) -> None:
         )
 
     @eqx.filter_jit
-    def step_act_efe(m, wm_state, p_st, states, intero_j, rng_k, eps, efe_weight, update_norm: bool, eval_mode: bool):
+    def step_act_efe(m, wm_state, p_st, states, o_j, y_after, y_prior, intero_j, rng_k, eps, efe_weight, update_norm: bool, eval_mode: bool):
         """System-2 `plan_discrete_efe` guided by System-1 Bayesian habitual prior + interoceptive preference."""
-        st_with_i = {**states, "intero": intero_j}
+        belief = extract_pc_sensory_belief(o_j, y_after, y_prior, intero_j)
         p_st, phi, habit_logits, _, v_cur, _ = act_bayesian_habitual_policy(
-            p_st, st_with_i, config=pol_cfg, key=rng_k, update_norm=update_norm, greedy=True,
+            p_st, features=belief, config=pol_cfg, key=rng_k, update_norm=update_norm, greedy=True,
         )
 
         def pref_intero(obs_tau, _st_tau, _hs_tau):
@@ -676,14 +686,17 @@ def run(args: argparse.Namespace, run_dir: Path) -> None:
                 if args.controller == "efe":
                     efe_w_eval = jnp.asarray(min(1.0, ep_completed / 20.0), dtype=jnp.float32)
                     _, _, probs, _, a_j, best_seq = step_act_efe(
-                        model, h_eval.wmcahn, pol_state, h_eval.states, i_j, ka, jnp.asarray(0.0), efe_w_eval, False, True,
+                        model, h_eval.wmcahn, pol_state, h_eval.states,
+                        o_j, info["y_hat_after"], info["y_hat_combined"], i_j,
+                        ka, jnp.asarray(0.0), efe_w_eval, False, True,
                     )
                 elif args.controller == "bank":
                     a_j, probs, _ = step_act_bank(bank, st_with_i, ka, jnp.asarray(0.0), True)
                     best_seq = jnp.full((imag_h,), a_j, dtype=jnp.int32)
                 else:
                     _, _, _, probs, _, a_j = step_act_policy(
-                        pol_state, st_with_i, ka, jnp.asarray(0.0), False, True,
+                        pol_state, o_j, info["y_hat_after"], info["y_hat_combined"], i_j,
+                        ka, jnp.asarray(0.0), False, True,
                     )
                     best_seq = jnp.full((imag_h,), a_j, dtype=jnp.int32)
                 a = int(a_j)
@@ -698,12 +711,13 @@ def run(args: argparse.Namespace, run_dir: Path) -> None:
                     imag_frames.append(
                         make_imagination_strip(o_np, np.asarray(info["y_hat_combined"]), imag_rgb, mh_far_rgb)
                     )
-                    is_good_cf_frame = (st_i >= 10 and float(i_np[2]) >= 0.6 and float(i_np[1]) >= 0.16)
-                    is_fallback_cf_frame = (st_i == min(25, max(args.max_steps // 2, 1)))
+                    is_good_cf_frame = (st_i >= 14 and float(i_np[2]) >= 0.55 and float(i_np[1]) >= 0.30)
+                    is_fallback_cf_frame = (st_i == min(30, max(args.max_steps // 2, 1)))
                     if cf_saved_path is None and (is_good_cf_frame or is_fallback_cf_frame):
+                        cf_h = max(imag_h, args.imagination_horizon)
                         cf_rows = []
                         for cf_name, cf_a in (("Left (a=2)", 2), ("Gas (a=3)", 3), ("Right (a=1)", 1)):
-                            cf_seq = jnp.full((imag_h,), cf_a, dtype=jnp.int32)
+                            cf_seq = jnp.full((cf_h,), cf_a, dtype=jnp.int32)
                             cf_roll = np.asarray(
                                 imagine_sequence_frames(model, h_eval.wmcahn, h_eval.states, cf_seq, jr.fold_in(ki, cf_a))
                             )
@@ -875,11 +889,13 @@ def run(args: argparse.Namespace, run_dir: Path) -> None:
 
                 st_with_i = {**hier.states, "intero": i_j}
 
-                # Step 2: Action selection (`policy`, `efe`, or `bank`)
+                # Step 2: Action selection (`efe`, `policy`, or `bank`)
                 if args.controller == "efe":
                     efe_w = jnp.asarray(min(1.0, ep / 20.0), dtype=jnp.float32)
                     pol_state, phi, probs, v_cur, a_j, _ = step_act_efe(
-                        model, hier.wmcahn, pol_state, hier.states, i_j, ka, explore_eps_j, efe_w, True, False,
+                        model, hier.wmcahn, pol_state, hier.states,
+                        o_j, info["y_hat_after"], info["y_hat_combined"], i_j,
+                        ka, explore_eps_j, efe_w, True, False,
                     )
                     a = int(a_j)
                     ep_phis.append(phi)
@@ -893,7 +909,8 @@ def run(args: argparse.Namespace, run_dir: Path) -> None:
                     ep_vals.append(np.zeros((len(value_horizons),), dtype=np.float32))
                 else:
                     pol_state, phi, _, probs, v_cur, a_j = step_act_policy(
-                        pol_state, st_with_i, ka, explore_eps_j, True, False,
+                        pol_state, o_j, info["y_hat_after"], info["y_hat_combined"], i_j,
+                        ka, explore_eps_j, True, False,
                     )
                     a = int(a_j)
                     ep_phis.append(phi)
@@ -922,14 +939,15 @@ def run(args: argparse.Namespace, run_dir: Path) -> None:
                     next_to_update += 1
 
                 if terminated or truncated:
-                    model, wm_opt_state, hier, _ = sys_obj.step_fn(
+                    model, wm_opt_state, hier, info_end = sys_obj.step_fn(
                         model, hier, {"obs": jnp.asarray(o_np), "intero": jnp.asarray(i_np)},
                         param_opt_state=wm_opt_state if wm_active else None, control_input=ctrl, key=ks,
                     )
                     if truncated and args.controller != "bank":
-                        st_end = {**hier.states, "intero": jnp.asarray(i_np)}
                         _, _, _, _, v_end, _ = step_act_policy(
-                            pol_state, st_end, ka, jnp.asarray(0.0), False, True,
+                            pol_state,
+                            jnp.asarray(o_np), info_end["y_hat_after"], info_end["y_hat_combined"], jnp.asarray(i_np),
+                            ka, jnp.asarray(0.0), False, True,
                         )
                         ep_vals.append(np.asarray(v_end))
                     else:
@@ -998,10 +1016,10 @@ def parse_args(argv: Optional[List[str]] = None) -> argparse.Namespace:
     p.add_argument("--bank-beta", type=float, default=8.0, help="Boltzmann precision when --controller bank")
     p.add_argument("--w-param-ig", type=float, default=0.05, help="Bayesian Parameter IG weight when --controller bank")
     p.add_argument("--max-horizon", type=int, default=16, help="Longest explicit visual multi-horizon forecast lag")
-    p.add_argument("--wm-lr", type=float, default=1.0e-4, help="Online world-model Adam learning rate (default: 1e-4)")
-    p.add_argument("--policy-lr", type=float, default=2.0e-4, help="Habitual policy AdamW learning rate")
-    p.add_argument("--kl-ema-coef", type=float, default=0.25, help="Active Inference KL-to-EMA habitual trust-region weight")
-    p.add_argument("--entropy-coef", type=float, default=0.025, help="Shannon entropy bonus preventing action collapse")
+    p.add_argument("--wm-lr", type=float, default=3.0e-4, help="Online world-model Adam learning rate (default: 3e-4)")
+    p.add_argument("--policy-lr", type=float, default=3.0e-4, help="Habitual policy AdamW learning rate")
+    p.add_argument("--kl-ema-coef", type=float, default=0.10, help="Active Inference KL-to-EMA habitual trust-region weight")
+    p.add_argument("--entropy-coef", type=float, default=0.015, help="Shannon entropy bonus preventing action collapse")
     p.add_argument("--n-infer-steps", type=int, default=8, help="PC settling steps per frame")
     p.add_argument("--freeze-wm-after", type=int, default=-1, help="Optionally freeze WM weights after N eps (-1=never, 100%% online)")
     p.add_argument("--no-3tier", dest="use_3tier", action="store_false", help="Disable Tier-2 Titans/HOPE & Tier-3 W-MCAHN")

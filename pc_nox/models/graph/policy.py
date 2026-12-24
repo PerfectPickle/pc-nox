@@ -64,7 +64,7 @@ from .bayesian_heads import (
     predict_bayesian_linear_head,
     update_bayesian_linear_head,
 )
-from .multihorizon import auto_bayesian_head_config, auto_rf_dim
+from .multihorizon import auto_bayesian_head_config, auto_rf_dim, pool_spatial_target
 from .model import AttentionGains, GraphModel, States
 from .uncertainty import (
     EFEBreakdown,
@@ -324,13 +324,17 @@ class DiscretePolicyHead(eqx.Module):
         num_actions: int,
         *,
         hidden_dim: Optional[int] = 32,
+        feature_dim: Optional[int] = None,
         key: PRNGKeyArray,
     ):
-        cfg = getattr(model_or_config, "config", model_or_config)
         self.source_nodes = tuple(source_nodes)
         self.num_actions = int(num_actions)
         self.hidden_dim = hidden_dim
-        in_dim = sum(int(math.prod(cfg.spec(n).shape)) for n in self.source_nodes)
+        if feature_dim is not None:
+            in_dim = int(feature_dim)
+        else:
+            cfg = getattr(model_or_config, "config", model_or_config)
+            in_dim = sum(int(math.prod(cfg.spec(n).shape)) for n in self.source_nodes)
         k1, k2 = jr.split(key, 2)
         if hidden_dim is None:
             lin = eqx.nn.Linear(in_dim, self.num_actions, use_bias=True, key=k1)
@@ -837,19 +841,70 @@ def recommended_policy_nodes(
     return tuple(selected)
 
 
+def extract_pc_sensory_belief(
+    obs: Array,
+    y_hat_after: Array,
+    y_hat_prior: Array,
+    intero: Optional[Array] = None,
+    *,
+    err_pool_shape: Optional[Tuple[int, int]] = None,
+    rgb_to_gray: bool = True,
+) -> Array:
+    r"""Extract a **canonical, rotation-drift-free Predictive Coding sensory belief**
+    vector directly from `GraphModel`'s generative outputs:
+
+      * **Visual 3-D `(C, H, W)` observations:** Concatenates:
+          1. Settled top-down reconstruction $\hat{y}_t$ (luminance `(H*W,)` when
+             `rgb_to_gray=True` and `C == 3`, else flattened),
+          2. Pooled 1-step temporal prediction error $\varepsilon_t = y_t - \hat{y}_{t|t-1}$
+             (optical flow / velocity / surprise at `err_pool_shape`, default `(H//2, W//2)`),
+          3. Optional interoceptive vector `intero`.
+      * **Flat 1-D `(D,)` observations:** Concatenates `[y_hat_after, obs - y_hat_prior, intero]`.
+
+    Because $\hat{y}_t$ and $\varepsilon_t$ always live in the fixed canonical sensory
+    frame, policy/critic readouts suffer **zero internal basis rotation drift** even
+    while the 3-tier world model trains 100% online at high learning rates!
+    """
+    obs_a = jnp.asarray(obs, dtype=jnp.float32)
+    after_a = jnp.asarray(y_hat_after, dtype=jnp.float32)
+    prior_a = jnp.asarray(y_hat_prior, dtype=jnp.float32)
+    err_a = obs_a - prior_a
+
+    if obs_a.ndim == 3:
+        c, h, w = obs_a.shape
+        if rgb_to_gray and c == 3:
+            gw = jnp.asarray([0.299, 0.587, 0.114], dtype=jnp.float32)
+            recon_part = jnp.tensordot(gw, after_a, axes=([0], [0])).reshape(-1)
+            err_spatial = jnp.tensordot(gw, err_a, axes=([0], [0]))[None, :, :]
+        else:
+            recon_part = after_a.reshape(-1)
+            err_spatial = err_a
+        target_hw = err_pool_shape if err_pool_shape is not None else (max(1, h // 2), max(1, w // 2))
+        err_part = pool_spatial_target(err_spatial, target_hw).reshape(-1)
+    else:
+        recon_part = after_a.reshape(-1)
+        err_part = err_a.reshape(-1)
+
+    parts = [recon_part, err_part]
+    if intero is not None:
+        parts.append(jnp.asarray(intero, dtype=jnp.float32).reshape(-1))
+    return jnp.concatenate(parts, axis=0)
+
+
 @dataclass(frozen=True)
 class BayesianHabitualPolicyConfig:
     """Plug-and-play configuration for `BayesianHabitualPolicyState`."""
     horizons: Tuple[int, ...] = (5, 20, 40)
     horizon_weights: Optional[Tuple[float, ...]] = None
-    hidden_dim: Optional[int] = None      # None = spatial-preserving linear readout over normalised latents
-    policy_lr: float = 2.0e-4
+    hidden_dim: Optional[int] = None      # None = spatial-preserving linear readout over normalised features
+    policy_lr: float = 3.0e-4
     weight_decay: float = 1.0e-4
     grad_clip: float = 1.0
     grad_accum: int = 4
     ema_decay: float = 0.99
-    kl_ema_coef: float = 0.25             # Active Inference habitual trust-region KL(pi_ema || pi)
-    entropy_coef: float = 0.025           # Shannon entropy bonus preventing single-action collapse
+    kl_ema_coef: float = 0.10             # Active Inference habitual trust-region KL(pi_ema || pi)
+    entropy_coef: float = 0.015           # Shannon entropy bonus preventing single-action collapse
+    target_clip: Optional[Tuple[float, float]] = (-10.0, 15.0)  # Safe TD target bounds preventing bootstrap drift
     adv_clip: float = 5.0                 # Clip advantage outliers to adv_clip * running |A|
     adv_floor: float = 0.05
     adv_ema_decay: float = 0.99
@@ -898,13 +953,17 @@ def init_bayesian_habitual_policy(
     num_actions: int,
     *,
     source_nodes: Optional[Sequence[str]] = None,
+    feature_dim: Optional[int] = None,
     config: BayesianHabitualPolicyConfig = BayesianHabitualPolicyConfig(),
     key: PRNGKeyArray = jr.PRNGKey(0),
     dtype=jnp.float32,
 ) -> Tuple[BayesianHabitualPolicyState, optax.GradientTransformation, BayesianHabitualPolicyConfig]:
-    """Initialise a plug-and-play `BayesianHabitualPolicyState` and its Optax optimiser."""
-    cfg = getattr(model_or_config, "config", model_or_config)
-    nodes = recommended_policy_nodes(cfg) if source_nodes is None else tuple(source_nodes)
+    """Initialise a plug-and-play `BayesianHabitualPolicyState` and its Optax optimiser.
+
+    Pass `feature_dim` (with `source_nodes=()`) when feeding canonical PC sensory belief
+    vectors via `extract_pc_sensory_belief`, or omit `feature_dim` to read settled
+    `GraphModel` node states (`recommended_policy_nodes(model)` by default).
+    """
     hs = tuple(sorted(set(int(h) for h in config.horizons)))
     if config.horizon_weights is None:
         hw = tuple(1.0 / len(hs) for _ in hs)
@@ -914,24 +973,47 @@ def init_bayesian_habitual_policy(
         s_w = sum(float(w) for w in config.horizon_weights)
         hw = tuple(float(w) / s_w for w in config.horizon_weights)
 
-    feat_dim = sum(int(math.prod(cfg.spec(n).shape)) for n in nodes)
+    if feature_dim is not None:
+        nodes = tuple(source_nodes) if source_nodes is not None else ()
+        feat_dim = int(feature_dim)
+        cfg = None
+    else:
+        cfg = getattr(model_or_config, "config", model_or_config)
+        nodes = recommended_policy_nodes(cfg) if source_nodes is None else tuple(source_nodes)
+        feat_dim = sum(int(math.prod(cfg.spec(n).shape)) for n in nodes)
+
     norm_state = init_running_feature_norm(feat_dim, dtype=dtype)
 
-    eff_critic_cfg = (
-        auto_bayesian_head_config(feat_dim)
-        if config.critic_config is None
-        else config.critic_config
-    )
+    if config.critic_config is not None:
+        eff_critic_cfg = config.critic_config
+    elif feat_dim > 256:
+        # Contractive diagonal Normal-Gamma RLS with dimension-scaled weight prior & unpenalised bias:
+        # fast O(D) per step and rock-solid under online TD bootstrapping!
+        eff_critic_cfg = BayesianHeadConfig(
+            cov_mode="diagonal",
+            prior_precision=max(2.0, 0.05 * feat_dim),
+            bias_prior_precision=1.0,
+            forgetting=0.998,
+            adaptive_forgetting=True,
+            forgetting_min=0.994,
+        )
+    else:
+        eff_critic_cfg = auto_bayesian_head_config(feat_dim)
+
     critic_state, resolved_critic_cfg = init_bayesian_linear_head(
         feat_dim, len(hs), eff_critic_cfg, dtype=dtype,
     )
 
     k_pol = jr.fold_in(key, 1)
     pol = DiscretePolicyHead(
-        cfg, nodes, int(num_actions), hidden_dim=config.hidden_dim, key=k_pol,
+        cfg, nodes, int(num_actions), hidden_dim=config.hidden_dim, feature_dim=feat_dim, key=k_pol,
     )
-    # Small 0.01 initial scale keeps early logits near uniform
-    pol = eqx.tree_at(lambda p: p.op1.weight, pol, 0.2 * pol.op1.weight)
+    # Match ~0.01 initial weight scale so early logits start smoothly near uniform
+    pol = eqx.tree_at(
+        lambda p: p.op1.weight,
+        pol,
+        0.01 * jr.normal(jr.fold_in(k_pol, 2), pol.op1.weight.shape, dtype=dtype),
+    )
     pol_ema = jax.tree_util.tree_map(lambda a: a.copy() if eqx.is_array(a) else a, pol)
 
     base_opt = optax.chain(
@@ -972,6 +1054,7 @@ def init_bayesian_habitual_policy(
         ema_decay=config.ema_decay,
         kl_ema_coef=config.kl_ema_coef,
         entropy_coef=config.entropy_coef,
+        target_clip=config.target_clip,
         adv_clip=config.adv_clip,
         adv_floor=config.adv_floor,
         adv_ema_decay=config.adv_ema_decay,
@@ -984,8 +1067,9 @@ def init_bayesian_habitual_policy(
 
 def act_bayesian_habitual_policy(
     state: BayesianHabitualPolicyState,
-    graph_states: Mapping[str, Array],
+    graph_states: Optional[Mapping[str, Array]] = None,
     *,
+    features: Optional[Array] = None,
     config: BayesianHabitualPolicyConfig,
     key: PRNGKeyArray,
     explore_eps: Array = jnp.asarray(0.0, dtype=jnp.float32),
@@ -995,10 +1079,18 @@ def act_bayesian_habitual_policy(
 ) -> Tuple[BayesianHabitualPolicyState, Array, Array, Array, Array, Array]:
     """Normalise features, predict multi-horizon values & logits, and select an action.
 
+    Pass either `features` (e.g. from `extract_pc_sensory_belief`) or `graph_states`
+    (extracting `state.source_nodes`).
+
     Returns:
         `(new_state, phi, logits, probs, values, action)`
     """
-    raw_feat = extract_graph_features(graph_states, state.source_nodes)
+    if features is not None:
+        raw_feat = jnp.reshape(jnp.asarray(features, dtype=jnp.float32), (-1,))
+    elif graph_states is not None:
+        raw_feat = extract_graph_features(graph_states, state.source_nodes)
+    else:
+        raise ValueError("Pass either `graph_states` or `features` to `act_bayesian_habitual_policy`")
     new_norm, phi = apply_running_feature_norm(
         state.norm, raw_feat, update=update_norm, decay=config.norm_decay, eps=config.norm_eps,
     )
@@ -1033,6 +1125,8 @@ def update_bayesian_habitual_policy(
     """Pure-JAX online update for both the Pillar-2 Bayesian critic and the KL-anchored
     Active Inference habitual policy (gated by `valid` for scan/mask compatibility)."""
     tgs = jnp.reshape(jnp.asarray(value_targets, dtype=phi.dtype), (len(state.horizons),))
+    if config.target_clip is not None:
+        tgs = jnp.clip(tgs, float(config.target_clip[0]), float(config.target_clip[1]))
     a_i = jnp.asarray(action_idx, dtype=jnp.int32)
     hw = jnp.asarray(state.horizon_weights, dtype=phi.dtype)
 

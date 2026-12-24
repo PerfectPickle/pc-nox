@@ -595,3 +595,24 @@ def test_bayesian_habitual_policy_dueling_bank_and_recommended_nodes():
         efe_kwargs={"target_obs": {"intero": jnp.asarray([1.0, 1.0])}},
     )
     assert plan.action_probs.shape == (2,) and jnp.isfinite(plan.best_efe)
+
+    # 6. Canonical drift-free PC Sensory Belief extractor + feature_dim BayesianHabitualPolicyState
+    from pc_nox.models.graph import extract_pc_sensory_belief
+    obs_3 = jr.normal(jr.PRNGKey(21), (3, 16, 16))
+    yh_after = jr.normal(jr.PRNGKey(22), (3, 16, 16))
+    yh_prior = jr.normal(jr.PRNGKey(23), (3, 16, 16))
+    intero_2 = jnp.asarray([0.3, 0.9], dtype=jnp.float32)
+    belief = extract_pc_sensory_belief(obs_3, yh_after, yh_prior, intero_2)
+    assert belief.shape == (16 * 16 + 8 * 8 + 2,)
+    bp_st, bp_opt, bp_cfg = init_bayesian_habitual_policy(
+        csys.model, num_actions=2, feature_dim=belief.shape[0],
+        config=BayesianHabitualPolicyConfig(horizons=(2, 6), grad_accum=1), key=jr.PRNGKey(24),
+    )
+    assert bp_st.critic_config.cov_mode == "diagonal" and bp_st.critic_config.bias_prior_precision == 1.0
+    bp_st, phi_b, logits_b, probs_b, vals_b, act_b = act_bayesian_habitual_policy(
+        bp_st, features=belief, config=bp_cfg, key=jr.PRNGKey(25), update_norm=True, greedy=False,
+    )
+    bp_st = update_bayesian_habitual_policy(
+        bp_st, bp_opt, phi_b, act_b, jnp.asarray([1.0, 2.0]), config=bp_cfg, value_preds_at_t=vals_b,
+    )
+    assert probs_b.shape == (2,) and bool(jnp.all(jnp.isfinite(vals_b)))

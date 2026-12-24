@@ -70,7 +70,7 @@ TPCH_CONV_OPTION_KEYS = CONV_OPTION_KEYS | frozenset({
 })
 
 TPCH_CONV_MOD_OPTION_KEYS = frozenset({
-    "mod_norm", "mod_hidden", "mod_temperature",
+    "mod_mode", "num_bases", "mod_norm", "mod_hidden", "mod_temperature",
 })
 
 
@@ -471,6 +471,7 @@ class TpchConvNode(NodeBase):
     activity_norms: Dict[str, eqx.Module]
 
     op_rec: eqx.nn.Conv2d
+    op_rec_bases: Optional[Tuple[eqx.nn.Conv2d, ...]]
     op_parents_prev: Optional[Union[eqx.nn.Linear, eqx.nn.ConvTranspose2d, eqx.nn.Conv2d]]
     op_parents_curr: Optional[Union[eqx.nn.Linear, eqx.nn.ConvTranspose2d, eqx.nn.Conv2d]]
     op_bu: Optional[Union[eqx.nn.Conv2d, eqx.nn.ConvTranspose2d, eqx.nn.Linear]]
@@ -487,6 +488,8 @@ class TpchConvNode(NodeBase):
     has_skip_td: bool = eqx.field(static=True)
     has_skip_bu: bool = eqx.field(static=True)
     has_modulator: bool = eqx.field(static=True)
+    mod_mode: str = eqx.field(static=True)
+    num_bases: int = eqx.field(static=True)
     td_act_fn: Callable = eqx.field(static=True)
     bu_act_fn: Callable = eqx.field(static=True)
 
@@ -522,6 +525,8 @@ class TpchConvNode(NodeBase):
         skip_mode_bu: str = "auto",
         skip_seed: int = 0,
         modulator_size: Optional[int] = None,
+        mod_mode: str = "gain",
+        num_bases: int = 4,
         mod_norm: Optional[str] = None,
         mod_hidden: Optional[int] = None,
         mod_temperature: float = 1.0,
@@ -544,8 +549,12 @@ class TpchConvNode(NodeBase):
             raise ValueError("skip_shape_bu requires bidirectional=True")
         if modulator_size is not None and modulator_size <= 0:
             raise ValueError(f"modulator_size must be positive when set, got {modulator_size}")
+        if mod_mode not in ("gain", "basis"):
+            raise ValueError(f"TpchConvNode mod_mode must be 'gain' or 'basis', got {mod_mode!r}")
+        if num_bases < 1:
+            raise ValueError(f"num_bases must be >= 1, got {num_bases!r}")
 
-        k_rec, k_pp, k_pc, k_bu, k_skip_td, k_skip_bu, k_mod = jr.split(key, 7)
+        k_rec, k_pp, k_pc, k_bu, k_skip_td, k_skip_bu, k_mod, k_bases = jr.split(key, 8)
 
         self.own_shape = own_shape
         self.has_parent = parent_shape is not None
@@ -619,21 +628,41 @@ class TpchConvNode(NodeBase):
                 key=k_bu,
             )
 
-        # 4. OPTIONAL CHANNEL-WISE FiLM GAIN MODULATION (Orthogonal DPC)
+        # 4. OPTIONAL MODULATION: per-channel FiLM gain ("gain") OR fused K-basis spatial kernels ("basis")
         self.has_modulator = modulator_size is not None
+        self.mod_mode = str(mod_mode)
+        self.num_bases = int(num_bases)
         if self.has_modulator:
-            resolved_norm = default_mod_norm("gain") if mod_norm is None else mod_norm
-            validate_mod_norm("gain", resolved_norm)
+            resolved_norm = default_mod_norm(self.mod_mode) if mod_norm is None else mod_norm
+            validate_mod_norm(self.mod_mode, resolved_norm)
+            net_out = own_shape[0] if self.mod_mode == "gain" else self.num_bases
             self.mod_gain_net = HyperNet(
                 modulator_size,
-                own_shape[0],
+                net_out,
                 hidden_dim=mod_hidden,
                 norm=resolved_norm,
                 temperature=mod_temperature,
                 key=k_mod,
             )
+            if self.mod_mode == "basis" and self.num_bases > 1:
+                b_keys = jr.split(k_bases, self.num_bases - 1)
+                self.op_rec_bases = tuple(
+                    eqx.nn.Conv2d(
+                        in_channels=own_shape[0],
+                        out_channels=own_shape[0],
+                        kernel_size=rec_kernel_size,
+                        stride=1,
+                        padding=resolved_rec_pad,
+                        use_bias=False,
+                        key=bk,
+                    )
+                    for bk in b_keys
+                )
+            else:
+                self.op_rec_bases = None
         else:
             self.mod_gain_net = None
+            self.op_rec_bases = None
 
         # 5. OUTER SKIP PROJECTIONS
         self.has_skip_td = skip_shape_td is not None
@@ -724,10 +753,19 @@ class TpchConvNode(NodeBase):
         x_rec = apply_affine(self.activity_norms, "own_prev", inp.own_prev)
         if self.has_modulator:
             m = apply_affine(self.activity_norms, "modulator_curr", inp.modulator_curr)
-            gain = jnp.reshape(self.mod_gain_net(m), (-1, 1, 1))
-            x_rec = gain * x_rec
-
-        pre_td = self.op_rec(x_rec)
+            if self.mod_mode == "basis" and self.op_rec_bases is not None:
+                # Convex/linear combination of K spatial kernels (basis 0 = op_rec, bases 1..K-1 = op_rec_bases)
+                # fused into ONE Conv2d call; preserves spectral-clip norm bound <= spectral_clip_rec!
+                w = self.mod_gain_net(m)  # (K,)
+                k_stack = jnp.stack([self.op_rec.weight] + [b.weight for b in self.op_rec_bases], axis=0)
+                w_eff = jnp.tensordot(w, k_stack, axes=([0], [0]))  # (C, C, kH, kW)
+                eff_conv = eqx.tree_at(lambda c: c.weight, self.op_rec, w_eff)
+                pre_td = eff_conv(x_rec)
+            else:
+                gain = jnp.reshape(self.mod_gain_net(m), (-1, 1, 1))
+                pre_td = self.op_rec(gain * x_rec)
+        else:
+            pre_td = self.op_rec(x_rec)
         if self.op_parents_prev is not None:
             x_pp = apply_affine(self.activity_norms, "parents_prev", inp.parents_prev)
             pre_td = pre_td + self._project(self.op_parents_prev, x_pp, self.is_td_dense)
@@ -768,6 +806,9 @@ class TpchConvNode(NodeBase):
         entries = [
             _conv_weight_entry("op_rec.weight", "rec", self.op_rec.weight),
         ]
+        if self.op_rec_bases is not None:
+            for k_idx, b_op in enumerate(self.op_rec_bases):
+                entries.append(_conv_weight_entry(f"op_rec_bases.{k_idx}.weight", "rec", b_op.weight))
         for name, op in (
             ("op_parents_prev", self.op_parents_prev),
             ("op_parents_curr", self.op_parents_curr),

@@ -268,3 +268,28 @@ def test_bias_prior_precision_prevents_intercept_shrinkage():
         # Unpenalised bias tracks true offset 5.0 closely (~4.9), whereas penalised bias shrinks severely (<1.5)
         assert abs(pred_u - 5.0) < 0.35, f"{mode}: unbiased pred {pred_u} too far from 5.0"
         assert pred_u > pred_s + 2.0, f"{mode}: unbiased {pred_u} should greatly exceed shrunk {pred_s}"
+
+
+def test_prior_anchored_mean_shrinkage_prevents_td_bootstrap_blowup():
+    """Verify exact prior-anchored mean shrinkage keeps weights bounded under correlated
+    TD bootstrapping across all three covariance modes (zero weight random-walk explosion)."""
+    for mode in ("sherman_morrison", "low_rank_diag", "diagonal"):
+        cfg = BayesianHeadConfig(
+            cov_mode=mode,
+            rank=4 if mode == "low_rank_diag" else None,
+            prior_precision=10.0,
+            bias_prior_precision=1.0,
+            forgetting=0.98,
+        )
+        st, rcfg = init_bayesian_linear_head(12, 1, cfg)
+        key = jr.PRNGKey(7)
+        x_prev = jnp.ones((12,), dtype=jnp.float32)
+        for t in range(150):
+            key, kx = jr.split(key)
+            x_next = 0.8 * x_prev + 0.2 * jr.normal(kx, (12,))
+            v_next = predict_bayesian_linear_head(st, x_next, rcfg).mean
+            td_target = 0.1 + 0.99 * v_next
+            st = update_bayesian_linear_head(st, x_prev, td_target, rcfg)
+            x_prev = x_next
+        v_final = float(predict_bayesian_linear_head(st, x_prev, rcfg).mean[0])
+        assert math.isfinite(v_final) and abs(v_final) < 50.0, f"{mode}: TD value exploded to {v_final}"

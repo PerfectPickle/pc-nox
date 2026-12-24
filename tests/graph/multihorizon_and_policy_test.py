@@ -510,3 +510,88 @@ def test_derived_auto_calibration_and_online_tier3_trust():
     )
     assert "dpc_mod" in c_cfg.names and "action_mod" in c_cfg.names and "intero" in c_cfg.names
     assert c_cfg.spec("intero").parents == ("core",)
+
+
+def test_bayesian_habitual_policy_dueling_bank_and_recommended_nodes():
+    """Verify RunningFeatureNorm, recommended_policy_nodes (conv vs dense),
+    dueling_baseline on BayesianActionHorizonBank, and BayesianHabitualPolicyState + EFE integration."""
+    from pc_nox.models.graph import (
+        BayesianHabitualPolicyConfig,
+        act_bayesian_habitual_policy,
+        apply_running_feature_norm,
+        auto_bayesian_head_config,
+        init_bayesian_habitual_policy,
+        init_running_feature_norm,
+        recommended_policy_nodes,
+        update_bayesian_habitual_policy,
+    )
+
+    # 1. auto_bayesian_head_config scales weight prior with dim, unpenalises bias, and uses diagonal > 1024
+    cfg_hi = auto_bayesian_head_config(3000)
+    assert cfg_hi.cov_mode == "diagonal"
+    assert cfg_hi.prior_precision >= 50.0 and cfg_hi.bias_prior_precision == 1.0
+
+    # 2. Pure-JAX RunningFeatureNorm
+    ns = init_running_feature_norm(4)
+    for k_i in range(20):
+        ns, x_n = apply_running_feature_norm(ns, jnp.asarray([10.0, -5.0, 0.5, 0.0]) + 0.1 * k_i, update=True)
+    assert bool(jnp.all(jnp.isfinite(x_n))) and float(jnp.max(jnp.abs(x_n))) < 5.0
+
+    # 3. recommended_policy_nodes selects finest spatial conv node + intero on conv pyramids
+    csys = build_conv_temporal_system(
+        obs_shape=(3, 16, 16), channels=(8, 8), core_dim=16, top_spatial=4,
+        action_dim=4, intero_dim=2, bidirectional=True,
+        enable_titans_hope=False, enable_wmcahn=False, n_infer_steps=3, key=jr.PRNGKey(0),
+    )
+    p_nodes = recommended_policy_nodes(csys.model)
+    assert p_nodes == ("c1", "intero")  # 2-layer conv pyramid: c1 directly predicts obs, skipping core/c0!
+
+    # 4. Dueling baseline on BayesianActionHorizonBank separates action advantage under large state offset
+    bank_d = init_bayesian_action_horizon_bank(
+        csys.model, ("core", "intero"), num_actions=2, horizons=(1, 4),
+        out_dim=1, dueling_baseline=True, key=jr.PRNGKey(1),
+    )
+    assert bank_d.baseline is not None
+    st_i = {**csys.hier_state.states, "intero": jnp.asarray([0.2, 0.8], dtype=jnp.float32)}
+    for step_i in range(20):
+        a_i = step_i % 2
+        val = 10.0 + (1.0 if a_i == 1 else -1.0)
+        bank_d = update_action_horizon_bank(
+            bank_d, st_i, jnp.asarray(a_i, dtype=jnp.int32), 0, jnp.asarray([val], dtype=jnp.float32), jnp.asarray(True),
+        )
+    means_d, igs_d, _ = predict_action_horizon_bank(bank_d, st_i)
+    assert float(means_d[1, 0, 0]) > float(means_d[0, 0, 0])
+    assert bool(jnp.all(igs_d >= 0.0))
+
+    # 5. BayesianHabitualPolicyState end-to-end act + JIT-scanned update + System-2 EFE habit prior
+    pol_st, pol_opt, pol_cfg = init_bayesian_habitual_policy(
+        csys.model, num_actions=2, config=BayesianHabitualPolicyConfig(horizons=(2, 6), grad_accum=1, policy_lr=1e-2),
+        key=jr.PRNGKey(2),
+    )
+    assert pol_st.source_nodes == ("c1", "intero")
+    key = jr.PRNGKey(3)
+    for t in range(12):
+        key, ka = jr.split(key)
+        pol_st, phi, logits, probs, vals, act = act_bayesian_habitual_policy(
+            pol_st, st_i, config=pol_cfg, key=ka, explore_eps=jnp.asarray(0.2), update_norm=True, greedy=False,
+        )
+        # Action 1 gets higher multi-horizon return than action 0
+        tgs = jnp.asarray([3.0, 3.0] if int(act) == 1 else [-1.0, -1.0], dtype=jnp.float32)
+        pol_st = update_bayesian_habitual_policy(
+            pol_st, pol_opt, phi, act, tgs, config=pol_cfg, value_preds_at_t=vals, valid=jnp.asarray(True),
+        )
+    _, _, final_logits, final_probs, final_vals, _ = act_bayesian_habitual_policy(
+        pol_st, st_i, config=pol_cfg, key=jr.PRNGKey(9), update_norm=False, greedy=True,
+    )
+    assert final_probs.shape == (2,) and jnp.isclose(jnp.sum(final_probs), 1.0, atol=1e-4)
+    assert bool(jnp.all(jnp.isfinite(final_vals)))
+
+    # Compatible with plan_discrete_efe(..., habit_logits=final_logits, habit_weight=1.0)
+    plan = plan_discrete_efe(
+        csys.model, csys.hier_state.states, num_actions=2, horizon=2, key=jr.PRNGKey(10),
+        method="exact", n_particles=2, beta=0.35, habit_logits=final_logits, habit_weight=1.0,
+        extra_control=jnp.asarray([0.5, 0.5]),
+        modulator_gates={"dpc_mod": jnp.asarray(0.0)},
+        efe_kwargs={"target_obs": {"intero": jnp.asarray([1.0, 1.0])}},
+    )
+    assert plan.action_probs.shape == (2,) and jnp.isfinite(plan.best_efe)

@@ -341,12 +341,16 @@ class DiscretePolicyHead(eqx.Module):
             lin2 = eqx.nn.Linear(int(hidden_dim), self.num_actions, use_bias=True, key=k2)
             self.op2 = eqx.tree_at(lambda l: (l.weight, l.bias), lin2, (0.05 * lin2.weight, jnp.zeros((self.num_actions,))))
 
+    def logits_from_features(self, feat: Array) -> Array:
+        """Compute unnormalised discrete action logits from a pre-extracted/normalised feature vector."""
+        if self.op2 is None:
+            return self.op1(feat)
+        return self.op2(jax.nn.tanh(self.op1(feat)))
+
     def __call__(self, states: Mapping[str, Array]) -> Array:
         """Return unnormalised discrete action logits of shape `(num_actions,)`."""
         z = extract_graph_features(states, self.source_nodes)
-        if self.op2 is None:
-            return self.op1(z)
-        return self.op2(jax.nn.tanh(self.op1(z)))
+        return self.logits_from_features(z)
 
     def probs(self, states: Mapping[str, Array], temperature: float = 1.0) -> Array:
         return jax.nn.softmax(self(states) / float(temperature))
@@ -451,6 +455,7 @@ class BayesianActionHorizonBank(eqx.Module):
     """
 
     heads: BayesianLinearHeadState       # batched PyTree with leading axes (A, M, ...)
+    baseline: Optional[BayesianLinearHeadState]  # optional shared dueling baseline V_h(z) with leading axis (M, ...)
     rf_weight: Optional[Array]           # optional (rf_dim, z_dim) fixed random nonlinear basis
     rf_bias: Optional[Array]             # optional (rf_dim,) fixed random bias
     source_nodes: Tuple[str, ...] = eqx.field(static=True)
@@ -468,6 +473,7 @@ def init_bayesian_action_horizon_bank(
     out_dim: int = 1,
     *,
     rf_dim: Union[int, str, None] = None,
+    dueling_baseline: bool = False,
     key: PRNGKeyArray = jr.PRNGKey(0),
     head_config: Optional[BayesianHeadConfig] = None,
     dtype=jnp.float32,
@@ -480,8 +486,12 @@ def init_bayesian_action_horizon_bank(
             - `None` (default): linear Bayesian readout over `source_nodes`.
             - `"auto"`: derives `rf_dim = auto_rf_dim(z_dim)` (`clamp(2*z_dim, 64, 256)`).
             - `int`: explicit random-feature dimension.
+        dueling_baseline: If True, fits a shared state-value baseline $\\hat{V}_h(z)$
+            across all actions and trains per-action heads only on the residual
+            advantage $y_{t,h} - \\hat{V}_h(z_t)$ (dramatically improves SNR when
+            state-value variance dominates action advantage).
         head_config: Optional `BayesianHeadConfig`. When `None`, auto-selects
-            `sherman_morrison` (`<= 256` features) or `low_rank_diag` (`> 256`).
+            covariance mode and dimension-scaled priors via `auto_bayesian_head_config`.
     """
     cfg = getattr(model_or_config, "config", model_or_config)
     nodes = tuple(source_nodes)
@@ -506,8 +516,17 @@ def init_bayesian_action_horizon_bank(
         lambda a: jnp.broadcast_to(a[None, None, ...], (int(num_actions), len(hs)) + a.shape).copy(),
         single_state,
     )
+    base_state = (
+        jax.tree_util.tree_map(
+            lambda a: jnp.broadcast_to(a[None, ...], (len(hs),) + a.shape).copy(),
+            single_state,
+        )
+        if dueling_baseline
+        else None
+    )
     return BayesianActionHorizonBank(
         heads=batched,
+        baseline=base_state,
         rf_weight=rf_w,
         rf_bias=rf_b,
         source_nodes=nodes,
@@ -542,7 +561,11 @@ def predict_action_horizon_bank(
         pr = predict_bayesian_linear_head(h_state, feat, bank.head_config)
         return pr.mean, pr.param_ig, pr.aleatoric_var
 
-    return jax.vmap(jax.vmap(_pred_one))(bank.heads)
+    means, param_igs, alea_vars = jax.vmap(jax.vmap(_pred_one))(bank.heads)
+    if bank.baseline is not None:
+        v_means, _, _ = jax.vmap(_pred_one)(bank.baseline)  # (M, out_dim)
+        means = v_means[None, :, :] + means
+    return means, param_igs, alea_vars
 
 
 def update_action_horizon_bank(
@@ -554,18 +577,37 @@ def update_action_horizon_bank(
     valid: Array,
 ) -> BayesianActionHorizonBank:
     """Update the single `(action_idx, horizon_idx)` conjugate Bayesian head in-place
-    (pure JAX, gated by `valid`)."""
+    (pure JAX, gated by `valid`). When `dueling_baseline=True`, also updates the shared
+    baseline `baseline[horizon_idx]` on `target` and trains the action head on the residual."""
     feat = _bank_feature(bank, anchor_states)
     a_i = jnp.asarray(action_idx, dtype=jnp.int32)
     h_i = int(horizon_idx)
+
+    if bank.baseline is not None:
+        cur_base = jax.tree_util.tree_map(lambda arr: arr[h_i], bank.baseline)
+        v_pred = predict_bayesian_linear_head(cur_base, feat, bank.head_config).mean
+        upd_base = update_bayesian_linear_head(cur_base, feat, target, bank.head_config)
+        final_base = jax.tree_util.tree_map(lambda u, c: jnp.where(valid, u, c), upd_base, cur_base)
+        new_baseline = jax.tree_util.tree_map(
+            lambda full, leaf: full.at[h_i].set(leaf),
+            bank.baseline,
+            final_base,
+        )
+        head_target = jnp.reshape(target, (-1,)) - v_pred
+    else:
+        new_baseline = None
+        head_target = target
+
     cur_head = jax.tree_util.tree_map(lambda arr: arr[a_i, h_i], bank.heads)
-    upd_head = update_bayesian_linear_head(cur_head, feat, target, bank.head_config)
+    upd_head = update_bayesian_linear_head(cur_head, feat, head_target, bank.head_config)
     final_head = jax.tree_util.tree_map(lambda u, c: jnp.where(valid, u, c), upd_head, cur_head)
     new_heads = jax.tree_util.tree_map(
         lambda full, leaf: full.at[a_i, h_i].set(leaf),
         bank.heads,
         final_head,
     )
+    if new_baseline is not None:
+        return eqx.tree_at(lambda b: (b.heads, b.baseline), bank, (new_heads, new_baseline))
     return eqx.tree_at(lambda b: b.heads, bank, new_heads)
 
 
@@ -702,3 +744,369 @@ def compute_decomposed_vfe(
     v_ext = sum((lw[name_to_idx[n]] for n in extero_nodes if n in name_to_idx), jnp.asarray(0.0))
     v_int = sum((lw[name_to_idx[n]] for n in intero_nodes if n in name_to_idx), jnp.asarray(0.0))
     return v_ext, v_int, jnp.sum(lw)
+
+
+# --------------------------------------------------------------------------- #
+# 6. Online Feature Standardisation, Auto Spatial Node Selection &
+#    System-1 Active Inference Bayesian Habitual Policy (`BayesianHabitualPolicy`)
+# --------------------------------------------------------------------------- #
+
+class RunningFeatureNormState(NamedTuple):
+    """Pure-JAX running per-coordinate mean/variance standardisation state."""
+    mean: Array   # (D,)
+    var: Array    # (D,)
+    count: Array  # ()
+
+
+def init_running_feature_norm(dim: int, dtype=jnp.float32) -> RunningFeatureNormState:
+    """Initialise an identity `RunningFeatureNormState` for `dim`-D features."""
+    return RunningFeatureNormState(
+        mean=jnp.zeros((int(dim),), dtype=dtype),
+        var=jnp.ones((int(dim),), dtype=dtype),
+        count=jnp.asarray(0.0, dtype=dtype),
+    )
+
+
+def apply_running_feature_norm(
+    state: RunningFeatureNormState,
+    x: Array,
+    *,
+    update: bool = True,
+    decay: float = 0.999,
+    eps: float = 1e-2,
+) -> Tuple[RunningFeatureNormState, Array]:
+    """Standardise `x` with running statistics (pure JAX, zero host syncs).
+
+    Using `eps=1e-2` avoids amplifying early near-zero activations in an
+    online-learning `GraphModel` while keeping settled spatial maps near unit scale.
+    """
+    if update:
+        c = state.count + 1.0
+        alpha = jnp.maximum(1.0 / c, 1.0 - float(decay))
+        d = x - state.mean
+        mean = state.mean + alpha * d
+        var = (1.0 - alpha) * (state.var + alpha * d * d)
+        state = RunningFeatureNormState(mean=mean, var=var, count=c)
+    x_norm = (x - state.mean) / jnp.sqrt(state.var + float(eps))
+    return state, x_norm
+
+
+def recommended_policy_nodes(
+    model_or_config,
+    *,
+    include_intero: bool = True,
+    obs_node: str = "obs",
+    intero_node: str = "intero",
+) -> Tuple[str, ...]:
+    """Select spatially grounded, lowest-drift `GraphModel` nodes for policy/critic readouts.
+
+    - For convolutional hierarchies, selects the finest spatial hidden node directly
+      predicting `obs_node` (e.g. `c2`), avoiding spatially collapsed or faster-drifting
+      upper bottlenecks (`core`, `c0`).
+    - For dense/flat temporal hierarchies, selects the non-clamped temporal hidden/control
+      nodes (excluding modulators).
+    - Appends `intero_node` when present and `include_intero=True`.
+    """
+    cfg = getattr(model_or_config, "config", model_or_config)
+    names_set = set(cfg.names)
+    selected: list[str] = []
+
+    if obs_node in names_set:
+        obs_spec = cfg.spec(obs_node)
+        conv_parents = [
+            p for p in obs_spec.parents
+            if p in names_set and (not cfg.spec(p).clamped) and cfg.spec(p).kind in ("tpch_conv", "pcn_conv")
+        ]
+        if conv_parents:
+            selected.extend(conv_parents)
+
+    if not selected:
+        temporal_nodes = [
+            s.name for s in cfg.node_specs
+            if (not s.clamped) and s.kind in ("tpch_control", "tpch_hidden", "tpch_conv")
+        ]
+        if not temporal_nodes:
+            temporal_nodes = [
+                s.name for s in cfg.node_specs
+                if (not s.clamped) and s.kind != "dpc_modulator"
+            ]
+        selected.extend(temporal_nodes)
+
+    if include_intero and intero_node in names_set and intero_node not in selected:
+        selected.append(intero_node)
+    return tuple(selected)
+
+
+@dataclass(frozen=True)
+class BayesianHabitualPolicyConfig:
+    """Plug-and-play configuration for `BayesianHabitualPolicyState`."""
+    horizons: Tuple[int, ...] = (5, 20, 40)
+    horizon_weights: Optional[Tuple[float, ...]] = None
+    hidden_dim: Optional[int] = None      # None = spatial-preserving linear readout over normalised latents
+    policy_lr: float = 2.0e-4
+    weight_decay: float = 1.0e-4
+    grad_clip: float = 1.0
+    grad_accum: int = 4
+    ema_decay: float = 0.99
+    kl_ema_coef: float = 0.25             # Active Inference habitual trust-region KL(pi_ema || pi)
+    entropy_coef: float = 0.025           # Shannon entropy bonus preventing single-action collapse
+    adv_clip: float = 5.0                 # Clip advantage outliers to adv_clip * running |A|
+    adv_floor: float = 0.05
+    adv_ema_decay: float = 0.99
+    norm_decay: float = 0.999
+    norm_eps: float = 1e-2
+    critic_config: Optional[BayesianHeadConfig] = None
+
+
+class BayesianHabitualPolicyState(eqx.Module):
+    r"""System-1 Active Inference Habitual Policy + Pillar-2 Conjugate Bayesian Critic.
+
+    Combines:
+      1. Pure-JAX `RunningFeatureNormState` standardising online-learning latents.
+      2. Pillar-2 conjugate Normal–Gamma multi-horizon state-value critic
+         $\hat{V}_h(z_t)$ (`BayesianLinearHeadState` with dimension-scaled weight prior,
+         unpenalised `bias_prior_precision=1.0`, and innovation-gated `adaptive_forgetting=True`),
+         giving fast second-order RLS tracking even while the world model learns 100% online.
+      3. `DiscretePolicyHead` $\pi_\theta(a \mid \phi_t)$ with EMA acting/trust-region
+         copy $\pi_{\text{ema}}$ updated via KL-anchored Active Inference policy loss:
+         $$\mathcal{L}(\theta) = -\tilde{A}_t \log \pi_\theta(a_t \mid \phi_t)
+           - \lambda_{\text{ent}} H(\pi_\theta)
+           + \lambda_{\text{KL}} \operatorname{KL}(\pi_{\text{ema}} \,\|\, \pi_\theta).$$
+
+    Directly supplies `habit_logits` to `plan_discrete_efe` for System-1 + System-2
+    hybrid Active Inference!
+    """
+
+    norm: RunningFeatureNormState
+    critic: BayesianLinearHeadState
+    policy: DiscretePolicyHead
+    policy_ema: DiscretePolicyHead
+    opt_state: Any
+    adv_mean: Array
+    adv_ema: Array
+    adv_scale: Array
+    adv_count: Array
+    source_nodes: Tuple[str, ...] = eqx.field(static=True)
+    num_actions: int = eqx.field(static=True)
+    horizons: Tuple[int, ...] = eqx.field(static=True)
+    horizon_weights: Tuple[float, ...] = eqx.field(static=True)
+    critic_config: BayesianHeadConfig = eqx.field(static=True)
+
+
+def init_bayesian_habitual_policy(
+    model_or_config,
+    num_actions: int,
+    *,
+    source_nodes: Optional[Sequence[str]] = None,
+    config: BayesianHabitualPolicyConfig = BayesianHabitualPolicyConfig(),
+    key: PRNGKeyArray = jr.PRNGKey(0),
+    dtype=jnp.float32,
+) -> Tuple[BayesianHabitualPolicyState, optax.GradientTransformation, BayesianHabitualPolicyConfig]:
+    """Initialise a plug-and-play `BayesianHabitualPolicyState` and its Optax optimiser."""
+    cfg = getattr(model_or_config, "config", model_or_config)
+    nodes = recommended_policy_nodes(cfg) if source_nodes is None else tuple(source_nodes)
+    hs = tuple(sorted(set(int(h) for h in config.horizons)))
+    if config.horizon_weights is None:
+        hw = tuple(1.0 / len(hs) for _ in hs)
+    else:
+        if len(config.horizon_weights) != len(hs):
+            raise ValueError("horizon_weights length must match horizons")
+        s_w = sum(float(w) for w in config.horizon_weights)
+        hw = tuple(float(w) / s_w for w in config.horizon_weights)
+
+    feat_dim = sum(int(math.prod(cfg.spec(n).shape)) for n in nodes)
+    norm_state = init_running_feature_norm(feat_dim, dtype=dtype)
+
+    eff_critic_cfg = (
+        auto_bayesian_head_config(feat_dim)
+        if config.critic_config is None
+        else config.critic_config
+    )
+    critic_state, resolved_critic_cfg = init_bayesian_linear_head(
+        feat_dim, len(hs), eff_critic_cfg, dtype=dtype,
+    )
+
+    k_pol = jr.fold_in(key, 1)
+    pol = DiscretePolicyHead(
+        cfg, nodes, int(num_actions), hidden_dim=config.hidden_dim, key=k_pol,
+    )
+    # Small 0.01 initial scale keeps early logits near uniform
+    pol = eqx.tree_at(lambda p: p.op1.weight, pol, 0.2 * pol.op1.weight)
+    pol_ema = jax.tree_util.tree_map(lambda a: a.copy() if eqx.is_array(a) else a, pol)
+
+    base_opt = optax.chain(
+        optax.clip_by_global_norm(float(config.grad_clip)),
+        optax.adamw(float(config.policy_lr), weight_decay=float(config.weight_decay)),
+    )
+    optim = (
+        optax.MultiSteps(base_opt, every_k_schedule=int(config.grad_accum)).gradient_transformation()
+        if int(config.grad_accum) > 1
+        else base_opt
+    )
+    opt_state = optim.init(eqx.filter(pol, eqx.is_array))
+
+    state = BayesianHabitualPolicyState(
+        norm=norm_state,
+        critic=critic_state,
+        policy=pol,
+        policy_ema=pol_ema,
+        opt_state=opt_state,
+        adv_mean=jnp.asarray(0.0, dtype=dtype),
+        adv_ema=jnp.asarray(0.0, dtype=dtype),
+        adv_scale=jnp.asarray(0.0, dtype=dtype),
+        adv_count=jnp.asarray(0.0, dtype=dtype),
+        source_nodes=nodes,
+        num_actions=int(num_actions),
+        horizons=hs,
+        horizon_weights=hw,
+        critic_config=resolved_critic_cfg,
+    )
+    resolved_cfg = BayesianHabitualPolicyConfig(
+        horizons=hs,
+        horizon_weights=hw,
+        hidden_dim=config.hidden_dim,
+        policy_lr=config.policy_lr,
+        weight_decay=config.weight_decay,
+        grad_clip=config.grad_clip,
+        grad_accum=config.grad_accum,
+        ema_decay=config.ema_decay,
+        kl_ema_coef=config.kl_ema_coef,
+        entropy_coef=config.entropy_coef,
+        adv_clip=config.adv_clip,
+        adv_floor=config.adv_floor,
+        adv_ema_decay=config.adv_ema_decay,
+        norm_decay=config.norm_decay,
+        norm_eps=config.norm_eps,
+        critic_config=resolved_critic_cfg,
+    )
+    return state, optim, resolved_cfg
+
+
+def act_bayesian_habitual_policy(
+    state: BayesianHabitualPolicyState,
+    graph_states: Mapping[str, Array],
+    *,
+    config: BayesianHabitualPolicyConfig,
+    key: PRNGKeyArray,
+    explore_eps: Array = jnp.asarray(0.0, dtype=jnp.float32),
+    prior_probs: Optional[Array] = None,
+    update_norm: bool = True,
+    greedy: bool = False,
+) -> Tuple[BayesianHabitualPolicyState, Array, Array, Array, Array, Array]:
+    """Normalise features, predict multi-horizon values & logits, and select an action.
+
+    Returns:
+        `(new_state, phi, logits, probs, values, action)`
+    """
+    raw_feat = extract_graph_features(graph_states, state.source_nodes)
+    new_norm, phi = apply_running_feature_norm(
+        state.norm, raw_feat, update=update_norm, decay=config.norm_decay, eps=config.norm_eps,
+    )
+    values = predict_bayesian_linear_head(state.critic, phi, state.critic_config).mean
+    logits = state.policy_ema.logits_from_features(phi)
+    probs = jax.nn.softmax(logits)
+    if greedy:
+        action = jnp.argmax(logits)
+    else:
+        prior = (
+            jnp.full((state.num_actions,), 1.0 / state.num_actions, dtype=probs.dtype)
+            if prior_probs is None
+            else jnp.asarray(prior_probs, dtype=probs.dtype)
+        )
+        mixed = (1.0 - explore_eps) * probs + explore_eps * prior
+        action = jr.categorical(key, jnp.log(jnp.maximum(mixed, 1e-8)))
+    new_state = eqx.tree_at(lambda s: s.norm, state, new_norm) if update_norm else state
+    return new_state, phi, logits, probs, values, action
+
+
+def update_bayesian_habitual_policy(
+    state: BayesianHabitualPolicyState,
+    optim: optax.GradientTransformation,
+    phi: Array,
+    action_idx: Array,
+    value_targets: Array,
+    *,
+    config: BayesianHabitualPolicyConfig,
+    value_preds_at_t: Optional[Array] = None,
+    valid: Array = jnp.asarray(True),
+) -> BayesianHabitualPolicyState:
+    """Pure-JAX online update for both the Pillar-2 Bayesian critic and the KL-anchored
+    Active Inference habitual policy (gated by `valid` for scan/mask compatibility)."""
+    tgs = jnp.reshape(jnp.asarray(value_targets, dtype=phi.dtype), (len(state.horizons),))
+    a_i = jnp.asarray(action_idx, dtype=jnp.int32)
+    hw = jnp.asarray(state.horizon_weights, dtype=phi.dtype)
+
+    v_ref = (
+        predict_bayesian_linear_head(state.critic, phi, state.critic_config).mean
+        if value_preds_at_t is None
+        else jnp.reshape(jnp.asarray(value_preds_at_t, dtype=phi.dtype), (len(state.horizons),))
+    )
+    raw_adv = jnp.sum(hw * (tgs - v_ref))
+
+    # 1. Exact conjugate Bayesian update for multi-horizon state-value critic V_h(z)
+    crit_cand = update_bayesian_linear_head(state.critic, phi, tgs, state.critic_config)
+    new_critic = jax.tree_util.tree_map(lambda n, o: jnp.where(valid, n, o), crit_cand, state.critic)
+
+    # 2. Pure-JAX running advantage outlier clip, centring, and scaling
+    has_stats = state.adv_count > 0.0
+    d_ema = float(config.adv_ema_decay)
+    floor = float(config.adv_floor)
+    bnd = float(config.adv_clip) * jnp.maximum(state.adv_ema, floor)
+    adv_c = jnp.where(has_stats & (config.adv_clip > 0.0), jnp.clip(raw_adv, -bnd, bnd), raw_adv)
+    new_mean = jnp.where(has_stats, d_ema * state.adv_mean + (1.0 - d_ema) * adv_c, adv_c)
+    adv_cent = adv_c - new_mean
+    mag = jnp.abs(adv_cent)
+    new_ema = jnp.where(has_stats, d_ema * state.adv_ema + (1.0 - d_ema) * mag, mag)
+    new_scale = jnp.where(has_stats, d_ema * state.adv_scale + (1.0 - d_ema) * mag, mag)
+    adv_norm = adv_cent / (jnp.maximum(new_scale, floor) + 1e-8)
+
+    # 3. KL-Anchored Active Inference habitual policy gradient update
+    ref_probs = jax.lax.stop_gradient(jax.nn.softmax(state.policy_ema.logits_from_features(phi)))
+    ent_c = float(config.entropy_coef)
+    kl_c = float(config.kl_ema_coef)
+
+    def _pol_loss(pol_params, pol_static):
+        pol = eqx.combine(pol_params, pol_static)
+        logits = pol.logits_from_features(phi)
+        log_p = jax.nn.log_softmax(logits)
+        probs = jnp.exp(log_p)
+        pg = -adv_norm * log_p[a_i]
+        ent = -jnp.sum(probs * log_p)
+        kl_trust = jnp.sum(ref_probs * (jnp.log(jnp.maximum(ref_probs, 1e-8)) - log_p))
+        return pg - ent_c * ent + kl_c * kl_trust
+
+    pol_params, pol_static = eqx.partition(state.policy, eqx.is_array)
+    grads = jax.grad(_pol_loss)(pol_params, pol_static)
+    updates, opt_cand = optim.update(grads, state.opt_state, pol_params)
+    new_pol_params = optax.apply_updates(pol_params, updates)
+    pol_cand = eqx.combine(new_pol_params, pol_static)
+
+    ema_d = float(config.ema_decay)
+    ema_params, _ = eqx.partition(state.policy_ema, eqx.is_array)
+    ema_params_cand = jax.tree_util.tree_map(
+        lambda e, n: ema_d * e + (1.0 - ema_d) * n, ema_params, new_pol_params,
+    )
+    ema_cand = eqx.combine(ema_params_cand, pol_static)
+
+    # Gate all state updates cleanly by `valid`
+    def _gate(cand, cur):
+        return jax.tree_util.tree_map(
+            lambda n, o: jnp.where(valid, n, o) if eqx.is_array(n) else n, cand, cur,
+        )
+
+    return BayesianHabitualPolicyState(
+        norm=state.norm,
+        critic=new_critic,
+        policy=_gate(pol_cand, state.policy),
+        policy_ema=_gate(ema_cand, state.policy_ema),
+        opt_state=_gate(opt_cand, state.opt_state),
+        adv_mean=jnp.where(valid, new_mean, state.adv_mean),
+        adv_ema=jnp.where(valid, new_ema, state.adv_ema),
+        adv_scale=jnp.where(valid, new_scale, state.adv_scale),
+        adv_count=jnp.where(valid, state.adv_count + 1.0, state.adv_count),
+        source_nodes=state.source_nodes,
+        num_actions=state.num_actions,
+        horizons=state.horizons,
+        horizon_weights=state.horizon_weights,
+        critic_config=state.critic_config,
+    )

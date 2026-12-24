@@ -234,3 +234,37 @@ def test_bayesian_head_integration_with_graph_model():
     w_samps = sample_bayesian_linear_head_weights(head, h_cfg, key=jr.PRNGKey(9), n_samples=5)
     y_samps = jax.vmap(lambda w: apply_sampled_bayesian_weights(w, feat, h_cfg.use_bias))(w_samps)
     assert y_samps.shape == (5, 2) and bool(jnp.all(jnp.isfinite(y_samps)))
+
+
+def test_bias_prior_precision_prevents_intercept_shrinkage():
+    """Separate `bias_prior_precision=1.0` keeps the intercept unbiased under high weight
+    `prior_precision` and exponential forgetting across all three covariance modes."""
+    for mode in ("sherman_morrison", "low_rank_diag", "diagonal"):
+        cfg_unbiased = BayesianHeadConfig(
+            cov_mode=mode,
+            rank=4 if mode == "low_rank_diag" else None,
+            prior_precision=200.0,
+            bias_prior_precision=1.0,
+            forgetting=0.98,
+        )
+        cfg_shrunk = BayesianHeadConfig(
+            cov_mode=mode,
+            rank=4 if mode == "low_rank_diag" else None,
+            prior_precision=200.0,
+            bias_prior_precision=None,
+            forgetting=0.98,
+        )
+        st_u, cfg_u = init_bayesian_linear_head(16, 1, cfg_unbiased)
+        st_s, cfg_s = init_bayesian_linear_head(16, 1, cfg_shrunk)
+        key = jr.PRNGKey(42)
+        for i in range(60):
+            key, kx = jr.split(key)
+            x = 0.2 * jr.normal(kx, (16,))
+            y = jnp.asarray([5.0], dtype=jnp.float32)
+            st_u = update_bayesian_linear_head(st_u, x, y, cfg_u)
+            st_s = update_bayesian_linear_head(st_s, x, y, cfg_s)
+        pred_u = float(predict_bayesian_linear_head(st_u, jnp.zeros((16,)), cfg_u).mean[0])
+        pred_s = float(predict_bayesian_linear_head(st_s, jnp.zeros((16,)), cfg_s).mean[0])
+        # Unpenalised bias tracks true offset 5.0 closely (~4.9), whereas penalised bias shrinks severely (<1.5)
+        assert abs(pred_u - 5.0) < 0.35, f"{mode}: unbiased pred {pred_u} too far from 5.0"
+        assert pred_u > pred_s + 2.0, f"{mode}: unbiased {pred_u} should greatly exceed shrunk {pred_s}"

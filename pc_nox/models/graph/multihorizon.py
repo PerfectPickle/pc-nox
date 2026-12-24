@@ -760,29 +760,44 @@ def auto_rf_dim(in_dim: int, *, min_dim: int = 64, max_dim: int = 256) -> int:
 def auto_bayesian_head_config(
     feat_dim: int,
     *,
-    prior_precision: float = 2.0,
+    prior_precision: Optional[float] = None,
+    bias_prior_precision: float = 1.0,
     forgetting: float = 0.998,
     adaptive_forgetting: bool = True,
     forgetting_min: float = 0.992,
     sherman_morrison_limit: int = 256,
+    low_rank_limit: int = 1024,
 ) -> BayesianHeadConfig:
-    """Choose exact `sherman_morrison` vs `low_rank_diag` Bayesian RLS from `feat_dim`,
-    enabling innovation-gated `adaptive_forgetting=True` by default so heads track
-    online-learning world models automatically without needing to freeze weights."""
+    """Choose `sherman_morrison` ($D \\le 256$), `low_rank_diag` ($256 < D \\le 1024$),
+    or `diagonal` ($D > 1024$) Bayesian RLS from `feat_dim`, with dimension-scaled
+    weight `prior_precision = max(2.0, 0.03 * D)`, unpenalised `bias_prior_precision = 1.0`,
+    and innovation-gated `adaptive_forgetting=True` for online-learning world models."""
     d = int(feat_dim)
+    eff_lam = max(2.0, 0.03 * d) if prior_precision is None else float(prior_precision)
     if d <= int(sherman_morrison_limit):
         return BayesianHeadConfig(
             cov_mode="sherman_morrison",
-            prior_precision=float(prior_precision),
+            prior_precision=eff_lam,
+            bias_prior_precision=float(bias_prior_precision),
             forgetting=float(forgetting),
             adaptive_forgetting=bool(adaptive_forgetting),
             forgetting_min=float(forgetting_min),
         )
-    rank = min(d, max(8, min(32, d // 16)))
+    if d <= int(low_rank_limit):
+        rank = min(d, max(8, min(32, d // 16)))
+        return BayesianHeadConfig(
+            cov_mode="low_rank_diag",
+            rank=rank,
+            prior_precision=eff_lam,
+            bias_prior_precision=float(bias_prior_precision),
+            forgetting=float(forgetting),
+            adaptive_forgetting=bool(adaptive_forgetting),
+            forgetting_min=float(forgetting_min),
+        )
     return BayesianHeadConfig(
-        cov_mode="low_rank_diag",
-        rank=rank,
-        prior_precision=float(prior_precision),
+        cov_mode="diagonal",
+        prior_precision=eff_lam,
+        bias_prior_precision=float(bias_prior_precision),
         forgetting=float(forgetting),
         adaptive_forgetting=bool(adaptive_forgetting),
         forgetting_min=float(forgetting_min),

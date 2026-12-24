@@ -80,7 +80,12 @@ class BayesianHeadConfig:
     Attributes:
         cov_mode: `"sherman_morrison"`, `"low_rank_diag"`, `"diagonal"`, or `"auto"`.
         rank: Sketch rank $r$ for `"low_rank_diag"` (`None` = auto-scaled).
-        prior_precision: Isotropic prior precision $\\lambda_0 > 0$ ($\\mathbf{V}_0 = \\lambda_0^{-1}I$).
+        prior_precision: Isotropic prior precision $\\lambda_0 > 0$ ($\\mathbf{V}_0 = \\lambda_0^{-1}I$)
+            applied to feature weights.
+        bias_prior_precision: Optional separate prior precision for the constant
+            bias coordinate when `use_bias=True` (defaults to `prior_precision`
+            when `None`; set e.g. `1.0` when `prior_precision >> 1` on high-D
+            features so the intercept mean is never shrunk toward zero).
         alpha0: Prior Gamma shape $\\alpha_0 > 1$ (guarantees finite initial expected variance).
         beta0: Prior Gamma rate $\\beta_0 > 0$.
         forgetting: Exponential forgetting factor $\\gamma \\in (0, 1]$ (`1.0` = exact
@@ -93,6 +98,7 @@ class BayesianHeadConfig:
     cov_mode: str = "auto"
     rank: Optional[int] = None
     prior_precision: float = 1.0
+    bias_prior_precision: Optional[float] = None
     alpha0: float = 2.0
     beta0: float = 1.0
     forgetting: float = 1.0
@@ -109,6 +115,12 @@ class BayesianHeadConfig:
             raise ValueError(f"rank must be None or a positive int, got {self.rank!r}")
         if not (math.isfinite(self.prior_precision) and self.prior_precision > 0.0):
             raise ValueError(f"prior_precision must be finite and > 0, got {self.prior_precision!r}")
+        if self.bias_prior_precision is not None and not (
+            math.isfinite(self.bias_prior_precision) and self.bias_prior_precision > 0.0
+        ):
+            raise ValueError(
+                f"bias_prior_precision must be None or finite > 0, got {self.bias_prior_precision!r}"
+            )
         if not (math.isfinite(self.alpha0) and self.alpha0 > 1.0):
             raise ValueError(f"alpha0 must be finite and > 1.0 (finite expected variance), got {self.alpha0!r}")
         if not (math.isfinite(self.beta0) and self.beta0 > 0.0):
@@ -140,6 +152,15 @@ class BayesianPrediction(NamedTuple):
     total_var: Array           # (out_dim,) (1 + h(x)) * aleatoric_var
     param_ig: Array            # () exact EFE Parameter Information Gain 0.5 * out_dim * log(1 + h(x))
     expected_ambiguity: Array  # () Gaussian expected ambiguity 0.5 * sum(log(2*pi*e*aleatoric_var))
+
+
+def _prior_prec_vector(feat_dim: int, config: BayesianHeadConfig, dtype) -> Array:
+    """Return `(feat_dim,)` prior precision vector (optional separate bias precision)."""
+    lam0 = float(config.prior_precision)
+    vec = jnp.full((feat_dim,), lam0, dtype=dtype)
+    if config.use_bias and config.bias_prior_precision is not None:
+        vec = vec.at[-1].set(float(config.bias_prior_precision))
+    return vec
 
 
 def _augment_feature(x: Array, use_bias: bool) -> Array:
@@ -204,6 +225,7 @@ def init_bayesian_linear_head(
         cov_mode=mode,
         rank=rank if mode == "low_rank_diag" else config.rank,
         prior_precision=config.prior_precision,
+        bias_prior_precision=config.bias_prior_precision,
         alpha0=config.alpha0,
         beta0=config.beta0,
         forgetting=config.forgetting,
@@ -221,11 +243,11 @@ def init_bayesian_linear_head(
         if mean.shape != (out_dim, feat_dim):
             raise ValueError(f"init_mean shape {mean.shape} != expected {(out_dim, feat_dim)}")
 
-    lam0 = float(resolved.prior_precision)
+    lam_vec = _prior_prec_vector(feat_dim, resolved, dtype)
     if mode == "sherman_morrison":
-        cov = (1.0 / lam0) * jnp.eye(feat_dim, dtype=dtype)
+        cov = jnp.diag(1.0 / lam_vec)
         prec_mat = (
-            lam0 * jnp.eye(feat_dim, dtype=dtype)
+            jnp.diag(lam_vec)
             if (resolved.forgetting < 1.0 or resolved.adaptive_forgetting)
             else jnp.ones((1, 1), dtype=dtype)
         )
@@ -234,12 +256,12 @@ def init_bayesian_linear_head(
     elif mode == "diagonal":
         cov = jnp.ones((1, 1), dtype=dtype)
         prec_mat = jnp.ones((1, 1), dtype=dtype)
-        diag_prec = jnp.full((feat_dim,), lam0, dtype=dtype)
+        diag_prec = lam_vec
         lr_factors = jnp.zeros((1, 1), dtype=dtype)
     else:  # "low_rank_diag"
         cov = jnp.ones((1, 1), dtype=dtype)
         prec_mat = jnp.ones((1, 1), dtype=dtype)
-        diag_prec = jnp.full((feat_dim,), lam0, dtype=dtype)
+        diag_prec = lam_vec
         lr_factors = jnp.zeros((feat_dim, rank), dtype=dtype)
 
     state = BayesianLinearHeadState(
@@ -306,7 +328,7 @@ def update_bayesian_linear_head(
     feat_dim = feat.shape[0]
     mode = resolve_bayesian_cov_mode(feat_dim, config.cov_mode, auto_threshold=config.auto_low_rank_threshold)
     gamma = float(config.forgetting)
-    lam0 = float(config.prior_precision)
+    lam_vec = _prior_prec_vector(feat_dim, config, feat.dtype)
     jitter = float(config.jitter)
 
     y_hat = jnp.matmul(state.mean, feat, precision=_HI)
@@ -341,9 +363,9 @@ def update_bayesian_linear_head(
             new_prec_mat = state.prec_mat
         else:
             # Prior-anchored exponential forgetting in precision space:
-            # P_prior = gamma_eff * P + (1 - gamma_eff) * lam0 * I >= lam0 * I (zero covariance windup)
+            # P_prior = gamma_eff * P + (1 - gamma_eff) * diag(lam_vec) >= diag(lam_vec)
             eye = jnp.eye(feat_dim, dtype=feat.dtype)
-            p_prior = gamma_eff * state.prec_mat + (1.0 - gamma_eff) * lam0 * eye
+            p_prior = gamma_eff * state.prec_mat + (1.0 - gamma_eff) * jnp.diag(lam_vec)
             p_prior = 0.5 * (p_prior + p_prior.T)
             u = jnp.linalg.solve(p_prior + jitter * eye, feat)
             h = jnp.maximum(jnp.dot(feat, u, precision=_HI), 0.0)
@@ -357,7 +379,7 @@ def update_bayesian_linear_head(
         new_lr = state.lr_factors
 
     elif mode == "diagonal":
-        p_prior = gamma_eff * state.diag_prec + (1.0 - gamma_eff) * lam0
+        p_prior = gamma_eff * state.diag_prec + (1.0 - gamma_eff) * lam_vec
         u = feat / jnp.maximum(p_prior, jitter)
         h = jnp.maximum(jnp.dot(feat, u, precision=_HI), 0.0)
         s = 1.0 + h
@@ -368,7 +390,7 @@ def update_bayesian_linear_head(
         new_lr = state.lr_factors
 
     else:  # "low_rank_diag"
-        d_prior = gamma_eff * state.diag_prec + (1.0 - gamma_eff) * lam0
+        d_prior = gamma_eff * state.diag_prec + (1.0 - gamma_eff) * lam_vec
         u_prior = jnp.sqrt(gamma_eff) * state.lr_factors
         u = _woodbury_apply(d_prior, u_prior, feat, jitter)
         h = jnp.maximum(jnp.dot(feat, u, precision=_HI), 0.0)
@@ -388,7 +410,7 @@ def update_bayesian_linear_head(
         proj = jnp.matmul(u_aug, eigvecs, precision=_HI)                 # (D, r+1)
         dropped = proj[:, 0]
         new_lr = proj[:, 1:]                                             # (D, r)
-        new_diag = jnp.maximum(d_prior + dropped * dropped, lam0)
+        new_diag = jnp.maximum(d_prior + dropped * dropped, lam_vec)
         new_cov = state.cov
         new_prec_mat = state.prec_mat
 

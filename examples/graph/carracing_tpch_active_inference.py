@@ -2,15 +2,15 @@
 
 Plug-and-play CarRacing-v3 example showcasing `pc-nox`'s unified temporal
 `GraphModel` + 3-Tier Memory Hierarchy + Explicit Multi-Horizon Forecasting +
-Continual Discrete Active Inference Control — with ZERO REINFORCE / actor-critic
-boilerplate.
+Continual Active Inference Control — with a 100% online world model (never frozen!).
 
 Architecture overview
 ---------------------
 1. **3-Tier Convolutional Temporal World Model (`build_conv_temporal_system`)**
-   - **Tier 1 (Neocortex):** Bidirectional `TpchConvNode` pyramid (`16 -> 16 -> 16`)
-     under a leaky log-spaced `TpchControlNode` (`core(48)`, `tPC-E` eligibility
-     traces), spectral-norm clipped (`weight_norm="spectral_clip"`).
+   - **Tier 1 (Neocortex):** Bidirectional `TpchConvNode` pyramid (`16 -> 16 -> 16`,
+     spatial `4x4 -> 7x7 -> 14x14 -> 28x28`) under a leaky log-spaced
+     `TpchControlNode` (`core(48)`, `tPC-E` eligibility traces), spectral-norm
+     clipped (`weight_norm="spectral_clip"`).
    - **Dual Orthogonal Modulators:** Adaptive surprise-gated `dpc_mod` (tracks
      track/surface regime) + static `action_mod(use_control_input=True)` (injects
      instantaneous discrete action modulation into every conv layer) + `core`
@@ -26,35 +26,45 @@ Architecture overview
      online `adaptive_tier3_trust=True`, and auto-calibrated `similarity_threshold`,
      `obs_td_precision`, `prior_precision` cap, and `prior_align_weight=0.5`.
 
-2. **Continual Discrete Action Controller (`--controller bank | efe`)**
-   - **`bank` (default, fastest & continually resilient):** Zero-rollout
-     `BayesianActionHorizonBank` over `("core", "c0")` with fixed nonlinear
-     random features (`rf_dim="auto"`, exact Sherman-Morrison Normal-Gamma RLS).
-     Predicts discounted multi-horizon homeostatic/interoceptive outcomes across
-     log-spaced lags `h in (1, 3, 6, 16)` and acts via Boltzmann precision `beta`
-     + exact Bayesian epistemic Parameter Information Gain (`w_param_ig`).
-     Avoids the "Visual Dark Room" trap automatically by excluding raw pixel
-     exteroceptive VFE from the pragmatic control objective.
-   - **`efe` (optional multi-step imagination):** Runs `plan_discrete_efe`
-     (discrete multi-particle rollouts with action-conditioned W-MCAHN branching)
-     bootstrapped at the terminal horizon by the `BayesianActionHorizonBank`.
+2. **Continual Active Inference Controller (`--controller efe | policy | bank`)**
+   - **`efe` (default, recommended — System-2 Imagination + System-1 Habitual Prior):**
+     Runs `plan_discrete_efe` (multi-particle open-loop rollouts with
+     action-conditioned `W-MCAHN` branching) combining the System-1
+     `BayesianHabitualPolicyState` habitual prior `habit_logits` with
+     world-model-maturity-gated immediate interoceptive pragmatic preference.
+   - **`policy` (fast System-1 only):** `BayesianHabitualPolicyState`
+     attached automatically via `recommended_policy_nodes(model)` to the finest
+     spatial conv layer `c2 (16, 14, 14)` + `intero(3)` (avoiding spatially
+     collapsed/drifting upper bottlenecks `core`/`c0`). Pairs:
+       * Pure-JAX `RunningFeatureNormState` standardising online-learning latents,
+       * Pillar-2 conjugate Normal–Gamma multi-horizon state-value critic
+         $V_h(z)$ (`horizons=(5, 20, 40)`, `gamma=0.99`, auto dimension-scaled
+         weight prior, unpenalised `bias_prior_precision=1.0`, innovation-gated
+         `adaptive_forgetting=True`) that tracks online WM drift via exact
+         second-order RLS without lagging behind representation changes,
+       * `DiscretePolicyHead` with EMA acting copy, Active Inference KL-to-EMA
+         habitual trust region (`kl_ema_coef=0.25`), and Shannon entropy bonus
+         (`entropy_coef=0.025`) preventing single-action collapse.
+   - **`bank` (optional pure-conjugate controller):**
+     Zero-rollout `BayesianActionHorizonBank(..., dueling_baseline=True)` over
+     `recommended_policy_nodes(model)`.
 
 3. **Explicit Multi-Horizon Visual + Interoceptive Forecaster (`multihorizon.py`)**
    - Decoupled two-pass `HorizonRingBuffer` + `BayesianRandomFeatureHorizonHead`
-     predicting pooled `(3, 7, 7)` RGB + `intero(3)` (150-D) at `h = (1, 3, 6, 16)`
-     steps ahead with zero future leakage into the live recurrent state.
+     predicting pooled `(3, 7, 7)` RGB + `intero(3)` (150-D) at log-spaced lags
+     with zero future leakage into the live recurrent state.
 
 Usage
 -----
 Requires: `pip install "gymnasium[box2d]"` (and `imageio[ffmpeg]` for `.mp4` saving).
 
-    # Recommended 1000-episode run (live eval rendering + saved .mp4 every 100 eps):
+    # Recommended 1000-episode run (live eval rendering + saved .mp4 & imaginations every 100 eps):
     python examples/graph/carracing_tpch_active_inference.py
 
     # Headless / server run (saves .mp4 videos every 100 eps without opening a window):
     python examples/graph/carracing_tpch_active_inference.py --no-render-eval
 
-    # Full multi-step Active Inference EFE rollouts bootstrapped by the Bayesian bank:
+    # Full System-2 Active Inference EFE rollouts guided by the Bayesian habitual prior:
     python examples/graph/carracing_tpch_active_inference.py --controller efe --efe-horizon 2
 """
 
@@ -88,9 +98,12 @@ from pc_nox.memory import (
     save_hierarchy_checkpoint,
 )
 from pc_nox.models.graph import (
+    BayesianHabitualPolicyConfig,
+    act_bayesian_habitual_policy,
     encode_discrete_action,
     get_anchor,
     init_bayesian_action_horizon_bank,
+    init_bayesian_habitual_policy,
     init_bayesian_rf_horizon_head,
     init_horizon_buffer,
     log_spaced_horizons,
@@ -98,9 +111,11 @@ from pc_nox.models.graph import (
     pool_spatial_target,
     predict_bayesian_rf_horizon_head,
     push_horizon_buffer,
+    recommended_policy_nodes,
     rollout_particles,
     score_actions_from_bank,
     update_action_horizon_bank,
+    update_bayesian_habitual_policy,
     update_bayesian_rf_horizon_head,
 )
 from pc_nox.models.graph.policy import sequences_to_control
@@ -147,13 +162,17 @@ class CarRacingWrapper:
         self,
         *,
         action_repeat: int = 4,
-        stall_limit: int = 60,
+        stall_limit: int = 100,
+        speed_bonus: float = 0.05,
+        reward_scale: float = 0.1,
         lap_complete_percent: float = 0.95,
         domain_randomize: bool = False,
         capture_rgb: bool = False,
     ):
         self.action_repeat = int(action_repeat)
         self.stall_limit = int(stall_limit)
+        self.speed_bonus = float(speed_bonus)
+        self.reward_scale = float(reward_scale)
         self.capture_rgb = bool(capture_rgb)
         self.env = gym.make(
             "CarRacing-v3",
@@ -167,7 +186,7 @@ class CarRacingWrapper:
     def reset(self, seed: int) -> Tuple[np.ndarray, np.ndarray, Optional[np.ndarray]]:
         frame, _ = self.env.reset(seed=int(seed))
         self.stall = 0
-        # Skip initial camera zoom-in (12 noop frames) so driving begins at track view
+        # Skip initial camera zoom-in (12 noop frames) so the temporal conv WM sees steady driving
         for _ in range(12):
             frame, _, _, _, _ = self.env.step(0)
         obs = preprocess_frame(frame)
@@ -177,8 +196,9 @@ class CarRacingWrapper:
 
     def step(
         self, action: int
-    ) -> Tuple[np.ndarray, np.ndarray, float, bool, bool, float, List[np.ndarray]]:
+    ) -> Tuple[np.ndarray, np.ndarray, float, float, bool, bool, float, List[np.ndarray]]:
         raw_reward = 0.0
+        bonus = 0.0
         terminated = truncated = False
         speeds: List[float] = []
         rgb_frames: List[np.ndarray] = []
@@ -188,7 +208,9 @@ class CarRacingWrapper:
             frame, r, terminated, truncated, _ = self.env.step(int(action))
             raw_reward += float(r)
             v = self.env.unwrapped.car.hull.linearVelocity
-            speeds.append(float(np.hypot(v[0], v[1])))
+            spd = float(np.hypot(v[0], v[1]))
+            speeds.append(spd)
+            bonus += self.speed_bonus * spd / 100.0
             if self.capture_rgb:
                 rgb_frames.append(self.env.render())
             if terminated or truncated:
@@ -209,14 +231,24 @@ class CarRacingWrapper:
             ],
             dtype=np.float32,
         )
-        return preprocess_frame(frame), intero, raw_reward, terminated, truncated, mean_speed, rgb_frames
+        shaped_reward = self.reward_scale * (raw_reward + bonus)
+        return (
+            preprocess_frame(frame),
+            intero,
+            raw_reward,
+            shaped_reward,
+            terminated,
+            truncated,
+            mean_speed,
+            rgb_frames,
+        )
 
     def close(self) -> None:
         self.env.close()
 
 
 # --------------------------------------------------------------------------- #
-# 2. Live Preview Window & Video Saving Helpers
+# 2. Live Preview Window & Video / Imagination Saving Helpers
 # --------------------------------------------------------------------------- #
 
 class LiveFrameViewer:
@@ -366,42 +398,21 @@ def save_counterfactual_storyboard(
         return None
 
 
-# --------------------------------------------------------------------------- #
-# 3. Homeostatic Signal & Exploration Prior
-# --------------------------------------------------------------------------- #
-
-def homeostatic_utility(intero: np.ndarray, terminated: bool) -> float:
-    """Pure homeostatic / interoceptive utility (no raw pixel VFE -> avoids Visual Dark Room!).
-
-    Closely tracks CarRacing's true tile-progress reward plus a gentle on-track
-    speed bonus and mild grass penalty — strong enough to prefer asphalt over grass,
-    mild enough never to scare an early exploratory agent into braking/parking.
-    """
-    if terminated:
-        return -1.0
-    prog, spd_n, on_track = float(intero[0]), float(intero[1]), float(intero[2])
-    return 1.25 * prog + 0.15 * min(spd_n, 0.8) * on_track - 0.08 * (1.0 - on_track)
-
-
-def make_gas_prior(prior_gas: float = 0.55) -> jnp.ndarray:
+def make_gas_prior(prior_gas: float = 0.50) -> jnp.ndarray:
     """Gas-heavy exploration prior over [noop, right, left, gas, brake]."""
     side = (1.0 - prior_gas - 0.10) / 2.0
     return jnp.asarray([0.05, side, side, prior_gas, 0.05], dtype=jnp.float32)
 
 
 # --------------------------------------------------------------------------- #
-# 4. Main Training & Evaluation Loop
+# 3. Main Online Training & Evaluation Loop
 # --------------------------------------------------------------------------- #
 
 def run(args: argparse.Namespace, run_dir: Path) -> None:
     key = jr.PRNGKey(args.seed)
-    key, k_sys, k_bank, k_mh = jr.split(key, 4)
+    key, k_sys, k_ctrl, k_mh = jr.split(key, 4)
 
-    # 1. Plug-and-play 3-tier convolutional temporal system (auto-calibrated!)
-    #    - Auto wires static `action_mod` + `core` control_mod for 10-D efference copy
-    #    - Auto attaches `intero(3)` to flat `core` with calibrated `intero_precision`
-    #    - Auto calibrates `obs_td_precision`, `similarity_threshold`, `action_key_scale`,
-    #      `prior_align_weight=0.5`, `ttl_mismatch_decay=0.5`, and `adaptive_tier3_trust=True`
+    # 1. Plug-and-play 3-tier convolutional temporal world model (100% online, never frozen!)
     wm_optim = optax.chain(optax.clip_by_global_norm(1.0), optax.adam(args.wm_lr))
     sys_obj = build_conv_temporal_system(
         obs_shape=(3, 28, 28),
@@ -421,38 +432,51 @@ def run(args: argparse.Namespace, run_dir: Path) -> None:
         activity_optim_fn=optax.adam,
         activity_lr=1.5e-2,
         n_infer_steps=args.n_infer_steps,
-        prior_align_weight=1.0,           # sharper action-conditioned open-loop rollouts
+        prior_align_weight=0.5,
         key=k_sys,
     )
     model, hier = sys_obj.model, sys_obj.hier_state
     wm_opt_state = wm_optim.init(eqx.filter(model, eqx.is_array))
-    feat_nodes = ("core", "c0")
-    bank_nodes = ("core", "c0", "intero")  # include current intero(3) [prog, speed, on_track]
 
-    # 2. Continual Nonlinear Bayesian Action-Horizon Bank
-    #    - head_config=None uses `auto_bayesian_head_config` with innovation-gated
-    #      `adaptive_forgetting=True`, automatically tracking online WM drift!
-    horizons = log_spaced_horizons(args.max_horizon, 4)   # default: (1, 3, 6, 16)
-    max_h = horizons[-1]
-    h_weights = jnp.asarray([0.15, 0.25, 0.30, 0.30][: len(horizons)], dtype=jnp.float32)
-    h_weights = h_weights / jnp.sum(h_weights)
+    # Automatically selects finest spatial conv layer `c2 (16, 14, 14)` + `intero(3)`!
+    policy_nodes = recommended_policy_nodes(model)
+    mh_feat_nodes = ("core", "c0")
 
-    bank = init_bayesian_action_horizon_bank(
-        model,
-        bank_nodes,
-        num_actions=NUM_ACTIONS,
-        horizons=horizons,
-        out_dim=1,
-        rf_dim="auto",
-        key=k_bank,
+    # 2. Continual Active Inference Controller (`policy`, `efe`, or `bank`)
+    value_horizons = (5, 20, 40)
+    max_val_h = max(value_horizons)
+    pol_cfg_in = BayesianHabitualPolicyConfig(
+        horizons=value_horizons,
+        policy_lr=args.policy_lr,
+        kl_ema_coef=args.kl_ema_coef,
+        entropy_coef=args.entropy_coef,
+    )
+    pol_state, pol_optim, pol_cfg = init_bayesian_habitual_policy(
+        model, NUM_ACTIONS, source_nodes=policy_nodes, config=pol_cfg_in, key=k_ctrl,
     )
 
+    bank = None
+    bank_h_weights = None
+    if args.controller == "bank":
+        bank = init_bayesian_action_horizon_bank(
+            model,
+            policy_nodes,
+            num_actions=NUM_ACTIONS,
+            horizons=value_horizons,
+            out_dim=1,
+            dueling_baseline=True,
+            key=k_ctrl,
+        )
+        bank_h_weights = jnp.full((len(value_horizons),), 1.0 / len(value_horizons), dtype=jnp.float32)
+
     # 3. Explicit Multi-Horizon Visual + Interoceptive Forecaster (`multihorizon.py`)
+    mh_horizons = log_spaced_horizons(args.max_horizon, 4)
+    max_mh = mh_horizons[-1]
     mh_head = init_bayesian_rf_horizon_head(
         model,
-        feat_nodes,
+        mh_feat_nodes,
         target_shape=(150,),              # pooled (3, 7, 7) RGB + intero (3)
-        max_horizon=max_h,
+        max_horizon=max_mh,
         action_dim=2 * NUM_ACTIONS,
         key=k_mh,
     )
@@ -463,7 +487,9 @@ def run(args: argparse.Namespace, run_dir: Path) -> None:
     print(f"  similarity_threshold = {sys_obj.hier_config.wmcahn_config.similarity_threshold:.3f}")
     print(f"  action_key_scale     = {sys_obj.hier_config.action_key_scale:.3f}")
     print(f"  memory prior_prec    = {sys_obj.hier_config.wmcahn_config.prior_precision:.3f}")
-    print(f"  horizons             = {horizons} | controller = {args.controller} | rf_dim = {bank.rf_weight.shape[0]}")
+    print(f"  policy_nodes         = {policy_nodes} (critic cov={pol_cfg.critic_config.cov_mode}, "
+          f"lam_w={pol_cfg.critic_config.prior_precision:.1f}, lam_b={pol_cfg.critic_config.bias_prior_precision})")
+    print(f"  controller           = {args.controller} | value_horizons = {value_horizons} | mh_horizons = {mh_horizons}")
     print("=" * 88, flush=True)
 
     # ---- JIT-compiled per-step helpers (static shapes -> compile once!) ---- #
@@ -474,40 +500,48 @@ def run(args: argparse.Namespace, run_dir: Path) -> None:
     latent_nodes = sys_obj.latent_nodes
 
     @eqx.filter_jit
-    def select_action_bank(bk, states, rng_k, explore_eps, greedy: bool):
-        probs, efe_a, _, ig_a = score_actions_from_bank(
-            bk,
-            states,
-            risk_fn=lambda m: -m[..., 0],
-            horizon_weights=h_weights,
-            w_pragmatic=1.0,
-            w_param_ig=0.0 if greedy else args.w_param_ig,
-            beta=args.beta,
+    def step_act_policy(p_st, st_with_i, rng_k, eps, update_norm: bool, eval_mode: bool):
+        p_out, phi, logits, probs, vals, act_train = act_bayesian_habitual_policy(
+            p_st,
+            st_with_i,
+            config=pol_cfg,
+            key=rng_k,
+            explore_eps=eps,
+            prior_probs=gas_prior,
+            update_norm=update_norm,
+            greedy=args.greedy_eval if eval_mode else False,
         )
-        if greedy:
-            act = jnp.argmin(efe_a)
-            return act, probs, jnp.mean(ig_a)
-        mixed = (1.0 - explore_eps) * probs + explore_eps * gas_prior
-        act = jr.categorical(rng_k, jnp.log(jnp.maximum(mixed, 1e-8)))
-        return act, probs, jnp.mean(ig_a)
+        if eval_mode and not args.greedy_eval:
+            # Precision-sharpened Active Inference posterior sampling (breaks stationary
+            # speed=0.0 argmax tie deadlocks while staying crisp on clear steering choices!)
+            sharp_logits = logits / max(float(args.eval_temperature), 1e-3)
+            act_eval = jr.categorical(rng_k, sharp_logits)
+            return p_out, phi, logits, jax.nn.softmax(sharp_logits), vals, act_eval
+        return p_out, phi, logits, probs, vals, act_train
 
     @eqx.filter_jit
-    def select_action_efe(m, wm_state, bk, states, intero_j, rng_k, explore_eps, greedy: bool):
-        def terminal_bootstrap(z_end):
-            # Predict terminal intero from z_end for bank bootstrap
-            _, yh_end = m.predict(z_end, z_end, jnp.zeros((2 * NUM_ACTIONS,), dtype=jnp.float32), None, modulator_gates=closed_gates)
-            z_with_i = {**z_end, "intero": yh_end["intero"]}
-            _, efe_end, _, _ = score_actions_from_bank(
-                bk, z_with_i, risk_fn=lambda mu: -mu[..., 0],
-                horizon_weights=h_weights, w_pragmatic=1.0, w_param_ig=0.0, beta=args.beta,
-            )
-            return jnp.min(efe_end)
+    def step_update_policy(p_st, phi, a_idx, tgs_m, v_ref):
+        return update_bayesian_habitual_policy(
+            p_st,
+            pol_optim,
+            phi,
+            a_idx,
+            tgs_m,
+            config=pol_cfg,
+            value_preds_at_t=v_ref,
+        )
+
+    @eqx.filter_jit
+    def step_act_efe(m, wm_state, p_st, states, intero_j, rng_k, eps, efe_weight, update_norm: bool, eval_mode: bool):
+        """System-2 `plan_discrete_efe` guided by System-1 Bayesian habitual prior + interoceptive preference."""
+        st_with_i = {**states, "intero": intero_j}
+        p_st, phi, habit_logits, _, v_cur, _ = act_bayesian_habitual_policy(
+            p_st, st_with_i, config=pol_cfg, key=rng_k, update_norm=update_norm, greedy=True,
+        )
 
         def pref_intero(obs_tau, _st_tau, _hs_tau):
             i = obs_tau["intero"]
-            on_trk = i[:, 2]
-            spd_cap = jnp.minimum(i[:, 1], 0.8)
-            return 1.25 * i[:, 0] + 0.15 * spd_cap * on_trk - 0.08 * (1.0 - on_trk)
+            return 0.5 * i[:, 0] + 0.15 * i[:, 1]
 
         wm_arg = (wm_state, wm_cfg, latent_nodes) if args.use_3tier else None
         plan = plan_discrete_efe(
@@ -518,19 +552,52 @@ def run(args: argparse.Namespace, run_dir: Path) -> None:
             key=rng_k,
             method="auto",
             n_particles=args.efe_particles,
-            beta=args.beta,
+            beta=args.efe_beta,
+            habit_logits=habit_logits,
+            habit_weight=1.0,
             extra_control=jnp.full((NUM_ACTIONS,), 1.0 / NUM_ACTIONS, dtype=jnp.float32),
             wmcahn_memory=wm_arg,
             wmcahn_action_scale=wm_act_scale,
             modulator_gates=closed_gates,
             efe_kwargs={"preference_fn": pref_intero, "w_pragmatic": 1.0, "w_state_ig": 0.0, "w_param_ig": 0.0},
-            terminal_efe_fn=terminal_bootstrap,
+        )
+        # Precision-gate System-2 EFE by world-model maturity (`efe_weight in [0, 1]`) so
+        # untrained episode-1 random interoceptive biases never hijack early exploration!
+        efe_centered = plan.action_efe - jnp.mean(plan.action_efe)
+        combined_logits = jax.nn.log_softmax(habit_logits) - (efe_weight * float(args.efe_beta)) * efe_centered
+        probs = jax.nn.softmax(combined_logits)
+        if eval_mode:
+            if args.greedy_eval:
+                act = jnp.argmax(combined_logits)
+                return p_st, phi, probs, v_cur, act, plan.best_sequence
+            sharp_logits = combined_logits / max(float(args.eval_temperature), 1e-3)
+            act = jr.categorical(jr.fold_in(rng_k, 1), sharp_logits)
+            return p_st, phi, jax.nn.softmax(sharp_logits), v_cur, act, plan.best_sequence
+        mixed = (1.0 - eps) * probs + eps * gas_prior
+        act = jr.categorical(jr.fold_in(rng_k, 1), jnp.log(jnp.maximum(mixed, 1e-8)))
+        return p_st, phi, probs, v_cur, act, plan.best_sequence
+
+    @eqx.filter_jit
+    def step_act_bank(bk, st_with_i, rng_k, eps, greedy: bool):
+        probs, efe_a, _, ig_a = score_actions_from_bank(
+            bk,
+            st_with_i,
+            risk_fn=lambda m: -m[..., 0],
+            horizon_weights=bank_h_weights,
+            w_pragmatic=1.0,
+            w_param_ig=0.0 if greedy else args.w_param_ig,
+            beta=args.bank_beta,
         )
         if greedy:
-            return plan.best_action, plan.action_probs, jnp.asarray(0.0, dtype=jnp.float32), plan.best_sequence
-        mixed = (1.0 - explore_eps) * plan.action_probs + explore_eps * gas_prior
-        act = jr.categorical(jr.fold_in(rng_k, 1), jnp.log(jnp.maximum(mixed, 1e-8)))
-        return act, plan.action_probs, jnp.asarray(0.0, dtype=jnp.float32), plan.best_sequence
+            return jnp.argmin(efe_a), probs, jnp.mean(ig_a)
+        mixed = (1.0 - eps) * probs + eps * gas_prior
+        return jr.categorical(rng_k, jnp.log(jnp.maximum(mixed, 1e-8))), probs, jnp.mean(ig_a)
+
+    @eqx.filter_jit
+    def step_update_bank(bk, anc_states, a_idx, targets_m):
+        for hi in range(len(value_horizons)):
+            bk = update_action_horizon_bank(bk, anc_states, a_idx, hi, targets_m[hi : hi + 1], jnp.asarray(True))
+        return bk
 
     @eqx.filter_jit
     def imagine_sequence_frames(m, wm_state, states, seq_ints, rng_k):
@@ -555,21 +622,15 @@ def run(args: argparse.Namespace, run_dir: Path) -> None:
 
     @eqx.filter_jit
     def predict_mh_far_rgb(hd, states, ctrl_next):
-        """Explicit non-rollout multi-horizon `(3, 7, 7)` RGB forecast at `max_h` steps ahead."""
-        pred, _ = predict_bayesian_rf_horizon_head(hd, states, max_h, action_cond=ctrl_next)
+        """Explicit non-rollout multi-horizon `(3, 7, 7)` RGB forecast at `max_mh` steps ahead."""
+        pred, _ = predict_bayesian_rf_horizon_head(hd, states, max_mh, action_cond=ctrl_next)
         return jnp.reshape(pred.mean[: 3 * 7 * 7], (3, 7, 7))
-
-    @eqx.filter_jit
-    def update_bank_one(bk, anc_states, a_idx, targets_m):
-        for hi in range(len(horizons)):
-            bk = update_action_horizon_bank(bk, anc_states, a_idx, hi, targets_m[hi], jnp.asarray(True))
-        return bk
 
     @eqx.filter_jit
     def step_mh_forecaster(hd, bf, sc, ctrl_next, o_t, i_t, ep_id, do_update: bool):
         tgt = downsample_mh_target(o_t, i_t)
         mses = []
-        for h in horizons:
+        for h in mh_horizons:
             anc = get_anchor(bf, h, current_episode_id=ep_id)
             pred, _ = predict_bayesian_rf_horizon_head(hd, anc.states_curr, h, action_cond=anc.first_control)
             mses.append(jnp.where(anc.valid, jnp.mean((tgt - pred.mean) ** 2), 0.0))
@@ -580,7 +641,7 @@ def run(args: argparse.Namespace, run_dir: Path) -> None:
         bf = push_horizon_buffer(bf, sc, control=ctrl_next, episode_id=ep_id)
         return hd, bf, jnp.stack(mses)
 
-    # ---- Evaluation helper (renders live AND saves .mp4 videos!) ---- #
+    # ---- Evaluation helper (renders live AND saves .mp4 & counterfactual .png!) ---- #
     def evaluate(ep_completed: int, viewer: LiveFrameViewer, eval_env: CarRacingWrapper):
         nonlocal key
         eval_rets, eval_speeds, eval_ontrack = [], [], []
@@ -593,7 +654,7 @@ def run(args: argparse.Namespace, run_dir: Path) -> None:
             track_seed = 10_000 + idx  # fixed unseen tracks for apples-to-apples comparisons!
             o_np, i_np, rgb0 = eval_env.reset(track_seed)
             h_eval = reset_hierarchy_trajectory(hier, model)
-            buf = init_horizon_buffer(model, max_h, state_nodes=feat_nodes, action_dim=2 * NUM_ACTIONS)
+            buf = init_horizon_buffer(model, max_mh, state_nodes=mh_feat_nodes, action_dim=2 * NUM_ACTIONS)
             ctrl = jnp.zeros((2 * NUM_ACTIONS,), dtype=jnp.float32)
             ep_id = jnp.asarray(idx, dtype=jnp.int32)
             video_frames: List[np.ndarray] = [rgb0] if (rgb0 is not None and idx == 0) else []
@@ -611,13 +672,19 @@ def run(args: argparse.Namespace, run_dir: Path) -> None:
                     model, h_eval, {"obs": o_j, "intero": i_j},
                     param_opt_state=None, control_input=ctrl, key=ks,
                 )
-                st_bank = {**h_eval.states, "intero": i_j}
+                st_with_i = {**h_eval.states, "intero": i_j}
                 if args.controller == "efe":
-                    a_j, probs, _, best_seq = select_action_efe(
-                        model, h_eval.wmcahn, bank, h_eval.states, i_j, ka, jnp.asarray(0.0), True
+                    efe_w_eval = jnp.asarray(min(1.0, ep_completed / 20.0), dtype=jnp.float32)
+                    _, _, probs, _, a_j, best_seq = step_act_efe(
+                        model, h_eval.wmcahn, pol_state, h_eval.states, i_j, ka, jnp.asarray(0.0), efe_w_eval, False, True,
                     )
+                elif args.controller == "bank":
+                    a_j, probs, _ = step_act_bank(bank, st_with_i, ka, jnp.asarray(0.0), True)
+                    best_seq = jnp.full((imag_h,), a_j, dtype=jnp.int32)
                 else:
-                    a_j, probs, _ = select_action_bank(bank, st_bank, ka, jnp.asarray(0.0), True)
+                    _, _, _, probs, _, a_j = step_act_policy(
+                        pol_state, st_with_i, ka, jnp.asarray(0.0), False, True,
+                    )
                     best_seq = jnp.full((imag_h,), a_j, dtype=jnp.int32)
                 a = int(a_j)
                 action_counts[a] += 1
@@ -656,10 +723,10 @@ def run(args: argparse.Namespace, run_dir: Path) -> None:
                     eval_t2.append(1.0 if int(info["active_tier"]) == 1 else 0.0)
                     eval_t3.append(1.0 if int(info["active_tier"]) == 2 else 0.0)
                     eval_trust.append(float(info["tier3_trust"]))
-                if st_i >= max_h:
+                if st_i >= max_mh:
                     eval_mh_list.append(np.asarray(mh_mse))
 
-                o_np, i_np, raw_r, term, trunc, spd, rgbs = eval_env.step(a)
+                o_np, i_np, raw_r, _, term, trunc, spd, rgbs = eval_env.step(a)
                 ctrl = next_ctrl
                 ep_ret += raw_r
                 speeds.append(spd)
@@ -680,15 +747,14 @@ def run(args: argparse.Namespace, run_dir: Path) -> None:
                 if vid_out is not None:
                     saved_paths.append(vid_out)
             if idx == 0 and args.save_imagination and imag_frames:
-                # 1 agent step = action_repeat frames -> ~8-10 FPS matches real-time playback speed
                 imag_fps = max(6, round(30 / max(args.action_repeat, 1)))
                 imag_out = save_video(imag_frames, run_dir / "videos" / f"eval_ep{ep_completed:04d}_imagination.mp4", fps=imag_fps)
                 if imag_out is not None:
                     saved_paths.append(imag_out)
 
         act_dist = np.round(action_counts / max(action_counts.sum(), 1), 2).tolist()
-        mh_mean = np.mean(np.asarray(eval_mh_list), axis=0) if eval_mh_list else np.zeros(len(horizons))
-        mh_str = ", ".join(f"h={h}:{v:.4f}" for h, v in zip(horizons, mh_mean))
+        mh_mean = np.mean(np.asarray(eval_mh_list), axis=0) if eval_mh_list else np.zeros(len(mh_horizons))
+        mh_str = ", ".join(f"h={h}:{v:.4f}" for h, v in zip(mh_horizons, mh_mean))
         print(
             f"\n  [EVAL @ ep {ep_completed:4d}] mean return {np.mean(eval_rets):+6.1f} "
             f"| tracks {[round(r, 1) for r in eval_rets]} "
@@ -714,7 +780,7 @@ def run(args: argparse.Namespace, run_dir: Path) -> None:
             print(f"    saved 3-tier checkpoint: {ckpt_dir}", flush=True)
         print("", flush=True)
 
-    # ---- Training loop (1000 episodes by default) ---- #
+    # ---- Online Training Loop (1000 episodes by default, 100% online WM!) ---- #
     train_env = CarRacingWrapper(
         action_repeat=args.action_repeat,
         stall_limit=args.stall_limit,
@@ -729,22 +795,17 @@ def run(args: argparse.Namespace, run_dir: Path) -> None:
     ) if args.eval_every > 0 else None
     viewer = LiveFrameViewer(enabled=args.render_eval)
 
-    rng_np = np.random.default_rng(args.seed)
-    gas_prior_np = np.asarray(gas_prior, dtype=np.float64)
-    gas_prior_np /= gas_prior_np.sum()
-    t_start = time.perf_counter()
-    total_steps = 0
     recent_returns: List[float] = []
+    gamma_td = float(args.gamma)
 
     try:
         for ep in range(args.episodes):
             o_np, i_np, _ = train_env.reset(args.seed + ep)
             hier = reset_hierarchy_trajectory(hier, model)
-            buf = init_horizon_buffer(model, max_h, state_nodes=feat_nodes, action_dim=2 * NUM_ACTIONS)
+            buf = init_horizon_buffer(model, max_mh, state_nodes=mh_feat_nodes, action_dim=2 * NUM_ACTIONS)
             ctrl = jnp.zeros((2 * NUM_ACTIONS,), dtype=jnp.float32)
             ep_id = jnp.asarray(ep, dtype=jnp.int32)
 
-            # Linearly anneal gas-heavy exploration prior over early episodes
             if args.explore_decay_episodes > 0:
                 frac = max(0.0, 1.0 - ep / args.explore_decay_episodes)
                 explore_eps = args.explore_eps_end + (args.explore_eps - args.explore_eps_end) * frac
@@ -754,13 +815,46 @@ def run(args: argparse.Namespace, run_dir: Path) -> None:
             wm_active = (args.freeze_wm_after < 0) or (ep < args.freeze_wm_after)
 
             t_ep = time.perf_counter()
-            ep_states, ep_actions, ep_utils = [], [], []
-            ep_ret, speeds, ontracks, t1_list, comb_list, ig_list = 0.0, [], [], [], [], []
+            ep_phis: List[Optional[jnp.ndarray]] = []
+            ep_bank_states: List[Optional[dict]] = []
+            ep_actions: List[int] = []
+            ep_rews: List[float] = []
+            ep_vals: List[np.ndarray] = []
+            next_to_update = 0
+
+            ep_ret, speeds, ontracks, t1_list, comb_list = 0.0, [], [], [], []
             terminated = truncated = False
-            gamma_td = float(args.gamma)
-            # Precompute discounted normalisation weights per horizon h: sum_{j=0}^{h-1} gamma^j
-            disc_pows = [gamma_td ** j for j in range(max_h)]
-            disc_norms = [sum(disc_pows[:h]) for h in horizons]
+
+            def learn_transition(ti: int, episode_end: bool = False) -> None:
+                nonlocal pol_state, bank
+                n_tr = len(ep_rews)
+                tg = np.zeros((len(value_horizons),), dtype=np.float32)
+                for hi, h in enumerate(value_horizons):
+                    n_s = min(h, n_tr - ti) if episode_end else h
+                    disc_r = sum((gamma_td ** j) * ep_rews[ti + j] for j in range(n_s))
+                    b_idx = ti + n_s
+                    if (not episode_end) or (b_idx < n_tr):
+                        v_boot = float(ep_vals[b_idx][hi])
+                    elif truncated:
+                        v_boot = float(ep_vals[b_idx][hi])
+                    else:
+                        v_boot = 0.0
+                    tg[hi] = disc_r + (gamma_td ** n_s) * v_boot
+
+                if args.controller == "bank":
+                    bank = step_update_bank(
+                        bank, ep_bank_states[ti], jnp.asarray(ep_actions[ti], dtype=jnp.int32), jnp.asarray(tg),
+                    )
+                    ep_bank_states[ti] = None
+                else:
+                    pol_state = step_update_policy(
+                        pol_state,
+                        ep_phis[ti],
+                        jnp.asarray(ep_actions[ti], dtype=jnp.int32),
+                        jnp.asarray(tg),
+                        jnp.asarray(ep_vals[ti]),
+                    )
+                    ep_phis[ti] = None
 
             for st_i in range(args.max_steps):
                 key, ks, ka = jr.split(key, 3)
@@ -779,19 +873,32 @@ def run(args: argparse.Namespace, run_dir: Path) -> None:
                     t1_list.append(float(info["tier1_mse"]))
                     comb_list.append(float(info["combined_mse"]))
 
-                st_bank = {**hier.states, "intero": i_j}
+                st_with_i = {**hier.states, "intero": i_j}
 
-                # Step 2: Action selection (pretrain prior -> continual Bayesian bank or EFE planner)
-                if ep < args.wm_pretrain_episodes:
-                    a = int(rng_np.choice(NUM_ACTIONS, p=gas_prior_np))
-                    probs = gas_prior
-                    ig_val = 0.0
-                elif args.controller == "efe":
-                    a_j, probs, ig_j, _ = select_action_efe(model, hier.wmcahn, bank, hier.states, i_j, ka, explore_eps_j, False)
-                    a, ig_val = int(a_j), float(ig_j)
+                # Step 2: Action selection (`policy`, `efe`, or `bank`)
+                if args.controller == "efe":
+                    efe_w = jnp.asarray(min(1.0, ep / 20.0), dtype=jnp.float32)
+                    pol_state, phi, probs, v_cur, a_j, _ = step_act_efe(
+                        model, hier.wmcahn, pol_state, hier.states, i_j, ka, explore_eps_j, efe_w, True, False,
+                    )
+                    a = int(a_j)
+                    ep_phis.append(phi)
+                    ep_bank_states.append(None)
+                    ep_vals.append(np.asarray(v_cur))
+                elif args.controller == "bank":
+                    a_j, probs, _ = step_act_bank(bank, st_with_i, ka, explore_eps_j, False)
+                    a = int(a_j)
+                    ep_phis.append(None)
+                    ep_bank_states.append(st_with_i)
+                    ep_vals.append(np.zeros((len(value_horizons),), dtype=np.float32))
                 else:
-                    a_j, probs, ig_j = select_action_bank(bank, st_bank, ka, explore_eps_j, False)
-                    a, ig_val = int(a_j), float(ig_j)
+                    pol_state, phi, _, probs, v_cur, a_j = step_act_policy(
+                        pol_state, st_with_i, ka, explore_eps_j, True, False,
+                    )
+                    a = int(a_j)
+                    ep_phis.append(phi)
+                    ep_bank_states.append(None)
+                    ep_vals.append(np.asarray(v_cur))
 
                 next_ctrl = encode_discrete_action(a, NUM_ACTIONS, extra_features=probs)
 
@@ -800,57 +907,44 @@ def run(args: argparse.Namespace, run_dir: Path) -> None:
                     mh_head, buf, hier.states, next_ctrl, o_j, i_j, ep_id, True,
                 )
 
-                # Step 4: Step environment & compute homeostatic utility (no pixel VFE!)
-                ep_states.append(st_bank)
+                # Step 4: Step environment
                 ep_actions.append(a)
-                o_np, i_np, raw_r, terminated, truncated, spd, _ = train_env.step(a)
+                o_np, i_np, raw_r, shaped_r, terminated, truncated, spd, _ = train_env.step(a)
                 ctrl = next_ctrl
                 ep_ret += raw_r
                 speeds.append(spd)
                 ontracks.append(float(i_np[2]))
-                ig_list.append(ig_val)
-                ep_utils.append(homeostatic_utility(i_np, terminated))
-                total_steps += 1
+                ep_rews.append(shaped_r)
 
-                # Step 5: Online delayed multi-horizon discounted utility update into bank
-                # Full ground-truth discounted return (no stale bootstrap echo!)
-                ready_idx = len(ep_utils) - max_h
-                if ready_idx >= 0:
-                    tg = np.zeros((len(horizons), 1), dtype=np.float32)
-                    for hi, h in enumerate(horizons):
-                        disc_u = sum(disc_pows[j] * ep_utils[ready_idx + j] for j in range(h))
-                        tg[hi, 0] = disc_u / disc_norms[hi]
-                    bank = update_bank_one(
-                        bank, ep_states[ready_idx], jnp.asarray(ep_actions[ready_idx], dtype=jnp.int32), jnp.asarray(tg)
-                    )
-                    ep_states[ready_idx] = None  # free state reference immediately
+                # Step 5: Delayed online controller update once `max_val_h` future rewards are available!
+                while next_to_update + max_val_h <= st_i:
+                    learn_transition(next_to_update, episode_end=False)
+                    next_to_update += 1
 
                 if terminated or truncated:
-                    # Final observation update for terminal transition
                     model, wm_opt_state, hier, _ = sys_obj.step_fn(
                         model, hier, {"obs": jnp.asarray(o_np), "intero": jnp.asarray(i_np)},
                         param_opt_state=wm_opt_state if wm_active else None, control_input=ctrl, key=ks,
                     )
+                    if truncated and args.controller != "bank":
+                        st_end = {**hier.states, "intero": jnp.asarray(i_np)}
+                        _, _, _, _, v_end, _ = step_act_policy(
+                            pol_state, st_end, ka, jnp.asarray(0.0), False, True,
+                        )
+                        ep_vals.append(np.asarray(v_end))
+                    else:
+                        ep_vals.append(np.zeros((len(value_horizons),), dtype=np.float32))
                     break
 
-            # Flush remaining tail transitions into Bayesian bank
-            T = len(ep_utils)
-            tail_start = max(0, T - max_h + 1)
-            term_pad = -1.0 if terminated else (ep_utils[-1] if ep_utils else 0.0)
-            for ti in range(tail_start, T):
-                if ep_states[ti] is None:
-                    continue
-                tg = np.zeros((len(horizons), 1), dtype=np.float32)
-                for hi, h in enumerate(horizons):
-                    disc_u = sum(
-                        disc_pows[j] * (ep_utils[ti + j] if (ti + j) < T else term_pad)
-                        for j in range(h)
-                    )
-                    tg[hi, 0] = disc_u / disc_norms[hi]
-                bank = update_bank_one(
-                    bank, ep_states[ti], jnp.asarray(ep_actions[ti], dtype=jnp.int32), jnp.asarray(tg)
-                )
+            # Ensure final bootstrap entry exists if episode hit max_steps without terminating
+            if len(ep_vals) <= len(ep_rews):
+                ep_vals.append(ep_vals[-1] if ep_vals else np.zeros((len(value_horizons),), dtype=np.float32))
 
+            while next_to_update < len(ep_rews):
+                learn_transition(next_to_update, episode_end=True)
+                next_to_update += 1
+
+            T = len(ep_rews)
             recent_returns.append(ep_ret)
             if len(recent_returns) > 20:
                 recent_returns.pop(0)
@@ -858,12 +952,12 @@ def run(args: argparse.Namespace, run_dir: Path) -> None:
             completed = ep + 1
             if completed % args.log_every == 0 or completed == 1:
                 ep_fps = T / max(time.perf_counter() - t_ep, 1e-6)
+                v_mean = float(np.mean([np.mean(v) for v in ep_vals[:T]])) if T else 0.0
                 print(
                     f"ep {completed:4d}/{args.episodes} | steps {T:3d} ({ep_fps:5.1f} st/s) "
                     f"| ret {ep_ret:+6.1f} (avg20 {np.mean(recent_returns):+6.1f}) "
-                    f"| spd {np.mean(speeds):4.1f} | trk {np.mean(ontracks):.2f} "
-                    f"| wm(T1/C) {np.mean(t1_list):.4f}/{np.mean(comb_list):.4f} "
-                    f"| eps {explore_eps:.2f} | ig {np.mean(ig_list):.3f}",
+                    f"| V {v_mean:+.2f} | spd {np.mean(speeds):4.1f} | trk {np.mean(ontracks):.2f} "
+                    f"| wm(T1/C) {np.mean(t1_list):.4f}/{np.mean(comb_list):.4f} | eps {explore_eps:.2f}",
                     flush=True,
                 )
 
@@ -880,7 +974,7 @@ def run(args: argparse.Namespace, run_dir: Path) -> None:
 
 
 # --------------------------------------------------------------------------- #
-# 5. Clean, Minimal CLI
+# 4. Clean, Minimal CLI
 # --------------------------------------------------------------------------- #
 
 def parse_args(argv: Optional[List[str]] = None) -> argparse.Namespace:
@@ -890,26 +984,34 @@ def parse_args(argv: Optional[List[str]] = None) -> argparse.Namespace:
     p.add_argument("--episodes", type=int, default=1000, help="Total training episodes (default: 1000)")
     p.add_argument("--eval-every", type=int, default=100, help="Evaluate & render/save video every N episodes (0=off)")
     p.add_argument("--eval-episodes", type=int, default=3, help="Fixed unseen tracks per evaluation")
-    p.add_argument("--controller", choices=("bank", "efe"), default="bank",
-                   help="'bank' = zero-rollout continual RF BayesianActionHorizonBank (recommended); "
-                        "'efe' = multi-step plan_discrete_efe with W-MCAHN + bank terminal bootstrap")
+    p.add_argument("--controller", choices=("efe", "policy", "bank"), default="efe",
+                   help="'efe' = System-2 plan_discrete_efe with W-MCAHN + System-1 BayesianHabitualPolicy prior (recommended); "
+                        "'policy' = System-1 BayesianHabitualPolicy (Pillar-2 Bayesian critic + KL-anchored policy); "
+                        "'bank' = zero-rollout Dueling BayesianActionHorizonBank")
     p.add_argument("--efe-horizon", type=int, default=2, help="Rollout horizon H when --controller efe")
     p.add_argument("--efe-particles", type=int, default=2, help="Particles per candidate policy when --controller efe")
-    p.add_argument("--max-horizon", type=int, default=16, help="Longest explicit multi-horizon lag")
-    p.add_argument("--wm-lr", type=float, default=1.0e-3, help="World-model Adam learning rate")
+    p.add_argument("--efe-beta", type=float, default=0.35, help="System-2 EFE precision relative to habitual prior")
+    p.add_argument("--eval-temperature", type=float, default=0.25,
+                   help="Active Inference posterior sampling temperature during eval (breaks speed=0 argmax tie deadlocks)")
+    p.add_argument("--greedy-eval", action="store_true",
+                   help="Use deterministic argmax during eval instead of sharpened posterior sampling")
+    p.add_argument("--bank-beta", type=float, default=8.0, help="Boltzmann precision when --controller bank")
+    p.add_argument("--w-param-ig", type=float, default=0.05, help="Bayesian Parameter IG weight when --controller bank")
+    p.add_argument("--max-horizon", type=int, default=16, help="Longest explicit visual multi-horizon forecast lag")
+    p.add_argument("--wm-lr", type=float, default=1.0e-4, help="Online world-model Adam learning rate (default: 1e-4)")
+    p.add_argument("--policy-lr", type=float, default=2.0e-4, help="Habitual policy AdamW learning rate")
+    p.add_argument("--kl-ema-coef", type=float, default=0.25, help="Active Inference KL-to-EMA habitual trust-region weight")
+    p.add_argument("--entropy-coef", type=float, default=0.025, help="Shannon entropy bonus preventing action collapse")
     p.add_argument("--n-infer-steps", type=int, default=8, help="PC settling steps per frame")
-    p.add_argument("--wm-pretrain-episodes", type=int, default=10, help="Initial gas-prior episodes to seed WM")
-    p.add_argument("--freeze-wm-after", type=int, default=-1, help="Optionally freeze WM weights after N eps (-1=never)")
+    p.add_argument("--freeze-wm-after", type=int, default=-1, help="Optionally freeze WM weights after N eps (-1=never, 100%% online)")
     p.add_argument("--no-3tier", dest="use_3tier", action="store_false", help="Disable Tier-2 Titans/HOPE & Tier-3 W-MCAHN")
-    p.add_argument("--beta", type=float, default=12.0, help="Active Inference policy precision (inverse temperature)")
-    p.add_argument("--gamma", type=float, default=0.95, help="Discount factor for recursive multi-horizon EFE backups")
-    p.add_argument("--w-param-ig", type=float, default=0.15, help="Bayesian epistemic Parameter IG exploration weight")
-    p.add_argument("--explore-eps", type=float, default=0.35, help="Initial gas-prior mixing weight")
+    p.add_argument("--gamma", type=float, default=0.99, help="Discount factor for multi-horizon value targets")
+    p.add_argument("--explore-eps", type=float, default=0.30, help="Initial gas-prior mixing weight")
     p.add_argument("--explore-eps-end", type=float, default=0.05, help="Final gas-prior mixing weight")
-    p.add_argument("--explore-decay-episodes", type=int, default=200, help="Episodes to anneal explore-eps")
+    p.add_argument("--explore-decay-episodes", type=int, default=150, help="Episodes to anneal explore-eps")
     p.add_argument("--prior-gas", type=float, default=0.50, help="Gas probability in exploration prior")
     p.add_argument("--action-repeat", type=int, default=4, help="Environment frames per agent step")
-    p.add_argument("--stall-limit", type=int, default=30, help="Truncate after N steps without positive reward")
+    p.add_argument("--stall-limit", type=int, default=100, help="Truncate after N steps without positive reward")
     p.add_argument("--max-steps", type=int, default=250, help="Max agent steps per episode")
     p.add_argument("--domain-randomize", action="store_true", help="Randomise CarRacing track colours")
     p.add_argument("--render-eval", dest="render_eval", action="store_true", default=True,
@@ -923,7 +1025,7 @@ def parse_args(argv: Optional[List[str]] = None) -> argparse.Namespace:
     p.add_argument("--no-save-imagination", dest="save_imagination", action="store_false",
                    help="Disable saving imagination videos and counterfactual storyboards")
     p.add_argument("--imagination-horizon", type=int, default=4,
-                   help="Number of imagined rollout frames to render when --controller bank (EFE uses --efe-horizon)")
+                   help="Number of imagined rollout frames to render when --controller policy/bank (EFE uses --efe-horizon)")
     p.add_argument("--save-checkpoints", action="store_true", help="Save full 3-tier checkpoints every eval")
     p.add_argument("--log-every", type=int, default=10, help="Print training summary every N episodes")
     p.add_argument("--out-dir", type=str, default=None, help="Output directory for logs/videos/checkpoints")

@@ -66,6 +66,25 @@ from pc_nox.memory.dp_pam import (
     update_pam_cooccurrence,
 )
 from pc_nox.memory.episodic import context_dim, pack_context, unpack_context
+from pc_nox.memory.exception_and_rnns import (
+    PathVectorConfig,
+    PathVectorPolicyState,
+    RnnSuccessorConfig,
+    WhitenedRnnSuccessorState,
+    adaptive_horizon_gamma,
+    init_path_vector_policy,
+    init_rnn_successor,
+    update_path_vector_policy,
+    update_rnn_successor,
+)
+from pc_nox.memory.product_key import (
+    ProductKeyMemoryConfig,
+    ProductKeyMemoryState,
+    auto_product_key_config,
+    init_product_key_memory,
+    query_product_key_memory,
+    update_product_key_memory,
+)
 from pc_nox.memory.titans_hope import (
     TitansHopeConfig,
     TitansHopeMemoryState,
@@ -94,6 +113,12 @@ from pc_nox.models.graph.adaptive_dpc import (
     update_surprise_state,
 )
 from pc_nox.models.graph.config import NodeSpec
+from pc_nox.models.graph.continual import (
+    StratifiedNoveltyConfig,
+    StratifiedNoveltyState,
+    init_stratified_novelty,
+    update_stratified_novelty,
+)
 from pc_nox.models.graph.discrete_aif import (
     ExpandingRegimeConfig,
     ExpandingRegimeState,
@@ -112,6 +137,12 @@ from pc_nox.models.graph.discrete_aif import (
     update_macro_sr,
 )
 from pc_nox.models.graph.future_runners import _future_loss_one
+from pc_nox.models.graph.hybrid_rslds import (
+    OnlineHybridRsldsConfig,
+    OnlineHybridRsldsState,
+    init_online_hybrid_rslds,
+    update_online_hybrid_rslds,
+)
 from pc_nox.models.graph.model import EligibilityTraces, GraphModel, States
 from pc_nox.models.graph.object_slots import (
     ObjectIdentityConfig,
@@ -274,6 +305,17 @@ class MemoryHierarchyConfig:
     object_slot_config: Optional[ObjectSlotConfig] = None
     object_identity_config: Optional[ObjectIdentityConfig] = None
     relational_rule_config: Optional[RelationalRuleConfig] = None
+    # --- v0.4 Composable Fusions (opt-in, analytically auto-calibrated when None) ---
+    enable_stratified_novelty: bool = False
+    stratified_novelty_config: Optional[StratifiedNoveltyConfig] = None
+    enable_product_key: bool = False
+    product_key_config: Optional[ProductKeyMemoryConfig] = None
+    enable_rnn_successor: bool = False
+    rnn_successor_config: Optional[RnnSuccessorConfig] = None
+    enable_path_vector: bool = False
+    path_vector_config: Optional[PathVectorConfig] = None
+    enable_hybrid_rslds: bool = False
+    hybrid_rslds_config: Optional[OnlineHybridRsldsConfig] = None
 
 
 class DpPamBundle(eqx.Module):
@@ -316,6 +358,11 @@ class MemoryHierarchyState(eqx.Module):
     dp_pam: Optional[DpPamBundle] = None
     discrete_aif: Optional[DiscreteAifBundle] = None
     object_slots: Optional[ObjectSlotsBundle] = None
+    stratified_novelty: Optional[StratifiedNoveltyState] = None
+    product_key: Optional[ProductKeyMemoryState] = None
+    rnn_successor: Optional[WhitenedRnnSuccessorState] = None
+    path_vector: Optional[PathVectorPolicyState] = None
+    hybrid_rslds: Optional[OnlineHybridRsldsState] = None
 
 
 class TemporalSystem(NamedTuple):
@@ -512,6 +559,10 @@ def make_recommended_temporal_model(
     activity_optim_fn: Callable = optax.sgd,
     activity_lr: float = 0.15,
     modulator_lr_scale: float = 2.0,
+    prox_l1: float = 0.0,
+    alm_alpha: float = 0.0,
+    alm_decay: float = 0.08,
+    lookahead_kappa: float = 0.0,
     return_metadata: bool = False,
     key: PRNGKeyArray = jr.PRNGKey(0),
 ):
@@ -603,6 +654,10 @@ def make_recommended_temporal_model(
         orthogonal_penalty=orthogonal_penalty,
         orthogonal_scope="rec",
         trace_mode="accumulate" if has_vec_alpha else "readout",
+        prox_l1=prox_l1,
+        alm_alpha=alm_alpha,
+        alm_decay=alm_decay,
+        lookahead_kappa=lookahead_kappa,
     )
     model = GraphModel(cfg, key=key)
     lr_scales: Dict[str, float] = {}
@@ -646,6 +701,10 @@ def make_recommended_temporal_model(
         "orthogonal_penalty": float(orthogonal_penalty),
         "activity_lr": float(activity_lr),
         "modulator_lr_scale": float(modulator_lr_scale),
+        "prox_l1": float(prox_l1),
+        "alm_alpha": float(alm_alpha),
+        "alm_decay": float(alm_decay),
+        "lookahead_kappa": float(lookahead_kappa),
         "recommended_n_infer_steps": int(auto_n_infer_steps(num_hidden)),
     }
     return model, a_opt, meta
@@ -754,6 +813,32 @@ def init_memory_hierarchy(
             else rel_cfg
         )
 
+    strat_cfg = config.stratified_novelty_config
+    if config.enable_stratified_novelty and strat_cfg is None:
+        strat_cfg = StratifiedNoveltyConfig()
+
+    pk_cfg = config.product_key_config
+    if config.enable_product_key:
+        if pk_cfg is None:
+            pk_cfg = auto_product_key_config(key_dim, action_dim=(ctrl_dim if use_act_key else 0))
+        if config.auto_calibrate_memory_priors:
+            obs_prec = float(model.config.get(model.config.spec(obs_node), "td_precision"))
+            prior_cap = auto_memory_prior_precision(obs_dim, obs_prec, dim)
+            if pk_cfg.prior_precision > prior_cap:
+                pk_cfg = replace(pk_cfg, prior_precision=prior_cap)
+
+    rnn_sr_cfg = config.rnn_successor_config
+    if config.enable_rnn_successor and rnn_sr_cfg is None:
+        rnn_sr_cfg = RnnSuccessorConfig()
+
+    pv_cfg = config.path_vector_config
+    if config.enable_path_vector and pv_cfg is None:
+        pv_cfg = PathVectorConfig()
+
+    rslds_cfg = config.hybrid_rslds_config
+    if config.enable_hybrid_rslds and rslds_cfg is None:
+        rslds_cfg = OnlineHybridRsldsConfig()
+
     resolved_cfg = replace(
         config,
         titans_config=titans_cfg,
@@ -768,9 +853,17 @@ def init_memory_hierarchy(
         object_slot_config=obj_slot_cfg,
         object_identity_config=obj_id_cfg,
         relational_rule_config=rel_cfg,
+        stratified_novelty_config=strat_cfg,
+        product_key_config=pk_cfg,
+        rnn_successor_config=rnn_sr_cfg,
+        path_vector_config=pv_cfg,
+        hybrid_rslds_config=rslds_cfg,
     )
 
     titans_state = init_titans_hope_memory(dim, resolved_cfg.titans_config, key_dim=key_dim, key=key)
+    k_pk = jr.fold_in(key, 101)
+    k_pv = jr.fold_in(key, 202)
+    k_rslds = jr.fold_in(key, 303)
     wmcahn_state = init_whitened_sequence_memory(
         dim,
         resolved_cfg.wmcahn_config,
@@ -817,6 +910,24 @@ def init_memory_hierarchy(
         else None
     )
 
+    strat_state = init_stratified_novelty() if resolved_cfg.enable_stratified_novelty else None
+    pk_state = (
+        init_product_key_memory(key_dim, dim, pk_cfg, key=k_pk)
+        if resolved_cfg.enable_product_key
+        else None
+    )
+    rnn_sr_state = init_rnn_successor(dim) if resolved_cfg.enable_rnn_successor else None
+    pv_state = (
+        init_path_vector_policy(dim, pv_cfg, key=k_pv)
+        if resolved_cfg.enable_path_vector
+        else None
+    )
+    rslds_state = (
+        init_online_hybrid_rslds(dim, max(ctrl_dim, 1), rslds_cfg, key=k_rslds)
+        if resolved_cfg.enable_hybrid_rslds
+        else None
+    )
+
     hier_state = MemoryHierarchyState(
         titans=titans_state,
         wmcahn=wmcahn_state,
@@ -834,6 +945,11 @@ def init_memory_hierarchy(
         dp_pam=dp_pam_bundle,
         discrete_aif=discrete_aif_bundle,
         object_slots=object_slots_bundle,
+        stratified_novelty=strat_state,
+        product_key=pk_state,
+        rnn_successor=rnn_sr_state,
+        path_vector=pv_state,
+        hybrid_rslds=rslds_state,
     )
     return hier_state, nodes, resolved_cfg
 
@@ -856,6 +972,15 @@ def build_temporal_system(
     enable_discrete_aif: bool = False,
     enable_object_slots: bool = False,
     object_slot_node: Optional[str] = None,
+    enable_stratified_novelty: bool = False,
+    enable_product_key: bool = False,
+    enable_rnn_successor: bool = False,
+    enable_path_vector: bool = False,
+    enable_hybrid_rslds: bool = False,
+    prox_l1: float = 0.0,
+    alm_alpha: float = 0.0,
+    alm_decay: float = 0.08,
+    lookahead_kappa: float = 0.0,
     num_retry_variants: int = 0,
     bmr_every: int = 250,
     pam_replay_every: int = 8,
@@ -935,6 +1060,10 @@ def build_temporal_system(
         activity_optim_fn=activity_optim_fn,
         activity_lr=activity_lr,
         modulator_lr_scale=modulator_lr_scale,
+        prox_l1=prox_l1,
+        alm_alpha=alm_alpha,
+        alm_decay=alm_decay,
+        lookahead_kappa=lookahead_kappa,
         return_metadata=True,
         key=k_model,
     )
@@ -962,6 +1091,11 @@ def build_temporal_system(
         bmr_every=int(bmr_every),
         enable_object_slots=bool(enable_object_slots),
         object_slot_node=object_slot_node if object_slot_node is not None else base_hcfg.object_slot_node,
+        enable_stratified_novelty=bool(enable_stratified_novelty or base_hcfg.enable_stratified_novelty),
+        enable_product_key=bool(enable_product_key or base_hcfg.enable_product_key),
+        enable_rnn_successor=bool(enable_rnn_successor or base_hcfg.enable_rnn_successor),
+        enable_path_vector=bool(enable_path_vector or base_hcfg.enable_path_vector),
+        enable_hybrid_rslds=bool(enable_hybrid_rslds or base_hcfg.enable_hybrid_rslds),
         timescale_hint=float(max_delay) if max_delay is not None else base_hcfg.timescale_hint,
         intero_node="intero" if (intero_dim > 0 and base_hcfg.intero_node is None) else base_hcfg.intero_node,
     )
@@ -1053,6 +1187,11 @@ def make_recommended_conv_temporal_model(
     activity_optim_fn: Callable = optax.adam,
     activity_lr: float = 1e-2,
     modulator_lr_scale: float = 2.0,
+    prox_l1: float = 0.0,
+    alm_alpha: float = 0.0,
+    alm_decay: float = 0.08,
+    lookahead_kappa: float = 0.0,
+    channel_kwta_ratio: Optional[float] = None,
     return_metadata: bool = False,
     key: PRNGKeyArray = jr.PRNGKey(0),
 ):
@@ -1182,6 +1321,11 @@ def make_recommended_conv_temporal_model(
         orthogonal_penalty=orthogonal_penalty,
         orthogonal_scope="rec",
         trace_mode="accumulate" if has_vec_alpha else "readout",
+        prox_l1=prox_l1,
+        alm_alpha=alm_alpha,
+        alm_decay=alm_decay,
+        lookahead_kappa=lookahead_kappa,
+        channel_kwta_ratio=channel_kwta_ratio,
     )
     model = GraphModel(cfg, key=key)
     lr_scales: Dict[str, float] = {}
@@ -1238,6 +1382,11 @@ def make_recommended_conv_temporal_model(
         "spectral_clip_skip": float(spectral_clip_skip),
         "activity_lr": float(activity_lr),
         "modulator_lr_scale": float(modulator_lr_scale),
+        "prox_l1": float(prox_l1),
+        "alm_alpha": float(alm_alpha),
+        "alm_decay": float(alm_decay),
+        "lookahead_kappa": float(lookahead_kappa),
+        "channel_kwta_ratio": float(channel_kwta_ratio) if channel_kwta_ratio is not None else None,
         "recommended_n_infer_steps": int(recommended_n_infer_steps(model)),
     }
     return model, a_opt, meta
@@ -1268,6 +1417,16 @@ def build_conv_temporal_system(
     enable_discrete_aif: bool = False,
     enable_object_slots: bool = False,
     object_slot_node: Optional[str] = None,
+    enable_stratified_novelty: bool = False,
+    enable_product_key: bool = False,
+    enable_rnn_successor: bool = False,
+    enable_path_vector: bool = False,
+    enable_hybrid_rslds: bool = False,
+    prox_l1: float = 0.0,
+    alm_alpha: float = 0.0,
+    alm_decay: float = 0.08,
+    lookahead_kappa: float = 0.0,
+    channel_kwta_ratio: Optional[float] = None,
     num_retry_variants: int = 0,
     bmr_every: int = 250,
     pam_replay_every: int = 8,
@@ -1365,6 +1524,11 @@ def build_conv_temporal_system(
         activity_optim_fn=activity_optim_fn,
         activity_lr=activity_lr,
         modulator_lr_scale=modulator_lr_scale,
+        prox_l1=prox_l1,
+        alm_alpha=alm_alpha,
+        alm_decay=alm_decay,
+        lookahead_kappa=lookahead_kappa,
+        channel_kwta_ratio=channel_kwta_ratio,
         return_metadata=True,
         key=k_model,
     )
@@ -1392,6 +1556,11 @@ def build_conv_temporal_system(
         bmr_every=int(bmr_every),
         enable_object_slots=bool(enable_object_slots),
         object_slot_node=object_slot_node if object_slot_node is not None else base_hcfg.object_slot_node,
+        enable_stratified_novelty=bool(enable_stratified_novelty or base_hcfg.enable_stratified_novelty),
+        enable_product_key=bool(enable_product_key or base_hcfg.enable_product_key),
+        enable_rnn_successor=bool(enable_rnn_successor or base_hcfg.enable_rnn_successor),
+        enable_path_vector=bool(enable_path_vector or base_hcfg.enable_path_vector),
+        enable_hybrid_rslds=bool(enable_hybrid_rslds or base_hcfg.enable_hybrid_rslds),
         timescale_hint=float(max_delay) if max_delay is not None else base_hcfg.timescale_hint,
         intero_node="intero" if (intero_dim > 0 and base_hcfg.intero_node is None) else base_hcfg.intero_node,
     )
@@ -1485,6 +1654,11 @@ def _reconstruct_hierarchy_config(raw: Mapping[str, Any]) -> MemoryHierarchyConf
         "object_slot_config": ObjectSlotConfig,
         "object_identity_config": ObjectIdentityConfig,
         "relational_rule_config": RelationalRuleConfig,
+        "stratified_novelty_config": StratifiedNoveltyConfig,
+        "product_key_config": ProductKeyMemoryConfig,
+        "rnn_successor_config": RnnSuccessorConfig,
+        "path_vector_config": PathVectorConfig,
+        "hybrid_rslds_config": OnlineHybridRsldsConfig,
     }
     for k, cls in sub_cls.items():
         if k in top and top[k] is not None and isinstance(top[k], Mapping):
@@ -1556,8 +1730,64 @@ def reset_hierarchy_trajectory(hier_state: MemoryHierarchyState, model: GraphMod
         if hier_state.object_slots is not None
         else None
     )
+    new_strat = (
+        StratifiedNoveltyState(
+            low_mean=hier_state.stratified_novelty.low_mean,
+            low_var=hier_state.stratified_novelty.low_var,
+            high_mean=hier_state.stratified_novelty.high_mean,
+            high_var=hier_state.stratified_novelty.high_var,
+            prev_total=jnp.asarray(0.0, dtype=jnp.float32),
+            steps=hier_state.stratified_novelty.steps,
+        )
+        if hier_state.stratified_novelty is not None
+        else None
+    )
+    new_rnn_sr = (
+        WhitenedRnnSuccessorState(
+            J=hier_state.rnn_successor.J,
+            activity_trace=hier_state.rnn_successor.activity_trace,
+            prev_phi=jnp.zeros_like(hier_state.rnn_successor.prev_phi),
+            has_prev=jnp.asarray(False),
+            steps=hier_state.rnn_successor.steps,
+        )
+        if hier_state.rnn_successor is not None
+        else None
+    )
+    new_pv = (
+        PathVectorPolicyState(
+            encoder_proj=hier_state.path_vector.encoder_proj,
+            encoder_bias=hier_state.path_vector.encoder_bias,
+            trial_path=jnp.zeros_like(hier_state.path_vector.trial_path),
+            policy_vec=hier_state.path_vector.policy_vec,
+            btsp_mask=hier_state.path_vector.btsp_mask,
+            btsp_timer=hier_state.path_vector.btsp_timer,
+            steps=hier_state.path_vector.steps,
+        )
+        if hier_state.path_vector is not None
+        else None
+    )
+    new_rslds = (
+        OnlineHybridRsldsState(
+            active_mask=hier_state.hybrid_rslds.active_mask,
+            W_bound=hier_state.hybrid_rslds.W_bound,
+            b_bound=hier_state.hybrid_rslds.b_bound,
+            dyn_weights=hier_state.hybrid_rslds.dyn_weights,
+            dyn_cov=hier_state.hybrid_rslds.dyn_cov,
+            mode_centers=hier_state.hybrid_rslds.mode_centers,
+            mode_visits=hier_state.hybrid_rslds.mode_visits,
+            curr_mode=hier_state.hybrid_rslds.curr_mode,
+            dwell_steps=jnp.asarray(0, dtype=jnp.int32),
+            steps=hier_state.hybrid_rslds.steps,
+        )
+        if hier_state.hybrid_rslds is not None
+        else None
+    )
     return eqx.tree_at(
-        lambda h: (h.states, h.eligibility, h.has_prev, h.prev_obs, h.dp_pam, h.discrete_aif, h.object_slots),
+        lambda h: (
+            h.states, h.eligibility, h.has_prev, h.prev_obs,
+            h.dp_pam, h.discrete_aif, h.object_slots,
+            h.stratified_novelty, h.rnn_successor, h.path_vector, h.hybrid_rslds,
+        ),
         hier_state,
         (
             GraphModel.zero_activities(model.config),
@@ -1567,6 +1797,10 @@ def reset_hierarchy_trajectory(hier_state: MemoryHierarchyState, model: GraphMod
             new_dp_pam,
             new_daif,
             new_obj,
+            new_strat,
+            new_rnn_sr,
+            new_pv,
+            new_rslds,
         ),
         is_leaf=lambda x: x is None,
     )
@@ -1710,6 +1944,25 @@ def make_memory_hierarchy_step(
             else tier2_obs_mse
         )
 
+        # 2b. Optional Tier-2.5 Product-Key Sparse Semantic Memory+ query
+        use_pk = config.enable_product_key and (hier_state.product_key is not None)
+        pk_res = None
+        tier25_mse = jnp.asarray(0.0, dtype=jnp.float32)
+        y_hat_t25 = y_hat_t1[obs_node]
+        if use_pk:
+            pk_res = query_product_key_memory(hier_state.product_key, mem_key, config.product_key_config)
+            _, y_hat_t25_all = _decode_latent_to_obs(
+                model, states_prev, pk_res.value, nodes, control_input=control_input,
+                obs_node=obs_node, return_all_y_hat=True,
+            )
+            y_hat_t25 = y_hat_t25_all[obs_node]
+            t25_obs_mse = jnp.mean((obs_curr - y_hat_t25) ** 2)
+            tier25_mse = (
+                t25_obs_mse + intero_w * jnp.mean((observation[intero_name] - y_hat_t25_all[intero_name]) ** 2)
+                if has_intero
+                else t25_obs_mse
+            )
+
         # 3. Query Tier 3 (Upgraded W-MCAHN) using residual lower-tier error
         best_lower_mse = jnp.minimum(
             tier1_mse,
@@ -1783,11 +2036,35 @@ def make_memory_hierarchy_step(
         target_ctx = unpack_context(model, target_vec, nodes)
         ext_priors = {n: (target_ctx[n], eff_prec) for n in nodes}
 
-        # 5. Settle Tier-1 GraphModel states
-        states_curr = model.settle_scan(
-            activity_optim, states_prev, observation, control_input,
-            n_steps=steps_eff, modulator_gates=mod_gates, external_priors=ext_priors,
-        )
+        # 5. Settle Tier-1 GraphModel states (with optional PC-ALM duals)
+        if model._has_alm():
+            states_curr, alm_duals = model.settle_scan(
+                activity_optim, states_prev, observation, control_input,
+                n_steps=steps_eff, modulator_gates=mod_gates, external_priors=ext_priors,
+                return_alm_duals=True,
+            )
+        else:
+            states_curr = model.settle_scan(
+                activity_optim, states_prev, observation, control_input,
+                n_steps=steps_eff, modulator_gates=mod_gates, external_priors=ext_priors,
+            )
+            alm_duals = None
+
+        # 5b. Optional Layer-Stratified Hierarchical Novelty & ART Vigilance Guard
+        next_strat = hier_state.stratified_novelty
+        strat_res = None
+        vigilance_scale = jnp.asarray(1.0, dtype=jnp.float32)
+        if config.enable_stratified_novelty and hier_state.stratified_novelty is not None:
+            e_low, e_mid, e_high, _ = model.stratified_energies(
+                states_prev, states_curr, observation, control_input, modulator_gates=mod_gates,
+            )
+            strat_upd, strat_res = update_stratified_novelty(
+                hier_state.stratified_novelty, e_low, e_mid, e_high, config.stratified_novelty_config,
+            )
+            next_strat = jax.tree_util.tree_map(
+                lambda a, b: jnp.where(has_prev, a, b), strat_upd, hier_state.stratified_novelty,
+            )
+            vigilance_scale = jnp.where(has_prev, strat_res.plasticity_scale, jnp.asarray(1.0, dtype=jnp.float32))
         _, y_hat_after_dict = model.predict(
             states_prev, states_curr, control_input, observation, modulator_gates=mod_gates,
         )
@@ -1816,11 +2093,13 @@ def make_memory_hierarchy_step(
         if param_optim is not None and param_opt_state is not None:
             if has_traced:
                 grads_pc = model.param_grad_traced(
-                    elig_next, states_prev, states_curr, observation, control_input, modulator_gates=mod_gates,
+                    elig_next, states_prev, states_curr, observation, control_input,
+                    modulator_gates=mod_gates, alm_duals=alm_duals,
                 )
             else:
                 grads_pc = model.param_grad(
-                    states_prev, states_curr, observation, control_input, modulator_gates=mod_gates,
+                    states_prev, states_curr, observation, control_input,
+                    modulator_gates=mod_gates, alm_duals=alm_duals,
                 )
             if prior_align_weight > 0.0:
                 closed_g = {n: jnp.asarray(0.0, dtype=jnp.float32) for n in (mod_gates or {})} or None
@@ -1845,6 +2124,11 @@ def make_memory_hierarchy_step(
                 grads = jax.tree_util.tree_map(lambda a, b: pc_weight * a + b, grads_pc, grads_f)
             else:
                 grads = grads_pc
+            if config.enable_stratified_novelty and hier_state.stratified_novelty is not None:
+                grads = jax.tree_util.tree_map(
+                    lambda g: g * vigilance_scale if eqx.is_inexact_array(g) else g,
+                    grads,
+                )
             updates, param_opt_state = param_optim.update(grads, param_opt_state, model)
             model = eqx.apply_updates(model, updates).postprocess_params()
         elif horizons and anchors is not None and valid is not None:
@@ -1853,8 +2137,8 @@ def make_memory_hierarchy_step(
             )
 
         # 7. Update Tier 2 (Titans/HOPE CMS) online with surprise signal (action-conditioned key)
+        surp_sig = jnp.maximum(max_gate, jax.nn.sigmoid(surprise_z - 1.0))
         if config.enable_titans_hope:
-            surp_sig = jnp.maximum(max_gate, jax.nn.sigmoid(surprise_z - 1.0))
             titans_next, t2_lat_mse = update_titans_hope_memory(
                 hier_state.titans, mem_key, z_curr, config.titans_config,
                 surprise_gate=surp_sig, should_update=has_prev,
@@ -1862,6 +2146,15 @@ def make_memory_hierarchy_step(
         else:
             titans_next = hier_state.titans
             t2_lat_mse = jnp.asarray(0.0, dtype=jnp.float32)
+
+        # 7b. Update optional Tier-2.5 Product-Key Sparse Semantic Memory+
+        next_pk = hier_state.product_key
+        t25_lat_mse = jnp.asarray(0.0, dtype=jnp.float32)
+        if use_pk:
+            next_pk, t25_lat_mse = update_product_key_memory(
+                hier_state.product_key, mem_key, z_curr, config.product_key_config,
+                surprise_gate=surp_sig, should_update=has_prev,
+            )
 
         # 8. Update Tier 3 (W-MCAHN: reconsolidate + stale-slot pruning, residual-gated or DP-PAM write, TTL decay)
         use_dp_pam = config.enable_dp_pam and (hier_state.dp_pam is not None) and config.enable_wmcahn
@@ -2061,6 +2354,58 @@ def make_memory_hierarchy_step(
                 prev_feature_map=curr_fm,
             )
 
+        # 8d. Optional Single-Matrix Flexible-Horizon RNN-S (Fang et al., 2023)
+        next_rnn_sr = hier_state.rnn_successor
+        rnn_sr_mse = jnp.asarray(0.0, dtype=jnp.float32)
+        rnn_sr_gamma_r = jnp.asarray(0.85, dtype=jnp.float32)
+        if config.enable_rnn_successor and hier_state.rnn_successor is not None:
+            prec_mat = (
+                wm_state.precision
+                if (config.enable_wmcahn and wm_state.precision.shape == (z_curr.shape[0], z_curr.shape[0]))
+                else None
+            )
+            next_rnn_sr, rnn_sr_mse = update_rnn_successor(
+                hier_state.rnn_successor,
+                z_curr,
+                config.rnn_successor_config,
+                precision_matrix=prec_mat,
+                done=eff_done,
+            )
+            rnn_sr_gamma_r = adaptive_horizon_gamma(surprise_z)
+
+        # 8e. Optional Non-Hebbian HD Path Vector Policy & BTSP Windows (Pang & Recanatesi, 2025)
+        next_pv = hier_state.path_vector
+        if config.enable_path_vector and hier_state.path_vector is not None:
+            has_explicit_rew = (utility is not None) or has_intero
+            pv_rew = eff_utility if has_explicit_rew else jnp.asarray(0.0, dtype=jnp.float32)
+            pv_key = None if key is None else jr.fold_in(key, 888)
+            next_pv = update_path_vector_policy(
+                hier_state.path_vector,
+                z_curr,
+                config.path_vector_config,
+                reward=jnp.where(has_prev, pv_rew, jnp.asarray(0.0, dtype=jnp.float32)),
+                write_gate=has_prev,
+                done=eff_done,
+                key=pv_key,
+            )
+
+        # 8f. Optional Online B=1 Nonparametric Hybrid rSLDS + First-Exit Semi-MDP (Collis et al., 2024)
+        next_rslds = hier_state.hybrid_rslds
+        rslds_res = None
+        if config.enable_hybrid_rslds and hier_state.hybrid_rslds is not None:
+            if model.config.input_size > 0 and control_input is not None:
+                a_rslds = jnp.reshape(jnp.asarray(control_input, dtype=jnp.float32), (model.config.input_size,))
+            elif model.config.input_size > 0:
+                a_rslds = jnp.zeros((model.config.input_size,), dtype=jnp.float32)
+            else:
+                a_rslds = jnp.zeros((1,), dtype=jnp.float32)
+            rslds_upd, rslds_res = update_online_hybrid_rslds(
+                hier_state.hybrid_rslds, z_prev, a_rslds, z_curr, config.hybrid_rslds_config,
+            )
+            next_rslds = jax.tree_util.tree_map(
+                lambda a, b: jnp.where(has_prev, a, b), rslds_upd, hier_state.hybrid_rslds,
+            )
+
         # 9. Update running Tier-1 vs Tier-2 & Tier-3 causal trust trackers (only when has_prev=True)
         rho = jnp.asarray(config.tier_ewma_decay, dtype=jnp.float32)
         first_trans = has_prev & (hier_state.steps == 1)
@@ -2100,6 +2445,11 @@ def make_memory_hierarchy_step(
             dp_pam=next_dp_pam,
             discrete_aif=next_daif,
             object_slots=next_obj,
+            stratified_novelty=next_strat,
+            product_key=next_pk,
+            rnn_successor=next_rnn_sr,
+            path_vector=next_pv,
+            hybrid_rslds=next_rslds,
         )
         info = {
             "tier1_mse": tier1_mse,
@@ -2141,6 +2491,27 @@ def make_memory_hierarchy_step(
             info["object_active_types"] = jnp.sum(next_obj.identities.active_mask.astype(jnp.int32))
             if obj_scene_summary is not None:
                 info["object_scene_summary"] = obj_scene_summary
+        if next_strat is not None and strat_res is not None:
+            info["strat_e_low"] = strat_res.e_low
+            info["strat_e_high"] = strat_res.e_high
+            info["strat_z_low"] = strat_res.z_low
+            info["strat_z_high"] = strat_res.z_high
+            info["vigilance_plasticity_scale"] = vigilance_scale
+        if next_pk is not None and pk_res is not None:
+            info["tier25_mse"] = tier25_mse
+            info["tier25_latent_mse"] = t25_lat_mse
+            info["tier25_confidence"] = pk_res.confidence
+            info["y_hat_t25"] = y_hat_t25
+        if next_rnn_sr is not None:
+            info["rnn_sr_mse"] = rnn_sr_mse
+            info["rnn_sr_gamma_r"] = rnn_sr_gamma_r
+        if next_pv is not None:
+            info["path_vector_norm"] = jnp.linalg.norm(next_pv.policy_vec)
+        if next_rslds is not None and rslds_res is not None:
+            info["rslds_mode"] = rslds_res.active_mode
+            info["rslds_active_modes"] = jnp.sum(next_rslds.active_mask.astype(jnp.int32))
+            info["rslds_semi_mdp_wakeup"] = jnp.where(has_prev, rslds_res.semi_mdp_wakeup, jnp.asarray(False))
+            info["rslds_pred_mse"] = jnp.where(has_prev, rslds_res.pred_mse, jnp.asarray(0.0, dtype=jnp.float32))
         return model, param_opt_state, next_hier, info
 
     return step

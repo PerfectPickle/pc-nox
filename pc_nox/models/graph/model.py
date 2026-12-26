@@ -682,7 +682,7 @@ class GraphModel(eqx.Module, ModelBase):
         # `highway_alpha == 0` the highway is switched off completely (static check so
         # alpha=0 is bit-for-bit identical to a vanilla PC graph, even under Adam).
         # each element of highway_sources is a src tuple of the form: ("node_name", "pathway")
-        use_hep = self.config.highway_alpha > 0.0
+        use_hep = (self.config.highway_alpha > 0.0) and (highway_matrices is not None)
         obs_map = obs or {}
         if use_hep:
             highway_sources = sorted({src for s in self.config.node_specs for src in s.highway_sources})

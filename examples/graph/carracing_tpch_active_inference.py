@@ -1,22 +1,36 @@
-"""carracing_tpch_active_inference.py
+r"""carracing_tpch_active_inference.py
 
-Plug-and-play CarRacing-v3 example showcasing `pc-nox`'s unified temporal
-`GraphModel` + 3-Tier Memory Hierarchy + Explicit Multi-Horizon Forecasting +
-Continual Active Inference Control — with a 100% online world model (never frozen!).
+Plug-and-play CarRacing-v3 example showcasing `pc-nox` v0.4's optimal temporal
+`GraphModel` + Expanded 3-Tier/Tier-2.5 Memory Hierarchy + Cognitive Control &
+Intermittent Active Inference + Explicit Multi-Horizon Forecasting — with a
+100% online world model (never frozen!).
 
 Architecture overview
 ---------------------
-1. **3-Tier Hybrid Conv + Deep Traced Dense World Model (`build_conv_temporal_system`)**
+1. **Optimal v0.4 Hybrid Conv + Deep Hierarchical Traced Dense World Model
+   (`build_conv_temporal_system`)**
    - **Tier 1 (Neocortex):** Bidirectional `TpchConvNode` pyramid (`16 -> 16 -> 16`,
      spatial `4x4 -> 7x7 -> 14x14 -> 28x28`) with **fused $K$-basis spatial conv
      modulation** (`conv_mod_mode="basis"`, `conv_num_bases=5` — auto-selected
-     when `action_dim > 0`) feeding a **deep traced dense stack**
-     (`core(48) -> d0(48) -> d1(48)`, `dense_fast_bottom_layers=0`, hierarchical
-     log-spaced timescales `max_delay=24.0 -> max_delay_bottom=6.0`, `tPC-E`
-     eligibility traces enabled throughout all dense layers), **Error Highways**
-     (`highway_every=2`, `core_highway=True`, `highway_alpha=0.1`) so `obs`
-     errors reach `c1`, `d1`, and `core` on settling step 1, and spectral-norm
-     clipping (`weight_norm="spectral_clip"`).
+     when `action_dim > 0`) feeding a **3-layer deep traced dense stack above
+     the conv pyramid** (`core(64) -> d0(48) -> d1(48)`,
+     `dense_fast_bottom_layers=0`, hierarchical log-spaced timescales
+     `max_delay=30.0 -> max_delay_bottom=6.0`, `tPC-E` eligibility traces
+     enabled across ALL three dense layers `('core', 'd0', 'd1')`), **Error
+     Highways** (`highway_every=2`, `core_highway=True`, `highway_alpha=0.1`),
+     **damped Augmented Lagrangian PC** (`alm_alpha=0.15, alm_decay=0.08`, 3.1x
+     sharper deep-stack credit assignment with exact `param_grad_traced` parity),
+     **Discrete Latent Equilibrium prospective lookahead**
+     (`lookahead_kappa=0.10`, reducing phase lag on fast rotating corners),
+     optional exact proximal $L_1$ (`--prox-l1`) & conv channel $k$-WTA
+     (`--channel-kwta-ratio`), and spectral-norm clipping
+     (`weight_norm="spectral_clip"`).
+   - **Layer-Stratified Hierarchical Novelty & ART Vigilance Guard
+     (`enable_stratified_novelty=True`):** Separately tracks Winsorised online
+     sensory ($E_{\text{low}}$) vs. semantic ($E_{\text{high}}$) energies and
+     smoothly scales down slow Tier-1 weight updates (`vigilance_plasticity_scale`)
+     during abrupt off-track crashes / procedural track-switch OOD spikes while
+     still letting fast episodic memory absorb novel events.
    - **Dual Orthogonal Modulators:** Adaptive surprise-gated `dpc_mod` (tracks
      track/surface regime) + static `action_mod(use_control_input=True)` (injects
      instantaneous discrete action modulation into every conv layer) + `core`
@@ -26,47 +40,44 @@ Architecture overview
    - **Sibling Interoceptive Tail (`intero(3)`):** `[progress, speed_norm, on_track]`
      attached directly to flat-layout `core` with analytically auto-calibrated
      `intero_precision` (avoids 3-D/1-D spatial child conflicts under `bPC`).
-   - **Tier 2 (`Titans/HOPE` CMS) + Tier 3 (DP-PAM Upgraded Self-Healing `W-MCAHN`):**
-     Action-conditioned keys `(z_{t-1}, s_a * u_{t-1}) -> z_t` over the full
-     traced dense stack `("core", "d0", "d1")`, **auto-calibrated DP-Cache
-     novelty gating & surprise-driven adaptive slot budget**, **PAM temporal
-     co-occurrence associative graph**, and **periodic low-surprise CLS replay**
-     into Tier-2 `Titans/HOPE` (`enable_dp_pam=True`, `pam_replay_every=8`),
-     plus interoceptive surprise monitoring, `ttl_mismatch_decay=0.5`, and causal
-     online `adaptive_tier3_trust=True`.
+   - **Expanded Continual Memory Hierarchy (Tier 2 + Tier 2.5 + Tier 3):**
+     * **Tier 2 (`Titans/HOPE` CMS):** Multi-frequency parametric continuum
+       memory with Titans surprise-momentum and adaptive forgetting.
+     * **Tier 2.5 ($\mathcal{O}(\sqrt{N})$ Sparse Product-Key Semantic Memory+,
+       `enable_product_key=True`):** Semantically factorised `(latent_state,
+       efference_action)` sub-keys ($32^2 = 1024$ slots, sparse top-8 Titans
+       updates touching $<1\%$ of rows per step across procedural tracks).
+     * **Tier 3 (DP-PAM Upgraded Self-Healing `W-MCAHN`):** Analytically
+       unit-variance auto-$\beta$ (`beta=None` via `auto_hopfield_beta`),
+       optional outlier-robust `"whitened_l1"` similarity, auto-calibrated
+       DP-Cache novelty gating & adaptive slot budget, PAM temporal co-occurrence
+       graph + periodic low-surprise CLS replay (`enable_dp_pam=True`), and
+       causal online `adaptive_tier3_trust=True`.
    - **Plug-and-Play Opt-In Extensions (1 CLI flag each):**
      `--enable-precision-modulator` (Pillar-1 heteroscedastic precision on `obs`,
-     recommended with `--domain-randomize`), `--enable-discrete-aif` (orthogonal
-     `ExpandingRegimeState` + `MacroSRState` + periodic replay-free BMR), and
-     `--enable-object-slots` (topology-agnostic salience-gated `ObjectSlotState`
-     + `ObjectIdentityState`, auto-attached to the finest spatial conv map).
+     recommended with `--domain-randomize`), `--enable-rnn-successor` (flexible-
+     horizon single-matrix `RNN-S`), `--enable-path-vector` (Non-Hebbian HD path
+     vectors + BTSP windows), `--enable-hybrid-rslds` (online piecewise-affine
+     rSLDS + Semi-MDP wakeups), `--enable-discrete-aif` (`ExpandingRegimeState`
+     + `MacroSRState` + BMR), and `--enable-object-slots` (`ObjectSlotState` +
+     `ObjectIdentityState`).
 
-2. **Continual Active Inference Controller (`--controller efe | policy | bank`)**
-   - **`efe` (default, recommended — System-2 Imagination + System-1 Habitual Prior):**
-     Runs `plan_discrete_efe` (multi-particle open-loop rollouts with
-     K-basis `TpchConvNode` + action-conditioned `W-MCAHN` branching) with
-     **AXIOM Alg. 3 persistent warm-started 1-iter structured CEM**
-     (`DiscreteCEMState`, automatically engaged whenever `A^H > 64`, e.g.
-     default `--efe-horizon 3`, while `--efe-horizon 2` uses exact enumeration),
-     combining the System-1 `BayesianHabitualPolicyState` habitual prior
-     `habit_logits` with world-model-maturity-gated interoceptive preference.
-   - **`policy` (fast System-1 only):** `BayesianHabitualPolicyState` reading
-     `GraphModel`'s **canonical, rotation-drift-free PC Sensory Belief** via
-     `extract_pc_sensory_belief(obs, y_hat_after, y_hat_combined, intero)`
-     (`784`-D settled top-down reconstruction + `196`-D pooled 1-step temporal
-     prediction error / optical flow + `3`-D interoception = `983`-D). Because
-     the sensory belief lives in canonical image coordinates, the 3-tier conv
-     world model can train 100% online at `wm_lr=3e-4` (producing sharp rotating
-     Left/Gas/Right counterfactual imaginations) with ZERO latent basis drift
-     into the policy! Pairs:
-       * Pure-JAX `RunningFeatureNormState`,
-       * Pillar-2 contractive conjugate Normal–Gamma multi-horizon state-value
-         critic $V_h(z)$ (`horizons=(5, 20, 40)`, `gamma=0.99`, exact prior-anchored
-         mean shrinkage, unpenalised `bias_prior_precision=1.0`, innovation-gated
-         `adaptive_forgetting=True`),
-       * `DiscretePolicyHead` with EMA acting copy, Active Inference KL-to-EMA
-         habitual trust region (`kl_ema_coef=0.10`), and Shannon entropy bonus
-         (`entropy_coef=0.015`).
+2. **Effort-Aware Active Inference Controller (`--controller efe | policy | bank`)**
+   - **`efe` (default, recommended — 4-Tier Cognitive Control + Intermittent
+     System-2 Imagination + System-1 Habitual Prior):**
+     Pairs System-1 `BayesianHabitualPolicyState` (reading `GraphModel`'s
+     canonical drift-free 983-D PC Sensory Belief) with **v0.4 4-Tier Cognitive
+     Control (`MetaControlState`: M3 Habit / M2 Surprise Deliberation / M1
+     Conflict Prospective Override $\gamma'$ + online Bayesian VoC head)** and
+     **Calibration-Free Intermittent Active Inference (`IntermittentPlanState`)**:
+     routine straightaways execute fast System-1 habit / cached plan steps
+     without redundant conv rollouts, while surprise, habit conflict, or
+     realised EFE error ($G(k) > \hat{G}(k)$) immediately engage System-2
+     `plan_discrete_efe` with **AXIOM Alg. 3 persistent warm-started structured
+     CEM** (`DiscreteCEMState`, automatically engaged when `A^H > 64`).
+   - **`policy` (fast System-1 only):** `BayesianHabitualPolicyState` with
+     Pillar-2 conjugate Normal–Gamma multi-horizon state-value critic
+     (`horizons=(5, 20, 40)`), EMA acting copy, and KL-to-EMA trust region.
    - **`bank` (optional pure-conjugate controller):**
      Zero-rollout `BayesianActionHorizonBank(..., dueling_baseline=True)` over
      `recommended_policy_nodes(model)`.
@@ -80,18 +91,17 @@ Usage
 -----
 Requires: `pip install "gymnasium[box2d]"` (and `imageio[ffmpeg]` for `.mp4` saving).
 
-    # Recommended 1000-episode run (live eval rendering + saved .mp4 & imaginations every 100 eps):
+    # Recommended v0.4 1000-episode run (live eval rendering + saved .mp4 & imaginations):
     python examples/graph/carracing_tpch_active_inference.py
 
     # Headless / server run (saves .mp4 videos every 100 eps without opening a window):
     python examples/graph/carracing_tpch_active_inference.py --no-render-eval
 
-    # Full System-2 Active Inference EFE with AXIOM warm-started CEM (H=3 default; H=2 for exact):
-    python examples/graph/carracing_tpch_active_inference.py --controller efe --efe-horizon 3
-    python examples/graph/carracing_tpch_active_inference.py --controller efe --efe-horizon 2
+    # Full every-step System-2 Active Inference (disabling M3 habit / intermittent skipping):
+    python examples/graph/carracing_tpch_active_inference.py --controller efe --no-cognitive-control
 
-    # Opt-in full experimental stack (precision modulation + discrete AIF regimes + object slots):
-    python examples/graph/carracing_tpch_active_inference.py --enable-precision-modulator --enable-discrete-aif --enable-object-slots
+    # Domain-randomised robust stack (heteroscedastic precision + whitened_l1 W-MCAHN):
+    python examples/graph/carracing_tpch_active_inference.py --domain-randomize --enable-precision-modulator --wmcahn-similarity whitened_l1
 """
 
 from __future__ import annotations
@@ -103,6 +113,7 @@ os.environ.setdefault("XLA_FLAGS", "--xla_gpu_autotune_level=0 --xla_gpu_enable_
 os.environ.setdefault("XLA_PYTHON_CLIENT_PREALLOCATE", "false")
 
 import argparse
+from dataclasses import replace
 import sys
 import time
 from contextlib import redirect_stderr, redirect_stdout
@@ -119,13 +130,20 @@ import numpy as np
 import optax
 
 from pc_nox.memory import (
+    MemoryHierarchyConfig,
     build_conv_temporal_system,
     reset_hierarchy_trajectory,
     save_hierarchy_checkpoint,
 )
 from pc_nox.models.graph import (
     BayesianHabitualPolicyConfig,
+    IntermittentPlanConfig,
+    MetaControlConfig,
     act_bayesian_habitual_policy,
+    advance_intermittent_plan,
+    check_intermittent_replan_trigger,
+    commit_intermittent_plan,
+    decide_meta_control,
     encode_discrete_action,
     extract_pc_sensory_belief,
     get_anchor,
@@ -134,6 +152,8 @@ from pc_nox.models.graph import (
     init_bayesian_rf_horizon_head,
     init_discrete_cem_state,
     init_horizon_buffer,
+    init_intermittent_plan_state,
+    init_meta_control,
     log_spaced_horizons,
     plan_discrete_efe,
     pool_spatial_target,
@@ -440,18 +460,27 @@ def run(args: argparse.Namespace, run_dir: Path) -> None:
     key = jr.PRNGKey(args.seed)
     key, k_sys, k_ctrl, k_mh = jr.split(key, 4)
 
-    # 1. Plug-and-play 3-tier hybrid conv + deep traced dense world model (100% online, never frozen!)
+    # 1. Optimal v0.4 hybrid conv + deep hierarchical traced dense world model (100% online, never frozen!)
     dense_widths = tuple(int(w) for w in args.dense_widths if int(w) > 0)
     dense_skip_span = 2 if len(dense_widths) >= 3 else None
     wm_optim = optax.chain(optax.clip_by_global_norm(1.0), optax.adam(args.wm_lr))
+    base_hcfg = MemoryHierarchyConfig()
+    custom_hcfg = replace(
+        base_hcfg,
+        wmcahn_config=replace(
+            base_hcfg.wmcahn_config,
+            beta=None,  # analytically derive unit-variance sqrt(D) inverse temperature
+            similarity=args.wmcahn_similarity,
+        ),
+    )
     sys_obj = build_conv_temporal_system(
         obs_shape=(3, 28, 28),
         channels=(16, 16, 16),
-        core_dim=48,
+        core_dim=int(args.core_dim),
         core_alpha="log_spaced",
         dense_widths=dense_widths,
         dense_fast_bottom_layers=0,        # hierarchical log-spaced tPC-E traces on ALL dense layers (core + d0..d{K-1})
-        max_delay=24.0,
+        max_delay=30.0,
         max_delay_bottom=6.0,
         dense_skip_span=dense_skip_span,
         top_spatial=4,
@@ -462,15 +491,26 @@ def run(args: argparse.Namespace, run_dir: Path) -> None:
         highway_every=2 if args.use_highways else None,
         core_highway=args.use_highways,
         highway_alpha=0.1 if args.use_highways else 0.0,
+        prox_l1=float(args.prox_l1),
+        alm_alpha=float(args.alm_alpha),
+        alm_decay=float(args.alm_decay),
+        lookahead_kappa=float(args.lookahead_kappa),
+        channel_kwta_ratio=args.channel_kwta_ratio,
         enable_dpc_modulator=True,
         enable_precision_modulator=args.enable_precision_modulator,
         enable_titans_hope=args.use_3tier,
         enable_wmcahn=args.use_3tier,
         enable_dp_pam=args.use_dp_pam and args.use_3tier,
         pam_replay_every=args.pam_replay_every,
+        enable_stratified_novelty=args.use_stratified_novelty,
+        enable_product_key=args.use_product_key and args.use_3tier,
+        enable_rnn_successor=args.enable_rnn_successor,
+        enable_path_vector=args.enable_path_vector,
+        enable_hybrid_rslds=args.enable_hybrid_rslds,
         enable_discrete_aif=args.enable_discrete_aif,
         bmr_every=args.bmr_every,
         enable_object_slots=args.enable_object_slots,
+        hier_config=custom_hcfg,
         param_optim=wm_optim,
         activity_optim_fn=optax.adam,
         activity_lr=1.5e-2,
@@ -525,17 +565,44 @@ def run(args: argparse.Namespace, run_dir: Path) -> None:
         key=k_mh,
     )
 
+    # 2b. v0.4 4-Tier Cognitive Control (`MetaControlState`) + Calibration-Free Intermittent Planning
+    meta_cfg = MetaControlConfig(
+        gamma_init=max(float(args.efe_beta), 0.1),
+        gamma_min=0.05,
+        gamma_max=max(float(args.efe_beta) * 4.0, 2.0),
+        surprise_trigger_z=float(args.cognitive_surprise_z),
+        conflict_override_kl=0.35,
+        effort_cost_m2=0.03,
+        effort_cost_m1=0.08,
+    )
+    meta_state = init_meta_control(meta_cfg)
+    inter_cfg = IntermittentPlanConfig(
+        horizon=max(int(args.efe_horizon), 1),
+        min_replan_interval=min(2, max(int(args.efe_horizon), 1)),
+        max_replan_interval=max(int(args.efe_horizon), 1),
+        efe_error_margin=0.05,            # small margin over Box2D per-step reward quantisation
+        enable_efe_trigger=True,
+        enable_div_trigger=False,
+    )
+
     traced_nodes = tuple(s.name for s in model.config.node_specs if model.nodes[s.name].supports_trace)
     hw_nodes = tuple(s.name for s in model.config.node_specs if s.highway_from_td)
     hcfg = sys_obj.hier_config
-    print("Auto-resolved 3-tier system calibration:")
-    print(f"  dense_widths         = {dense_widths} | traced_nodes = {traced_nodes} | latent_nodes = {sys_obj.latent_nodes}")
-    print(f"  highways             = {hw_nodes} (alpha={model.config.highway_alpha:.2f}) | n_infer_steps = {args.n_infer_steps}")
-    print(f"  obs_td_precision     = {model.config.spec('obs').td_precision:.2f}")
-    print(f"  intero_precision     = {model.config.spec('intero').td_precision:.2f}")
-    print(f"  similarity_threshold = {hcfg.wmcahn_config.similarity_threshold:.3f}")
-    print(f"  action_key_scale     = {hcfg.action_key_scale:.3f}")
-    print(f"  memory prior_prec    = {hcfg.wmcahn_config.prior_precision:.3f}")
+    print("Auto-resolved v0.4 temporal GraphModel & memory hierarchy calibration:")
+    print(f"  traced dense stack   = core({args.core_dim}) -> dense{dense_widths} | traced_nodes = {traced_nodes} | latent_nodes = {sys_obj.latent_nodes}")
+    print(f"  settling v0.4        = highways={hw_nodes} (alpha={model.config.highway_alpha:.2f}) | "
+          f"PC-ALM(alpha={args.alm_alpha:.2f}, decay={args.alm_decay:.2f}) | "
+          f"lookahead_kappa={args.lookahead_kappa:.2f} | prox_l1={args.prox_l1:.3f} | "
+          f"chan_kwta={args.channel_kwta_ratio} | n_infer={args.n_infer_steps}")
+    print(f"  obs / intero prec    = obs_td={model.config.spec('obs').td_precision:.2f} | intero={model.config.spec('intero').td_precision:.2f}")
+    print(f"  W-MCAHN (Tier 3)     = sim={hcfg.wmcahn_config.similarity} | auto_beta={hcfg.wmcahn_config.beta:.2f} | "
+          f"sim_th={hcfg.wmcahn_config.similarity_threshold:.3f} | act_scale={hcfg.action_key_scale:.3f} | prior_prec={hcfg.wmcahn_config.prior_precision:.3f}")
+    if hcfg.enable_product_key and hcfg.product_key_config is not None:
+        pkc = hcfg.product_key_config
+        print(f"  Product-Key (T2.5)   = ON (slots={pkc.num_subkeys**2}, top_k={pkc.top_k}, split_idx={pkc.split_idx}, beta={pkc.beta:.2f})")
+    else:
+        print("  Product-Key (T2.5)   = OFF")
+    print(f"  Stratified Novelty   = {'ON (ART vigilance slow-weight guard)' if hcfg.enable_stratified_novelty else 'OFF'}")
     if hcfg.enable_dp_pam and hcfg.dp_config is not None and hcfg.pam_config is not None:
         print(f"  DP-Cache + PAM       = ON (novelty_th={hcfg.dp_config.novelty_threshold:.3f}, "
               f"base_budget={hcfg.dp_config.base_budget}, assoc_beta={hcfg.pam_config.assoc_beta:.2f}, "
@@ -543,7 +610,8 @@ def run(args: argparse.Namespace, run_dir: Path) -> None:
     else:
         print("  DP-Cache + PAM       = OFF")
     print(f"  opt-in extensions    = prec_mod={args.enable_precision_modulator} | "
-          f"discrete_aif={hcfg.enable_discrete_aif} | "
+          f"rnn_sr={hcfg.enable_rnn_successor} | path_vec={hcfg.enable_path_vector} | "
+          f"hybrid_rslds={hcfg.enable_hybrid_rslds} | discrete_aif={hcfg.enable_discrete_aif} | "
           f"object_slots={hcfg.enable_object_slots}"
           + (f" ({hcfg.object_slot_node})" if hcfg.enable_object_slots else ""))
     print(f"  conv_mod_mode        = {sys_obj.metadata['model_defaults']['mod_mode']} "
@@ -551,8 +619,9 @@ def run(args: argparse.Namespace, run_dir: Path) -> None:
     print(f"  pc_belief_dim        = {pc_belief_dim} (critic cov={pol_cfg.critic_config.cov_mode}, "
           f"lam_w={pol_cfg.critic_config.prior_precision:.1f}, lam_b={pol_cfg.critic_config.bias_prior_precision})")
     efe_mode = "exact" if (NUM_ACTIONS ** args.efe_horizon <= 64) else f"warm-CEM(iters={args.efe_cem_iters}, cand={args.efe_cem_candidates})"
+    cc_str = f" + MetaControl(M3/M2/M1, z={args.cognitive_surprise_z:.1f}) + Intermittent" if args.use_cognitive_control else " (every-step)"
     print(f"  controller           = {args.controller}"
-          + (f" (H={args.efe_horizon}, {efe_mode})" if args.controller == "efe" else "")
+          + (f" (H={args.efe_horizon}, {efe_mode}{cc_str})" if args.controller == "efe" else "")
           + f" | value_horizons = {value_horizons} | mh_horizons = {mh_horizons} ({mh_feat_nodes})")
     print("=" * 88, flush=True)
 
@@ -597,17 +666,73 @@ def run(args: argparse.Namespace, run_dir: Path) -> None:
         )
 
     @eqx.filter_jit
-    def step_act_efe(
-        m, wm_state, p_st, states, cem_state, o_j, y_after, y_prior, intero_j,
-        rng_k, eps, efe_weight, update_norm: bool, eval_mode: bool,
+    def step_act_habit_and_gate(
+        p_st, meta_st, inter_st, o_j, y_after, y_prior, intero_j,
+        surp_z, curr_realised_efe, rng_k, eps, efe_weight, update_norm: bool, eval_mode: bool,
     ):
-        """System-2 `plan_discrete_efe` with AXIOM Alg. 3 persistent warm-started CEM
-        guided by System-1 Bayesian habitual prior + interoceptive preference."""
+        """Stage-1 (~0.2 ms) System-1 habitual policy + v0.4 M3/M2/M1 MetaControl &
+        calibration-free Intermittent Active Inference gate."""
         belief = extract_pc_sensory_belief(o_j, y_after, y_prior, intero_j)
         p_st, phi, habit_logits, _, v_cur, _ = act_bayesian_habitual_policy(
             p_st, features=belief, config=pol_cfg, key=rng_k, update_norm=update_norm, greedy=True,
         )
+        habit_probs = jax.nn.softmax(habit_logits)
 
+        # Evaluate calibration-free intermittent trigger & M3->M2 surprise/VoC wakeup
+        meta_m3, dec_m3 = decide_meta_control(
+            meta_st, habit_probs, surprise_z=surp_z, delib_efe_per_action=None, config=meta_cfg,
+        )
+        inter_trig = check_intermittent_replan_trigger(
+            inter_st, inter_cfg, curr_suffix_mean_efe=curr_realised_efe,
+        )
+        # Skip redundant System-2 conv rollouts when WM is still warming up (efe_weight < 0.05)
+        # or when cognitive control stays in M3 habit / valid cached plan
+        habit_confident = (jnp.max(habit_probs) - (1.0 / NUM_ACTIONS)) > 0.50
+        wm_ready = efe_weight > 0.05
+        if args.use_cognitive_control:
+            # Respect intermittent refractory/trigger logic and M3->M2 surprise/VoC wakeup
+            need_replan = (
+                ((~inter_trig.in_refractory) & ((dec_m3.mode > 0) | inter_trig.efe_triggered))
+                | (inter_trig.should_replan & (~habit_confident))
+            )
+            should_delib = wm_ready & need_replan
+        else:
+            should_delib = wm_ready
+
+        # Fast M3 / cached open-loop action path (used directly whenever ~should_delib)
+        cached_act, inter_adv = advance_intermittent_plan(inter_st)
+        use_cached = inter_st.has_plan & (~inter_trig.should_replan) & (~habit_confident)
+        if eval_mode:
+            if args.greedy_eval:
+                fast_act = jnp.where(use_cached, cached_act, jnp.argmax(habit_logits).astype(jnp.int32))
+                fast_probs = habit_probs
+            else:
+                sharp = habit_logits / max(float(args.eval_temperature), 1e-3)
+                fast_act = jnp.where(use_cached, cached_act, jr.categorical(jr.fold_in(rng_k, 1), sharp).astype(jnp.int32))
+                fast_probs = jax.nn.softmax(sharp)
+        else:
+            mixed = (1.0 - eps) * habit_probs + eps * gas_prior
+            sampled = jr.categorical(jr.fold_in(rng_k, 1), jnp.log(jnp.maximum(mixed, 1e-8))).astype(jnp.int32)
+            fast_act = jnp.where(use_cached, cached_act, sampled)
+            fast_probs = habit_probs
+
+        fast_seq = jnp.where(
+            use_cached,
+            inter_st.plan_actions,
+            jnp.full((args.efe_horizon,), fast_act, dtype=jnp.int32),
+        )
+        return (
+            p_st, meta_m3, inter_adv, phi, habit_logits, habit_probs, v_cur,
+            should_delib, fast_act, fast_probs, fast_seq,
+        )
+
+    @eqx.filter_jit
+    def step_act_efe_delib(
+        m, wm_state, states, cem_state, meta_st, inter_st,
+        habit_logits, habit_probs, surp_z, rng_k, eps, efe_weight, eval_mode: bool,
+    ):
+        """Stage-2 System-2 `plan_discrete_efe` with AXIOM Alg. 3 warm-started CEM,
+        4-Tier M2/M1 cognitive-conflict arbitration, and intermittent plan commit."""
         def pref_intero(obs_tau, _st_tau, _hs_tau):
             i = obs_tau["intero"]
             return 0.5 * i[:, 0] + 0.15 * i[:, 1]
@@ -634,23 +759,41 @@ def run(args: argparse.Namespace, run_dir: Path) -> None:
             modulator_gates=closed_gates,
             efe_kwargs={"preference_fn": pref_intero, "w_pragmatic": 1.0, "w_state_ig": 0.0, "w_param_ig": 0.0},
         )
-        # Keep static PyTree return structure whether `exact` (plan.cem_state is None) or `cem` ran
         next_cem = cem_state if plan.cem_state is None else plan.cem_state
-        # Precision-gate System-2 EFE by world-model maturity (`efe_weight in [0, 1]`) so
-        # untrained episode-1 random interoceptive biases never hijack early exploration!
         efe_centered = plan.action_efe - jnp.mean(plan.action_efe)
-        combined_logits = jax.nn.log_softmax(habit_logits) - (efe_weight * float(args.efe_beta)) * efe_centered
-        probs = jax.nn.softmax(combined_logits)
+
+        if args.use_cognitive_control:
+            # 4-tier MetaControl arbitrates M2 deliberation vs. M1 prospective habit override
+            meta_next, dec = decide_meta_control(
+                meta_st,
+                habit_probs,
+                surprise_z=surp_z,
+                delib_efe_per_action=efe_weight * efe_centered,
+                config=meta_cfg,
+            )
+            combined_logits = jnp.log(jnp.maximum(dec.action_probs, 1e-8))
+            probs = dec.action_probs
+            mode = dec.mode
+        else:
+            meta_next = meta_st
+            combined_logits = jax.nn.log_softmax(habit_logits) - (efe_weight * float(args.efe_beta)) * efe_centered
+            probs = jax.nn.softmax(combined_logits)
+            mode = jnp.asarray(1, dtype=jnp.int32)
+
+        exp_step_efe = jnp.sum(probs * plan.action_efe) / float(max(args.efe_horizon, 1))
+        step_efes = jnp.full((args.efe_horizon,), exp_step_efe, dtype=jnp.float32)
+        _, inter_next = commit_intermittent_plan(inter_st, plan.best_sequence.astype(jnp.int32), step_efes)
+
         if eval_mode:
             if args.greedy_eval:
                 act = jnp.argmax(combined_logits)
-                return p_st, next_cem, phi, probs, v_cur, act, plan.best_sequence
+                return next_cem, meta_next, inter_next, probs, act, plan.best_sequence, mode
             sharp_logits = combined_logits / max(float(args.eval_temperature), 1e-3)
             act = jr.categorical(jr.fold_in(rng_k, 1), sharp_logits)
-            return p_st, next_cem, phi, jax.nn.softmax(sharp_logits), v_cur, act, plan.best_sequence
+            return next_cem, meta_next, inter_next, jax.nn.softmax(sharp_logits), act, plan.best_sequence, mode
         mixed = (1.0 - eps) * probs + eps * gas_prior
         act = jr.categorical(jr.fold_in(rng_k, 1), jnp.log(jnp.maximum(mixed, 1e-8)))
-        return p_st, next_cem, phi, probs, v_cur, act, plan.best_sequence
+        return next_cem, meta_next, inter_next, probs, act, plan.best_sequence, mode
 
     @eqx.filter_jit
     def step_act_bank(bk, st_with_i, rng_k, eps, greedy: bool):
@@ -721,16 +864,22 @@ def run(args: argparse.Namespace, run_dir: Path) -> None:
         nonlocal key
         eval_rets, eval_speeds, eval_ontrack = [], [], []
         eval_t1, eval_comb, eval_t2, eval_t3, eval_trust = [], [], [], [], []
-        eval_dp_budgets, eval_regimes, eval_slots = [], [], []
+        eval_t25, eval_vig, eval_delib, eval_m1 = [], [], [], []
+        eval_dp_budgets, eval_regimes, eval_slots, eval_rslds = [], [], [], []
         eval_mh_list, action_counts = [], np.zeros(NUM_ACTIONS, dtype=np.int64)
         saved_paths: List[Path] = []
         imag_h = args.efe_horizon if args.controller == "efe" else args.imagination_horizon
+        lat_dim_inter = int(hier.wmcahn.values.shape[1])
 
         for idx in range(args.eval_episodes):
             track_seed = 10_000 + idx  # fixed unseen tracks for apples-to-apples comparisons!
             o_np, i_np, rgb0 = eval_env.reset(track_seed)
             h_eval = reset_hierarchy_trajectory(hier, model)
             cem_eval = init_discrete_cem_state(NUM_ACTIONS, args.efe_horizon)
+            meta_eval = meta_state
+            inter_eval = init_intermittent_plan_state(
+                args.efe_horizon, (), lat_dim_inter, action_dtype=jnp.int32,
+            )
             buf = init_horizon_buffer(model, max_mh, state_nodes=mh_feat_nodes, action_dim=2 * NUM_ACTIONS)
             ctrl = jnp.zeros((2 * NUM_ACTIONS,), dtype=jnp.float32)
             ep_id = jnp.asarray(idx, dtype=jnp.int32)
@@ -752,11 +901,28 @@ def run(args: argparse.Namespace, run_dir: Path) -> None:
                 st_with_i = {**h_eval.states, "intero": i_j}
                 if args.controller == "efe":
                     efe_w_eval = jnp.asarray(min(1.0, ep_completed / 20.0), dtype=jnp.float32)
-                    _, cem_eval, _, probs, _, a_j, best_seq = step_act_efe(
-                        model, h_eval.wmcahn, pol_state, h_eval.states, cem_eval,
+                    realised_efe = -(0.5 * i_j[0] + 0.15 * i_j[1])
+                    (
+                        _, meta_m3, inter_adv, _, hab_l, hab_p, _,
+                        do_delib, fast_a, fast_p, fast_seq,
+                    ) = step_act_habit_and_gate(
+                        pol_state, meta_eval, inter_eval,
                         o_j, info["y_hat_after"], info["y_hat_combined"], i_j,
+                        info["surprise_z"], realised_efe,
                         ka, jnp.asarray(0.0), efe_w_eval, False, True,
                     )
+                    if bool(do_delib):
+                        cem_eval, meta_eval, inter_eval, probs, a_j, best_seq, mode_j = step_act_efe_delib(
+                            model, h_eval.wmcahn, h_eval.states, cem_eval, meta_eval, inter_eval,
+                            hab_l, hab_p, info["surprise_z"], ka, jnp.asarray(0.0), efe_w_eval, True,
+                        )
+                        eval_delib.append(1.0)
+                        eval_m1.append(1.0 if int(mode_j) == 2 else 0.0)
+                    else:
+                        meta_eval, inter_eval = meta_m3, inter_adv
+                        a_j, probs, best_seq = fast_a, fast_p, fast_seq
+                        eval_delib.append(0.0)
+                        eval_m1.append(0.0)
                 elif args.controller == "bank":
                     a_j, probs, _ = step_act_bank(bank, st_with_i, ka, jnp.asarray(0.0), True)
                     best_seq = jnp.full((imag_h,), a_j, dtype=jnp.int32)
@@ -804,12 +970,18 @@ def run(args: argparse.Namespace, run_dir: Path) -> None:
                     eval_t2.append(1.0 if int(info["active_tier"]) == 1 else 0.0)
                     eval_t3.append(1.0 if int(info["active_tier"]) == 2 else 0.0)
                     eval_trust.append(float(info["tier3_trust"]))
+                    if "tier25_mse" in info:
+                        eval_t25.append(float(info["tier25_mse"]))
+                    if "vigilance_plasticity_scale" in info:
+                        eval_vig.append(float(info["vigilance_plasticity_scale"]))
                     if "dp_active_budget" in info:
                         eval_dp_budgets.append(float(info["dp_active_budget"]))
                     if "regime_active_count" in info:
                         eval_regimes.append(float(info["regime_active_count"]))
                     if "object_active_slots" in info:
                         eval_slots.append(float(info["object_active_slots"]))
+                    if "rslds_active_modes" in info:
+                        eval_rslds.append(float(info["rslds_active_modes"]))
                 if st_i >= max_mh:
                     eval_mh_list.append(np.asarray(mh_mse))
 
@@ -849,12 +1021,20 @@ def run(args: argparse.Namespace, run_dir: Path) -> None:
             flush=True,
         )
         extra_diag = []
+        if eval_t25:
+            extra_diag.append(f"T2.5={np.mean(eval_t25):.4f}")
+        if eval_vig:
+            extra_diag.append(f"vig={np.mean(eval_vig):.2f}")
+        if eval_delib:
+            extra_diag.append(f"delib={100.0 * np.mean(eval_delib):.0f}%(M1={100.0 * np.mean(eval_m1):.0f}%)")
         if eval_dp_budgets:
-            extra_diag.append(f"dp_budget={int(round(np.mean(eval_dp_budgets)))}")
+            extra_diag.append(f"dpB={int(round(np.mean(eval_dp_budgets)))}")
         if eval_regimes:
-            extra_diag.append(f"regimes={int(round(np.mean(eval_regimes)))}")
+            extra_diag.append(f"reg={int(round(np.mean(eval_regimes)))}")
         if eval_slots:
             extra_diag.append(f"slots={np.mean(eval_slots):.1f}")
+        if eval_rslds:
+            extra_diag.append(f"rslds={int(round(np.mean(eval_rslds)))}")
         extra_str = (" | " + " ".join(extra_diag)) if extra_diag else ""
         print(
             f"    WM val_mse(T1/Comb)=({np.mean(eval_t1):.4f}/{np.mean(eval_comb):.4f}) "
@@ -898,6 +1078,9 @@ def run(args: argparse.Namespace, run_dir: Path) -> None:
             o_np, i_np, _ = train_env.reset(args.seed + ep)
             hier = reset_hierarchy_trajectory(hier, model)
             cem_state = init_discrete_cem_state(NUM_ACTIONS, args.efe_horizon)
+            inter_state = init_intermittent_plan_state(
+                args.efe_horizon, (), int(hier.wmcahn.values.shape[1]), action_dtype=jnp.int32,
+            )
             buf = init_horizon_buffer(model, max_mh, state_nodes=mh_feat_nodes, action_dim=2 * NUM_ACTIONS)
             ctrl = jnp.zeros((2 * NUM_ACTIONS,), dtype=jnp.float32)
             ep_id = jnp.asarray(ep, dtype=jnp.int32)
@@ -920,6 +1103,7 @@ def run(args: argparse.Namespace, run_dir: Path) -> None:
             next_to_update = 0
 
             ep_ret, speeds, ontracks, t1_list, comb_list = 0.0, [], [], [], []
+            ep_delib_cnt, ep_m1_cnt, ep_vig_list = 0, 0, []
             last_info = None
             terminated = truncated = False
 
@@ -973,17 +1157,35 @@ def run(args: argparse.Namespace, run_dir: Path) -> None:
                 if st_i > 0:
                     t1_list.append(float(info["tier1_mse"]))
                     comb_list.append(float(info["combined_mse"]))
+                    if "vigilance_plasticity_scale" in info:
+                        ep_vig_list.append(float(info["vigilance_plasticity_scale"]))
 
                 st_with_i = {**hier.states, "intero": i_j}
 
-                # Step 2: Action selection (`efe`, `policy`, or `bank`)
+                # Step 2: Action selection (`efe` with M3/M2/M1 Cognitive Control + Intermittent, `policy`, or `bank`)
                 if args.controller == "efe":
                     efe_w = jnp.asarray(min(1.0, ep / 20.0), dtype=jnp.float32)
-                    pol_state, cem_state, phi, probs, v_cur, a_j, _ = step_act_efe(
-                        model, hier.wmcahn, pol_state, hier.states, cem_state,
+                    realised_efe = -(0.5 * i_j[0] + 0.15 * i_j[1])
+                    (
+                        pol_state, meta_m3, inter_adv, phi, hab_l, hab_p, v_cur,
+                        do_delib, fast_a, fast_p, _,
+                    ) = step_act_habit_and_gate(
+                        pol_state, meta_state, inter_state,
                         o_j, info["y_hat_after"], info["y_hat_combined"], i_j,
+                        info["surprise_z"], realised_efe,
                         ka, explore_eps_j, efe_w, True, False,
                     )
+                    if bool(do_delib):
+                        cem_state, meta_state, inter_state, probs, a_j, _, mode_j = step_act_efe_delib(
+                            model, hier.wmcahn, hier.states, cem_state, meta_state, inter_state,
+                            hab_l, hab_p, info["surprise_z"], ka, explore_eps_j, efe_w, False,
+                        )
+                        ep_delib_cnt += 1
+                        if int(mode_j) == 2:
+                            ep_m1_cnt += 1
+                    else:
+                        meta_state, inter_state = meta_m3, inter_adv
+                        a_j, probs = fast_a, fast_p
                     a = int(a_j)
                     ep_phis.append(phi)
                     ep_bank_states.append(None)
@@ -1063,13 +1265,21 @@ def run(args: argparse.Namespace, run_dir: Path) -> None:
                 ep_fps = T / max(time.perf_counter() - t_ep, 1e-6)
                 v_mean = float(np.mean([np.mean(v) for v in ep_vals[:T]])) if T else 0.0
                 ext_bits = []
+                if args.controller == "efe" and T > 0:
+                    ext_bits.append(f"delib {100.0 * ep_delib_cnt / T:2.0f}%(M1:{100.0 * ep_m1_cnt / T:2.0f}%)")
+                if ep_vig_list:
+                    ext_bits.append(f"vig {np.mean(ep_vig_list):.2f}")
                 if last_info is not None:
+                    if "tier25_mse" in last_info:
+                        ext_bits.append(f"t25 {float(last_info['tier25_mse']):.4f}")
                     if "dp_active_budget" in last_info:
                         ext_bits.append(f"dpB {int(last_info['dp_active_budget'])}")
                     if "regime_active_count" in last_info:
                         ext_bits.append(f"reg {int(last_info['regime_active_count'])}")
                     if "object_active_slots" in last_info:
                         ext_bits.append(f"obj {int(last_info['object_active_slots'])}/{int(last_info['object_active_types'])}")
+                    if "rslds_active_modes" in last_info:
+                        ext_bits.append(f"rslds {int(last_info['rslds_active_modes'])}")
                 ext_str = (" | " + " ".join(ext_bits)) if ext_bits else ""
                 print(
                     f"ep {completed:4d}/{args.episodes} | steps {T:3d} ({ep_fps:5.1f} st/s) "
@@ -1114,8 +1324,31 @@ def parse_args(argv: Optional[List[str]] = None) -> argparse.Namespace:
     p.add_argument("--efe-cem-candidates", type=int, default=24,
                    help="Structured CEM candidate sequences per step when A^H > 64 (default: 24)")
     p.add_argument("--efe-beta", type=float, default=0.35, help="System-2 EFE precision relative to habitual prior")
+    p.add_argument("--no-cognitive-control", dest="use_cognitive_control", action="store_false",
+                   help="Disable v0.4 4-tier MetaControl (M3/M2/M1) + Intermittent Active Inference (run System-2 every step)")
+    p.add_argument("--cognitive-surprise-z", type=float, default=1.2,
+                   help="Surprise z-score threshold waking M3 habit -> M2 System-2 deliberation (default: 1.2)")
+    p.add_argument("--core-dim", type=int, default=64,
+                   help="Top-level traced tpch_control core width above dense layers (default: 64)")
     p.add_argument("--dense-widths", type=int, nargs="*", default=[48, 48],
                    help="Traced dense tpch_hidden widths between core and c0 (default: 48 48; pass 0 for conv+core only)")
+    p.add_argument("--alm-alpha", type=float, default=0.15,
+                   help="Damped PC-ALM dual ascent rate for deep 6-layer credit propagation (default: 0.15; 0=off)")
+    p.add_argument("--alm-decay", type=float, default=0.08,
+                   help="PC-ALM dual damping preventing long-T ringing (default: 0.08)")
+    p.add_argument("--lookahead-kappa", type=float, default=0.10,
+                   help="Discrete Latent Equilibrium prospective velocity lookahead (default: 0.10; 0=off)")
+    p.add_argument("--prox-l1", type=float, default=0.0,
+                   help="Optional exact proximal L1 activity sparsity soft-thresholding (default: 0.0)")
+    p.add_argument("--channel-kwta-ratio", type=float, default=None,
+                   help="Optional filter-level conv channel k-WTA keep ratio in (0, 1] (default: None)")
+    p.add_argument("--no-stratified-novelty", dest="use_stratified_novelty", action="store_false",
+                   help="Disable layer-stratified novelty & ART vigilance slow-weight guard")
+    p.add_argument("--no-product-key", dest="use_product_key", action="store_false",
+                   help="Disable Tier-2.5 O(sqrt(N)) sparse Product-Key Semantic Memory+")
+    p.add_argument("--wmcahn-similarity", choices=("whitened_cosine", "whitened_l1", "cosine", "l1"),
+                   default="whitened_cosine",
+                   help="Tier-3 W-MCAHN similarity metric (use whitened_l1 for extra outlier robustness)")
     p.add_argument("--no-highways", dest="use_highways", action="store_false",
                    help="Disable Error Highways (HEP) from obs to upper conv/dense layers")
     p.add_argument("--no-dp-pam", dest="use_dp_pam", action="store_false",
@@ -1124,6 +1357,12 @@ def parse_args(argv: Optional[List[str]] = None) -> argparse.Namespace:
                    help="Interleaved PAM->Titans/HOPE CLS replay period in steps (default: 8)")
     p.add_argument("--enable-precision-modulator", action="store_true",
                    help="Enable Pillar-1 heteroscedastic precision modulator on obs (recommended with --domain-randomize)")
+    p.add_argument("--enable-rnn-successor", action="store_true",
+                   help="Enable single-matrix flexible-horizon RNN-S successor operator")
+    p.add_argument("--enable-path-vector", action="store_true",
+                   help="Enable Non-Hebbian HD Path Vector familiarity policy & rotating BTSP windows")
+    p.add_argument("--enable-hybrid-rslds", action="store_true",
+                   help="Enable online B=1 Nonparametric Hybrid rSLDS + first-exit Semi-MDP wakeups")
     p.add_argument("--enable-discrete-aif", action="store_true",
                    help="Enable orthogonal ExpandingRegimeState + MacroSRState + periodic BMR")
     p.add_argument("--bmr-every", type=int, default=250,

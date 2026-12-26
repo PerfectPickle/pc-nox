@@ -30,6 +30,8 @@ def test_dense_temporal_system_all_v04_fusions_and_checkpoint(tmp_path):
         intero_dim=1,
         param_optim=p_opt,
         n_infer_steps=6,
+        highway_every=1,
+        highway_alpha=0.1,
         prox_l1=0.015,
         alm_alpha=0.15,
         alm_decay=0.08,

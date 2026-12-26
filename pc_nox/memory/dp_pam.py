@@ -70,6 +70,7 @@ from pc_nox.memory.whitened_sequence import (
     WhitenedSequenceMemoryState,
     _compute_similarities,
     _update_whitener,
+    auto_similarity_threshold,
     query_whitened_sequence_memory,
 )
 
@@ -132,6 +133,41 @@ class DpBudgetState(eqx.Module):
     usage: Array           # (C,) float32 decayed usage counters u_i
     total_allocs: Array    # () int32 cumulative distinct-item allocations
     total_merges: Array    # () int32 cumulative repeat merges
+
+
+def auto_dp_budget_config(
+    key_dim: int,
+    capacity: int = 512,
+    *,
+    enforce_adaptive_budget: bool = True,
+    centroid_blend: float = 0.15,
+    value_blend: float = 0.35,
+) -> DpBudgetConfig:
+    r"""Analytically derive `DpBudgetConfig` from whitened key dimension $D_k$ and capacity $C$.
+
+    - `novelty_threshold`: derived from the $1 / \sqrt{D_k}$ whitened cosine std via
+      `auto_similarity_threshold(D_k)`:
+      $\tau_{\text{dp}}(D_k) = \operatorname{clip}(1.25 - \tau_{\text{sim}}(D_k),\; 0.35,\; 0.60)$,
+      placing the allocation boundary cleanly inside DP-Cache's flat recall plateau.
+    - `base_budget` = `max(8, capacity // 4)`, `budget_temp_scale` = `capacity - base_budget`
+      (so allocation bursts expand smoothly up to full `capacity`), `min_budget` = `max(4, capacity // 16)`.
+    """
+    kdim = max(int(key_dim), 1)
+    cap = max(int(capacity), 4)
+    sim_th = auto_similarity_threshold(kdim)
+    nov_th = float(min(0.60, max(0.35, 1.25 - sim_th)))
+    base_b = min(cap, max(8, cap // 4))
+    min_b = min(base_b, max(4, cap // 16))
+    temp_scale = float(max(cap - base_b, 0))
+    return DpBudgetConfig(
+        novelty_threshold=nov_th,
+        centroid_blend=float(centroid_blend),
+        value_blend=float(value_blend),
+        base_budget=base_b,
+        budget_temp_scale=temp_scale,
+        min_budget=min_b,
+        enforce_adaptive_budget=bool(enforce_adaptive_budget),
+    )
 
 
 def init_dp_budget_state(
@@ -373,6 +409,33 @@ class PamRecallResult(NamedTuple):
     confidence: Array      # () Stage-1 whitened similarity confidence
     hit: Array             # () bool whether Stage-1 pattern completion matched a stored slot
     top_idx: Array         # () int32 argmax slot of `fused_attn`
+
+
+def auto_pam_config(
+    capacity: int = 512,
+    *,
+    max_delay: float = 20.0,
+    familiarity_weight: float = 1.0,
+    symmetric: bool = True,
+) -> PamAssociativeConfig:
+    r"""Analytically derive `PamAssociativeConfig` from slot capacity $C$ and temporal scale `max_delay`.
+
+    - `trace_decay`: sets effective temporal co-occurrence window $\tau_{\text{cooc}} =
+      \operatorname{clip}(0.25 \cdot \text{max\_delay},\; 2.0,\; 12.0) \implies
+      \lambda_e = 1 - 1 / \tau_{\text{cooc}}$.
+    - `assoc_beta`: scales logarithmically with slot count $C$ via
+      $\operatorname{clip}(4.0 + 1.5 \ln C,\; 8.0,\; 16.0)$ to keep spreading activation sharp.
+    """
+    cap = max(int(capacity), 2)
+    tau_cooc = min(12.0, max(2.0, 0.25 * float(max(max_delay, 1.0))))
+    trace_decay = float(1.0 - 1.0 / tau_cooc)
+    assoc_beta = float(min(16.0, max(8.0, 4.0 + 1.5 * math.log(float(cap)))))
+    return PamAssociativeConfig(
+        trace_decay=trace_decay,
+        familiarity_weight=float(familiarity_weight),
+        assoc_beta=assoc_beta,
+        symmetric=bool(symmetric),
+    )
 
 
 def init_pam_associative_state(

@@ -67,29 +67,45 @@ Learns discounted expected future canonical features $\hat{\boldsymbol{\psi}}_{\
 
 ---
 
-## Minimal End-to-End Example
+## 5. Plug-'n-Play Builder Integration & Analytically Derived Auto-Calibration
+
+Both `build_temporal_system` and `build_conv_temporal_system` (`pc_nox/memory/hierarchy.py`) expose one-flag plug-and-play toggles with **zero manual threshold tuning** and full `save_hierarchy_checkpoint` / `load_hierarchy_checkpoint` roundtrip (100% backwards-compatible with legacy checkpoints):
+
+| Toggle / Helper | Default in `build_*_system` | Analytical Auto-Derivation (when config is `None`) |
+| :--- | :---: | :--- |
+| **`enable_dp_pam`** (`auto_dp_budget_config`, `auto_pam_config`) | **`True`** (when `enable_wmcahn=True`) | $\tau_{\text{dp}}(D_k) = \operatorname{clip}(1.25 - \tau_{\text{sim}}(D_k), 0.35, 0.60)$; $M_0 = \max(8, C/4)$, $\beta = C - M_0$; $\lambda_e = 1 - 1/\operatorname{clip}(0.25\,T_{\max}, 2, 12)$; $\beta_{\text{assoc}} = \operatorname{clip}(4 + 1.5\ln C, 8, 16)$. |
+| **`enable_discrete_aif`** (`auto_expanding_regime_config`, `auto_macro_sr_config`) | `False` (opt-in) | $\tau_{\text{ll}} = -\tfrac{1}{2}(\ln(2\pi\sigma_0^2) + z^2)$ (exact Gaussian tail quantile); $M_{\max} = \operatorname{clip}(4\lfloor\sqrt{D}\rfloor + 16, 32, 128)$; $\gamma_{\text{macro}} = \operatorname{clip}(1 - 1/\max(0.5\,T_{\max}, 4), 0.75, 0.96)$; `min_transition_prob` $= \operatorname{clip}(2/M_{\max}, 0.05, 0.15)$. |
+| **`enable_object_slots`** (`select_default_object_slot_node`, `auto_object_slot_config`, `auto_object_identity_config`) | `False` (opt-in) | Auto-selects finest spatial `(C,H,W)` node (`coord_dim=2`) or falls back to flat dense node (`coord_dim=0`); $\sigma^2_{\text{coord},0} = \operatorname{clip}((1.25\Delta)^2, 0.02, 0.25)$ from grid spacing $\Delta = 2/(\min(H,W)-1)$; `active_mass_threshold` $= \operatorname{clip}(0.01 N, 0.35, 4.0)$; exact weighted Gaussian tail spawn threshold. |
+
+## Minimal Plug-'n-Play Example
 
 ```python
-import jax.numpy as jnp, jax.random as jr
-from pc_nox.models.graph import (
-    ExpandingRegimeConfig, MacroSRConfig,
-    init_expanding_regime, update_expanding_regime, bmr_consolidate_regimes,
-    init_macro_sr, update_macro_sr, plan_macro_subgoal,
-    init_discrete_cem_state, plan_discrete_efe,
+import jax.random as jr, optax
+from pc_nox.memory import build_conv_temporal_system
+from pc_nox.models.graph import plan_macro_subgoal
+
+sys = build_conv_temporal_system(
+    obs_shape=(3, 28, 28),
+    channels=(16, 16),
+    core_dim=48,
+    dense_widths=(48, 48),        # optional deep dense traced stack above conv layers!
+    dense_leaky_top_layers=2,
+    action_dim=10,
+    intero_dim=3,
+    enable_dp_pam=True,           # default when enable_wmcahn=True
+    enable_discrete_aif=True,     # ExpandingRegimeState + MacroSRState + periodic BMR
+    enable_object_slots=True,     # salience-gated ObjectSlotState + iMM + RelationalRuleState
+    num_retry_variants=4,         # optional Pezzato RetryPomdpState
+    param_optim=optax.adam(1e-3),
+    key=jr.PRNGKey(0),
 )
-
-reg_cfg = ExpandingRegimeConfig(max_clusters=32, num_actions=4, num_outcomes=3)
-reg_st = init_expanding_regime(feat_dim=16, config=reg_cfg)
-sr_cfg = MacroSRConfig(max_clusters=32, gamma_macro=0.9)
-sr_st = init_macro_sr(sr_cfg)
-
-# Online B=1 perception -> nonparametric discrete belief + Macro-SR update
-reg_st, inf, spawned = update_expanding_regime(
-    reg_st, feat_t, reg_cfg, action_idx=a_prev, outcome_probs=out_t, utility=u_t, prev_belief=prev_b,
+# Online B=1 step runs all enabled tiers + extensions in one JIT-compiled call!
+model, opt_state, hier, info = sys.step_fn(
+    sys.model, sys.hier_state, {"obs": frame_t, "intero": intero_t},
+    param_opt_state=opt_state, control_input=u_prev, key=jr.PRNGKey(t),
 )
-sr_st = update_macro_sr(sr_st, prev_b, inf.belief, reg_st.active_mask, sr_cfg, utility=u_t)
-
-# Zero-shot subgoal selection & periodic replay-free BMR consolidation
-macro_plan = plan_macro_subgoal(sr_st, inf.belief, reg_st.active_mask, sr_cfg)
-reg_st, n_merged = bmr_consolidate_regimes(reg_st, reg_cfg)
+macro_plan = plan_macro_subgoal(
+    hier.discrete_aif.macro_sr, hier.discrete_aif.prev_belief,
+    hier.discrete_aif.regime.active_mask, sys.hier_config.macro_sr_config,
+)
 ```

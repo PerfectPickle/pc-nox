@@ -152,6 +152,53 @@ class RegimeInferenceResult(NamedTuple):
     next_belief_pred: Array        # (M,) predictive next-cluster belief sum_m q(m) E[p(s'|m)]
 
 
+def auto_gaussian_spawn_threshold(init_var: float, *, z_sigma: float = 2.15) -> float:
+    r"""Exact per-dimension Gaussian log-density at a standardised distance of `z_sigma` stds:
+
+    $$\tau_{\text{ll}}(\sigma_0^2, z) = -\frac{1}{2}\Big(\ln(2\pi \sigma_0^2) + z^2\Big).$$
+
+    Eliminates arbitrary log-likelihood magic numbers across latent scales.
+    """
+    v = max(float(init_var), 1e-6)
+    z = max(float(z_sigma), 0.5)
+    return float(-0.5 * (math.log(2.0 * math.pi * v) + z * z))
+
+
+def auto_expanding_regime_config(
+    feat_dim: int,
+    *,
+    num_actions: int = 2,
+    num_outcomes: int = 3,
+    max_clusters: Optional[int] = None,
+    max_delay: float = 20.0,
+    init_spawn_var: float = 0.5,
+    z_sigma: float = 2.15,
+) -> ExpandingRegimeConfig:
+    """Analytically derive `ExpandingRegimeConfig` from feature dimension, horizon & variance scale.
+
+    - `max_clusters`: `clamp(4 * int(sqrt(feat_dim)) + 16, 32, 128)` when `None`.
+    - `spawn_ll_threshold`: exact Gaussian tail quantile `auto_gaussian_spawn_threshold(init_spawn_var, z_sigma)`.
+    - `forgetting`: matched to slow drift timescale `1 - 1 / clip(10 * max_delay, 50, 500)`.
+    """
+    d = max(int(feat_dim), 1)
+    m_cap = (
+        int(min(128, max(32, 4 * int(math.sqrt(d)) + 16)))
+        if max_clusters is None
+        else max(2, int(max_clusters))
+    )
+    spawn_th = auto_gaussian_spawn_threshold(init_spawn_var, z_sigma=z_sigma)
+    tau_forget = min(500.0, max(50.0, 10.0 * float(max(max_delay, 1.0))))
+    forgetting = float(1.0 - 1.0 / tau_forget)
+    return ExpandingRegimeConfig(
+        max_clusters=m_cap,
+        num_actions=max(1, int(num_actions)),
+        num_outcomes=max(2, int(num_outcomes)),
+        spawn_ll_threshold=spawn_th,
+        init_spawn_var=float(init_spawn_var),
+        forgetting=forgetting,
+    )
+
+
 def init_expanding_regime(
     feat_dim: int,
     config: ExpandingRegimeConfig = ExpandingRegimeConfig(),
@@ -609,6 +656,27 @@ class MacroPlanResult(NamedTuple):
     best_subgoal_idx: Array   # () int32 argmax reachable subgoal cluster
     sr_matrix: Array          # (M, M) exact (I - gamma_macro * T_macro)^-1
     transition_matrix: Array  # (M, M) row-normalised T_macro
+
+
+def auto_macro_sr_config(
+    max_clusters: int = 64,
+    *,
+    max_delay: float = 20.0,
+) -> MacroSRConfig:
+    """Analytically derive `MacroSRConfig` from cluster ceiling and temporal horizon `max_delay`.
+
+    - `gamma_macro`: `clip(1 - 1 / max(0.5 * max_delay, 4), 0.75, 0.96)`.
+    - `min_transition_prob`: `clip(2.0 / max_clusters, 0.05, 0.15)` (prevents soft-belief leakage).
+    """
+    m_cap = max(2, int(max_clusters))
+    eff_h = max(4.0, 0.5 * float(max(max_delay, 1.0)))
+    gamma = float(min(0.96, max(0.75, 1.0 - 1.0 / eff_h)))
+    min_tp = float(min(0.15, max(0.05, 2.0 / float(m_cap))))
+    return MacroSRConfig(
+        max_clusters=m_cap,
+        gamma_macro=gamma,
+        min_transition_prob=min_tp,
+    )
 
 
 def init_macro_sr(

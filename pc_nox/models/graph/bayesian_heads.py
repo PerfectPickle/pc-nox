@@ -52,7 +52,7 @@ import equinox as eqx
 import jax
 import jax.numpy as jnp
 import jax.random as jr
-from jax.scipy.special import digamma
+from jax.scipy.special import digamma, gammaln
 from jaxtyping import Array, PRNGKeyArray
 
 _HI = jax.lax.Precision.HIGHEST
@@ -602,6 +602,456 @@ def dirichlet_switch_ig(
 
     idx = 0 if context_idx is None else context_idx
     return _ig_row(state.counts[idx])
+
+
+# --------------------------------------------------------------------------- #
+# Closed-Form Bayesian Model Reduction (BMR) & Model EIG (Active Reasoning)
+# (Friston et al., 2025, Eqs. 7-13; exact Normal-Gamma BMR extension)
+# --------------------------------------------------------------------------- #
+
+class DirichletBMRResult(NamedTuple):
+    """Result of exact closed-form Dirichlet Bayesian Model Reduction (BMR)."""
+    model_probs: Array         # (M,) posterior P(m | o)
+    log_evidence_delta: Array  # (M,) exact log Bayes factor ln[p(o|m) / p(o|full)]
+    occam_log_odds: Array      # () ln[P(m* | o) / (1 - P(m* | o))]
+    entropy: Array             # () Shannon entropy H[P(m | o)] in nats
+    best_model_idx: Array      # () int32 argmax_m P(m | o)
+    bma_counts: Array          # same shape as `counts`: reversible soft-BMA posterior counts
+
+
+class GaussianBMRResult(NamedTuple):
+    """Result of exact closed-form conjugate Normal-Gamma BMR on `BayesianLinearHeadState`."""
+    model_probs: Array         # (M,) posterior P(m | y)
+    log_evidence_delta: Array  # (M,) exact Student-t log Bayes factor ln[p(y|m) / p(y|full)]
+    occam_log_odds: Array      # () ln[P(m* | y) / (1 - P(m* | y))]
+    entropy: Array             # () Shannon entropy H[P(m | y)] in nats
+    best_model_idx: Array      # () int32 argmax_m P(m | y)
+    bma_mean: Array            # (out_dim, feat_dim) reversible soft-BMA weight mean
+
+
+def _log_mvbeta(a: Array, axis: int = -1) -> Array:
+    """Exact multivariate log-Beta function $\\ln \\mathcal{B}(a) = \\sum_i \\ln\\Gamma(a_i) - \\ln\\Gamma(\\sum_i a_i)$."""
+    a_safe = jnp.maximum(a, 1e-6)
+    return jnp.sum(gammaln(a_safe), axis=axis) - gammaln(jnp.sum(a_safe, axis=axis))
+
+
+def dirichlet_bmr_posterior(
+    counts: Array,
+    reduced_priors: Array,
+    *,
+    full_prior: Optional[Array] = None,
+    model_log_priors: Optional[Array] = None,
+) -> DirichletBMRResult:
+    r"""Exact closed-form Dirichlet Bayesian Model Reduction (Friston et al., 2025, Eqs. 7-13).
+
+    Evaluates $M$ candidate structural Dirichlet priors $\{a_m\}_{m=1}^M$ against
+    observed full-model posterior counts $a$ in a single vectorised pass without
+    running parallel inference models:
+
+    $$\Delta \ln p(o \mid m) = \ln\mathcal{B}(a + a_m - \bar{a}) + \ln\mathcal{B}(\bar{a})
+      - \ln\mathcal{B}(a) - \ln\mathcal{B}(a_m)$$
+
+    where $\bar{a}$ defaults to the Bayesian Model Average prior $\mathbb{E}_{P(m)}[a_m]$
+    (Eq. 8). Supports both single-row `(K,)` and multi-context `(..., K)` counts
+    (summing log Bayes factors across leading context axes).
+
+    Instead of Friston et al.'s irreversible hard snap ($a \leftarrow 512\,a_{m^*}$),
+    returns **reversible soft-BMA counts** $a_{\text{BMA}} = \sum_m P(m \mid o)\,
+    \max(a + a_m - \bar{a}, 10^{-6})$ so continual forgetting can still re-open
+    exploration if environment rules shift.
+
+    Args:
+        counts: Full-model posterior Dirichlet counts `(..., K)` (or `DirichletSwitchState.counts`).
+        reduced_priors: Candidate model priors of shape `(M, ..., K)` matching `counts.shape`.
+        full_prior: Optional parent prior $\\bar{a}$ of shape `(..., K)`. Defaults to
+            the prior-weighted average $\\sum_m P(m)\\, a_m$.
+        model_log_priors: Optional `(M,)` log prior over models (defaults to uniform).
+
+    Returns:
+        `DirichletBMRResult` with posterior model probabilities, log Bayes factors,
+        Occam log-odds, entropy, MAP model index, and reversible soft-BMA counts.
+    """
+    a = jnp.asarray(counts, dtype=jnp.float32)
+    a_m = jnp.asarray(reduced_priors, dtype=a.dtype)
+    num_models = a_m.shape[0]
+    if a_m.shape[1:] != a.shape:
+        raise ValueError(f"reduced_priors shape {a_m.shape} must be (M,) + counts.shape {a.shape}")
+
+    if model_log_priors is None:
+        log_pm = jnp.full((num_models,), -math.log(num_models), dtype=a.dtype)
+    else:
+        lp = jnp.asarray(model_log_priors, dtype=a.dtype)
+        log_pm = lp - jax.scipy.special.logsumexp(lp)
+    pm = jnp.exp(log_pm)
+
+    if full_prior is None:
+        bcast = pm.reshape((num_models,) + (1,) * a.ndim)
+        bar_a = jnp.sum(bcast * a_m, axis=0)
+    else:
+        bar_a = jnp.asarray(full_prior, dtype=a.dtype)
+
+    # Reduced posterior counts: a_post_m = max(a + a_m - bar_a, eps)
+    a_post_m = jnp.maximum(a[None, ...] + a_m - bar_a[None, ...], 1e-6)
+
+    # Sum log Bayes factors over any context axes (all axes except model axis 0 and category axis -1)
+    ctx_axes = tuple(range(1, a_post_m.ndim - 1))
+    delta_per_ctx = (
+        _log_mvbeta(a_post_m, axis=-1)
+        + _log_mvbeta(bar_a, axis=-1)[None, ...]
+        - _log_mvbeta(a, axis=-1)[None, ...]
+        - _log_mvbeta(a_m, axis=-1)
+    )
+    log_ev_delta = jnp.sum(delta_per_ctx, axis=ctx_axes) if ctx_axes else delta_per_ctx
+
+    log_post = log_pm + log_ev_delta
+    log_post = log_post - jax.scipy.special.logsumexp(log_post)
+    probs = jnp.exp(log_post)
+
+    best_idx = jnp.argmax(probs).astype(jnp.int32)
+    p_best = jnp.clip(probs[best_idx], 1e-7, 1.0 - 1e-7)
+    occam_log_odds = jnp.log(p_best / (1.0 - p_best))
+    entropy = jnp.maximum(-jnp.sum(probs * jnp.where(probs > 1e-12, log_post, 0.0)), 0.0)
+
+    bcast_post = probs.reshape((num_models,) + (1,) * a.ndim)
+    bma_counts = jnp.sum(bcast_post * a_post_m, axis=0)
+
+    return DirichletBMRResult(
+        model_probs=probs,
+        log_evidence_delta=log_ev_delta,
+        occam_log_odds=occam_log_odds,
+        entropy=entropy,
+        best_model_idx=best_idx,
+        bma_counts=bma_counts,
+    )
+
+
+def dirichlet_model_ig(
+    counts: Array,
+    reduced_priors: Array,
+    *,
+    full_prior: Optional[Array] = None,
+    model_log_priors: Optional[Array] = None,
+    context_idx: Optional[Array] = None,
+    context_weights: Optional[Array] = None,
+    outcome_probs: Optional[Array] = None,
+    use_bma_predictive: bool = True,
+) -> Array:
+    r"""Exact Expected Information Gain over Models (Active Reasoning, Friston et al., 2025, Eqs. 10-11).
+
+    Computes the expected reduction in structural model entropy upon observing one
+    outcome drawn from the predictive distribution at the queried context:
+
+    $$\operatorname{IG}_{\text{model}} = H[Q(m)] - \sum_{k=1}^K q(o = k)\, H[Q(m \mid o = k)] \ge 0$$
+
+    where $Q(m \mid o = k)$ is evaluated instantaneously via exact Dirichlet BMR on
+    the hypothetical updated counts $a + \Delta^{(k)}$.
+
+    Supports:
+      * Single-row counts `(K,)` with `reduced_priors` `(M, K)`.
+      * Multi-context counts `(C, K)` with `reduced_priors` `(M, C, K)` and either
+        discrete `context_idx` or soft `context_weights` `(C,)` specifying which
+        context row(s) would receive the hypothetical observation $\\Delta^{(k)}$.
+
+    Returns:
+        Non-negative scalar Expected Information Gain over models (in nats).
+    """
+    a = jnp.asarray(counts, dtype=jnp.float32)
+    a_m = jnp.asarray(reduced_priors, dtype=a.dtype)
+    base = dirichlet_bmr_posterior(
+        a, a_m, full_prior=full_prior, model_log_priors=model_log_priors,
+    )
+
+    k_dim = a.shape[-1]
+    eye_k = jnp.eye(k_dim, dtype=a.dtype)
+
+    if a.ndim == 1:
+        # Single-row counts (K,)
+        pred_counts = base.bma_counts if use_bma_predictive else a
+        q_o = (
+            pred_counts / jnp.maximum(jnp.sum(pred_counts), 1e-8)
+            if outcome_probs is None
+            else jnp.asarray(outcome_probs, dtype=a.dtype)
+        )
+
+        def _post_ent(e_k: Array) -> Array:
+            res_k = dirichlet_bmr_posterior(
+                a + e_k, a_m, full_prior=full_prior, model_log_priors=model_log_priors,
+            )
+            return res_k.entropy
+
+        cond_ents = jax.vmap(_post_ent)(eye_k)
+        return jnp.maximum(base.entropy - jnp.sum(q_o * cond_ents), 0.0)
+
+    if a.ndim != 2:
+        raise ValueError(f"dirichlet_model_ig supports 1-D (K,) or 2-D (C, K) counts, got shape {a.shape}")
+
+    num_ctx = a.shape[0]
+    if context_weights is not None:
+        cw = jnp.reshape(jnp.asarray(context_weights, dtype=a.dtype), (num_ctx,))
+    else:
+        idx = 0 if context_idx is None else context_idx
+        cw = jax.nn.one_hot(jnp.asarray(idx, dtype=jnp.int32), num_ctx, dtype=a.dtype)
+
+    pred_counts_mat = base.bma_counts if use_bma_predictive else a  # (C, K)
+    row_probs = pred_counts_mat / jnp.maximum(jnp.sum(pred_counts_mat, axis=-1, keepdims=True), 1e-8)
+    q_o = (
+        jnp.sum(cw[:, None] * row_probs, axis=0)
+        if outcome_probs is None
+        else jnp.asarray(outcome_probs, dtype=a.dtype)
+    )
+
+    def _post_ent_ctx(e_k: Array) -> Array:
+        delta = jnp.outer(cw, e_k)  # (C, K)
+        res_k = dirichlet_bmr_posterior(
+            a + delta, a_m, full_prior=full_prior, model_log_priors=model_log_priors,
+        )
+        return res_k.entropy
+
+    cond_ents = jax.vmap(_post_ent_ctx)(eye_k)
+    return jnp.maximum(base.entropy - jnp.sum(q_o * cond_ents), 0.0)
+
+
+def gaussian_bmr_feature_masks(
+    masks: Array,
+    *,
+    active_precision: float = 1.0,
+    inactive_precision: float = 1e4,
+    use_bias: bool = True,
+    bias_precision: Optional[float] = None,
+    dtype=jnp.float32,
+) -> Array:
+    """Build `(M, feat_dim)` diagonal prior-precision hypotheses from `(M, in_dim)` boolean/float masks.
+
+    Excluded features receive high shrinkage precision `inactive_precision` ($\\lambda_{\\text{off}} \\gg \\lambda_0$),
+    effectively clamping their weights near zero for closed-form causal/sparsity hypothesis testing.
+    """
+    m = jnp.asarray(masks, dtype=dtype)
+    if m.ndim != 2:
+        raise ValueError(f"masks must have shape (M, in_dim), got {m.shape}")
+    precs = jnp.where(m > 0.5, float(active_precision), float(inactive_precision))
+    if use_bias:
+        b_prec = float(active_precision if bias_precision is None else bias_precision)
+        bias_col = jnp.full((m.shape[0], 1), b_prec, dtype=dtype)
+        precs = jnp.concatenate([precs, bias_col], axis=1)
+    return precs
+
+
+def _low_rank_diag_logdet(diag_d: Array, u_mat: Array, jitter: float) -> Array:
+    """Exact $\\ln|\\operatorname{diag}(d) + U U^\\top|$ via matrix determinant lemma in $\\mathcal{O}(Dr + r^3)$."""
+    d_safe = jnp.maximum(diag_d, jitter)
+    inv_d_u = (1.0 / d_safe)[:, None] * u_mat
+    r = u_mat.shape[1]
+    cap = jnp.eye(r, dtype=u_mat.dtype) + jnp.matmul(u_mat.T, inv_d_u, precision=_HI)
+    cap = 0.5 * (cap + cap.T)
+    _, logdet_cap = jnp.linalg.slogdet(cap)
+    return jnp.sum(jnp.log(d_safe)) + logdet_cap
+
+
+def _woodbury_solve_exact(diag_d: Array, u_mat: Array, vec: Array, jitter: float) -> Array:
+    """Exact $(\\operatorname{diag}(d) + U U^\\top)^{-1} v$ without perturbing $I_r + U^\\top D^{-1} U \\succeq I_r$."""
+    inv_d = 1.0 / jnp.maximum(diag_d, jitter)
+    inv_d_v = inv_d * vec
+    inv_d_u = inv_d[:, None] * u_mat
+    r = u_mat.shape[1]
+    cap = jnp.eye(r, dtype=u_mat.dtype) + jnp.matmul(u_mat.T, inv_d_u, precision=_HI)
+    cap = 0.5 * (cap + cap.T)
+    rhs = jnp.matmul(u_mat.T, inv_d_v, precision=_HI)
+    solved = jnp.linalg.solve(cap, rhs)
+    return inv_d_v - jnp.matmul(inv_d_u, solved, precision=_HI)
+
+
+def gaussian_bmr_posterior(
+    state: BayesianLinearHeadState,
+    config: BayesianHeadConfig,
+    reduced_prior_precs: Array,
+    *,
+    model_log_priors: Optional[Array] = None,
+) -> GaussianBMRResult:
+    r"""Exact closed-form conjugate Normal–Gamma BMR on `BayesianLinearHeadState`.
+
+    Tests $M$ structural diagonal prior-precision hypotheses $\{\mathbf{P}_m =
+    \operatorname{diag}(\boldsymbol{\lambda}_m)\}_{m=1}^M$ against the full model
+    posterior $(\mathbf{M}, \mathbf{P}, \boldsymbol{\alpha}, \boldsymbol{\beta})$,
+    integrating out BOTH weights $\mathbf{W}$ and unknown noise precisions
+    $\boldsymbol{\sigma}^{-2}$ analytically:
+
+    $$\Delta \ln p(\mathbf{Y} \mid m) = \frac{d_{\text{out}}}{2}\Big(
+      \ln|\mathbf{P}_m| - \ln|\mathbf{P}_0| - \ln|\mathbf{P}_m^{\text{post}}| + \ln|\mathbf{P}|\Big)
+      + \sum_{j=1}^{d_{\text{out}}} \alpha_j \ln\!\left(\frac{\beta_j}{\beta_{m, j}}\right)$$
+
+    where $\mathbf{P}_m^{\text{post}} = \mathbf{P} + \mathbf{P}_m - \mathbf{P}_0$ and
+    $\beta_{m,j} = \beta_j + \tfrac{1}{2}(\mathbf{m}_j^\top \mathbf{P}\mathbf{m}_j -
+    \mathbf{m}_{m,j}^{\text{post}\top} \mathbf{P}_m^{\text{post}} \mathbf{m}_{m,j}^{\text{post}})$.
+
+    Supports all three covariance modes (`"sherman_morrison"`, `"low_rank_diag"`, `"diagonal"`).
+
+    Args:
+        state: Fitted `BayesianLinearHeadState`.
+        config: Matching `BayesianHeadConfig`.
+        reduced_prior_precs: Candidate diagonal prior precisions of shape `(M, feat_dim)`.
+        model_log_priors: Optional `(M,)` log prior over models (defaults to uniform).
+
+    Returns:
+        `GaussianBMRResult` with posterior model probabilities, exact log Bayes factors,
+        Occam log-odds, entropy, MAP index, and soft-BMA weight mean.
+    """
+    out_dim, feat_dim = state.mean.shape
+    dtype = state.mean.dtype
+    lam_m = jnp.asarray(reduced_prior_precs, dtype=dtype)
+    if lam_m.ndim != 2 or lam_m.shape[1] != feat_dim:
+        raise ValueError(f"reduced_prior_precs must have shape (M, {feat_dim}), got {lam_m.shape}")
+    num_models = lam_m.shape[0]
+
+    if model_log_priors is None:
+        log_pm = jnp.full((num_models,), -math.log(num_models), dtype=dtype)
+    else:
+        lp = jnp.asarray(model_log_priors, dtype=dtype)
+        log_pm = lp - jax.scipy.special.logsumexp(lp)
+
+    mode = resolve_bayesian_cov_mode(feat_dim, config.cov_mode, auto_threshold=config.auto_low_rank_threshold)
+    lam0 = _prior_prec_vector(feat_dim, config, dtype)  # (D,)
+    logdet_p0 = jnp.sum(jnp.log(jnp.maximum(lam0, config.jitter)))
+    delta_lam = lam_m - lam0[None, :]                   # (M, D)
+
+    if mode == "diagonal":
+        p_diag = jnp.maximum(state.diag_prec, config.jitter)            # (D,)
+        logdet_p = jnp.sum(jnp.log(p_diag))
+
+        def _eval_diag(lam_i: Array, dlam_i: Array):
+            p_post = jnp.maximum(p_diag + dlam_i, config.jitter)
+            logdet_pm_i = jnp.sum(jnp.log(jnp.maximum(lam_i, config.jitter)))
+            logdet_post = jnp.sum(jnp.log(p_post))
+            # Cancellation-free identity: P_post * (m - m_post) = dlam * m
+            delta_m = (state.mean * dlam_i[None, :]) / p_post[None, :]
+            m_post = state.mean - delta_m
+            # Exact identity: m^T P m - m_post^T P_post m_post == sum(dlam * m * m_post)
+            delta_quad = jnp.sum(dlam_i[None, :] * state.mean * m_post, axis=-1)
+            beta_m = jnp.maximum(state.beta + 0.5 * delta_quad, 1e-12)
+            log_bf = (
+                0.5 * out_dim * (logdet_pm_i - logdet_p0 - logdet_post + logdet_p)
+                + jnp.sum(state.alpha * jnp.log(jnp.maximum(state.beta, 1e-12) / beta_m))
+            )
+            return log_bf, m_post
+
+        log_ev_delta, m_posts = jax.vmap(_eval_diag)(lam_m, delta_lam)
+
+    elif mode == "low_rank_diag":
+        d_full = jnp.maximum(state.diag_prec, config.jitter)
+        U = state.lr_factors                                            # (D, r)
+        logdet_p = _low_rank_diag_logdet(d_full, U, config.jitter)
+
+        def _eval_lr(lam_i: Array, dlam_i: Array):
+            d_post = jnp.maximum(d_full + dlam_i, config.jitter)
+            logdet_pm_i = jnp.sum(jnp.log(jnp.maximum(lam_i, config.jitter)))
+            logdet_post = _low_rank_diag_logdet(d_post, U, config.jitter)
+            rhs = state.mean * dlam_i[None, :]
+            delta_m = jax.vmap(lambda v: _woodbury_solve_exact(d_post, U, v, config.jitter))(rhs)
+            m_post = state.mean - delta_m
+            delta_quad = jnp.sum(dlam_i[None, :] * state.mean * m_post, axis=-1)
+            beta_m = jnp.maximum(state.beta + 0.5 * delta_quad, 1e-12)
+            log_bf = (
+                0.5 * out_dim * (logdet_pm_i - logdet_p0 - logdet_post + logdet_p)
+                + jnp.sum(state.alpha * jnp.log(jnp.maximum(state.beta, 1e-12) / beta_m))
+            )
+            return log_bf, m_post
+
+        log_ev_delta, m_posts = jax.vmap(_eval_lr)(lam_m, delta_lam)
+
+    else:  # "sherman_morrison"
+        eye_d = jnp.eye(feat_dim, dtype=dtype)
+        if config.forgetting < 1.0 or config.adaptive_forgetting:
+            P = 0.5 * (state.prec_mat + state.prec_mat.T)
+        else:
+            cov_sym = 0.5 * (state.cov + state.cov.T) + config.jitter * eye_d
+            P = jnp.linalg.solve(cov_sym, eye_d)
+            P = 0.5 * (P + P.T)
+        P_reg = P + config.jitter * eye_d
+        _, logdet_p = jnp.linalg.slogdet(P_reg)
+
+        def _eval_sm(lam_i: Array, dlam_i: Array):
+            P_post = P_reg + jnp.diag(dlam_i)
+            P_post = 0.5 * (P_post + P_post.T)
+            logdet_pm_i = jnp.sum(jnp.log(jnp.maximum(lam_i, config.jitter)))
+            _, logdet_post = jnp.linalg.slogdet(P_post)
+            # Cancellation-free identity: P_post @ (m - m_post).T = (dlam * m).T
+            rhs = state.mean * dlam_i[None, :]
+            delta_m = jnp.linalg.solve(P_post, rhs.T).T                 # (out_dim, D)
+            m_post = state.mean - delta_m
+            delta_quad = jnp.sum(dlam_i[None, :] * state.mean * m_post, axis=-1)
+            beta_m = jnp.maximum(state.beta + 0.5 * delta_quad, 1e-12)
+            log_bf = (
+                0.5 * out_dim * (logdet_pm_i - logdet_p0 - logdet_post + logdet_p)
+                + jnp.sum(state.alpha * jnp.log(jnp.maximum(state.beta, 1e-12) / beta_m))
+            )
+            return log_bf, m_post
+
+        log_ev_delta, m_posts = jax.vmap(_eval_sm)(lam_m, delta_lam)
+
+    log_post = log_pm + log_ev_delta
+    log_post = log_post - jax.scipy.special.logsumexp(log_post)
+    probs = jnp.exp(log_post)
+
+    best_idx = jnp.argmax(probs).astype(jnp.int32)
+    p_best = jnp.clip(probs[best_idx], 1e-7, 1.0 - 1e-7)
+    occam_log_odds = jnp.log(p_best / (1.0 - p_best))
+    entropy = jnp.maximum(-jnp.sum(probs * jnp.where(probs > 1e-12, log_post, 0.0)), 0.0)
+    bma_mean = jnp.sum(probs[:, None, None] * m_posts, axis=0)
+
+    return GaussianBMRResult(
+        model_probs=probs,
+        log_evidence_delta=log_ev_delta,
+        occam_log_odds=occam_log_odds,
+        entropy=entropy,
+        best_model_idx=best_idx,
+        bma_mean=bma_mean,
+    )
+
+
+# 5-point Gauss-Hermite nodes & weights for N(0, 1) expectation (zero-variance deterministic EIG)
+_GH5_NODES = (-2.8569700138728056, -1.3556261799742659, 0.0, 1.3556261799742659, 2.8569700138728056)
+_GH5_WEIGHTS = (0.011257411327720689, 0.22207592200561264, 0.5333333333333333, 0.22207592200561264, 0.011257411327720689)
+
+
+def gaussian_model_ig(
+    state: BayesianLinearHeadState,
+    config: BayesianHeadConfig,
+    x: Array,
+    reduced_prior_precs: Array,
+    *,
+    model_log_priors: Optional[Array] = None,
+) -> Array:
+    r"""Expected Information Gain over continuous structural hypotheses at query `x`.
+
+    Uses deterministic 5-point Gauss–Hermite quadrature over the predictive outcome
+    distribution $y \sim \mathcal{N}(\hat{\mu}(x), \hat{\sigma}^2_{\text{tot}}(x))$
+    (summed across outputs when $d_{\text{out}} > 1$ via diagonal quadrature) to
+    compute:
+
+    $$\operatorname{IG}_{\text{model}}(x) = H[Q(m)] - \mathbb{E}_{q(y \mid x)}\!\big[H[Q(m \mid x, y)]\big] \ge 0$$
+
+    with zero Monte Carlo variance and full `jax.jit` / `jax.vmap` compatibility.
+    """
+    base = gaussian_bmr_posterior(
+        state, config, reduced_prior_precs, model_log_priors=model_log_priors,
+    )
+    pred = predict_bayesian_linear_head(state, x, config)
+    std_tot = jnp.sqrt(jnp.maximum(pred.total_var, 1e-8))
+
+    nodes = jnp.asarray(_GH5_NODES, dtype=state.mean.dtype)
+    weights = jnp.asarray(_GH5_WEIGHTS, dtype=state.mean.dtype)
+
+    # Evaluate along predictive mean +/- node * std_tot (exact for 1-D; fast correlated slice for multi-D)
+    y_pts = pred.mean[None, :] + nodes[:, None] * std_tot[None, :]  # (5, out_dim)
+
+    def _cond_ent(y_hyp: Array) -> Array:
+        st_hyp = update_bayesian_linear_head(state, x, y_hyp, config)
+        res_hyp = gaussian_bmr_posterior(
+            st_hyp, config, reduced_prior_precs, model_log_priors=model_log_priors,
+        )
+        return res_hyp.entropy
+
+    cond_ents = jax.vmap(_cond_ent)(y_pts)
+    return jnp.maximum(base.entropy - jnp.sum(weights * cond_ents), 0.0)
 
 
 # --------------------------------------------------------------------------- #

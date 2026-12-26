@@ -51,8 +51,12 @@ from .bayesian_heads import (
     BayesianLinearHeadState,
     DirichletSwitchState,
     apply_sampled_bayesian_weights,
+    dirichlet_bmr_posterior,
+    dirichlet_model_ig,
     dirichlet_switch_ig,
     extract_graph_features,
+    gaussian_bmr_posterior,
+    gaussian_model_ig,
     predict_bayesian_linear_head,
     sample_bayesian_linear_head_weights,
 )
@@ -90,6 +94,7 @@ class EFEBreakdown(NamedTuple):
     state_ig: Array
     param_ig: Array
     per_step: Dict[str, Array]
+    model_ig: Optional[Array] = None
 
 
 class CEMPlanResult(NamedTuple):
@@ -507,11 +512,17 @@ def compute_efe(
     preference_precision: Union[float, Mapping[str, Union[float, Array]]] = 1.0,
     obs_nodes: Optional[Sequence[str]] = None,
     dirichlet_head: Optional[Tuple[DirichletSwitchState, Optional[Array]]] = None,
+    dirichlet_bmr: Optional[Tuple[Array, Array, Optional[Array], Optional[Array]]] = None,
+    gaussian_bmr: Optional[
+        Mapping[str, Tuple[BayesianLinearHeadState, BayesianHeadConfig, Sequence[str], Array]]
+    ] = None,
     discount: float = 0.99,
     w_pragmatic: float = 1.0,
     w_ambiguity: float = 0.0,
     w_state_ig: float = 1.0,
     w_param_ig: float = 1.0,
+    w_model_ig: float = 0.0,
+    entropy_coupled_model_ig: bool = False,
 ) -> EFEBreakdown:
     r"""Compute Active Inference Expected Free Energy $G(\pi)$ from a `ParticleRollout`.
 
@@ -567,6 +578,44 @@ def compute_efe(
         )
         param_ig_steps = param_ig_steps + d_ig
 
+    # 2b. Model Information Gain (Active Reasoning via exact closed-form BMR)
+    model_ig_steps = jnp.zeros((horizon,), dtype=any_arr.dtype)
+    if dirichlet_bmr is not None:
+        d_counts, d_reduced_priors, d_full_prior, d_ctx_w = dirichlet_bmr
+        if d_ctx_w is not None and jnp.asarray(d_ctx_w).ndim == 2:
+            # Per-step soft context weights (H, C)
+            d_mig = jax.vmap(
+                lambda cw: dirichlet_model_ig(
+                    d_counts, d_reduced_priors, full_prior=d_full_prior, context_weights=cw,
+                )
+            )(d_ctx_w)
+        else:
+            d_mig = dirichlet_model_ig(
+                d_counts, d_reduced_priors, full_prior=d_full_prior, context_weights=d_ctx_w,
+            )
+        if entropy_coupled_model_ig:
+            bmr_cur = dirichlet_bmr_posterior(d_counts, d_reduced_priors, full_prior=d_full_prior)
+            max_ent = max(math.log(max(int(jnp.asarray(d_reduced_priors).shape[0]), 2)), 1e-6)
+            d_mig = d_mig * jnp.clip(bmr_cur.entropy / max_ent, 0.0, 1.0)
+        model_ig_steps = model_ig_steps + d_mig
+
+    if gaussian_bmr is not None:
+        for h_state, h_cfg, feat_nodes, red_precs in gaussian_bmr.values():
+            # Evaluate EIG over models across (K, H) imagined trajectory states
+            def _mig_at_t(t_idx):
+                def _mig_one_k(k_idx):
+                    st_kt = {n: rollout.states[n][k_idx, t_idx] for n in feat_nodes}
+                    feat = extract_graph_features(st_kt, feat_nodes)
+                    return gaussian_model_ig(h_state, h_cfg, feat, red_precs)
+                n_k = any_arr.shape[0]
+                return jnp.mean(jax.vmap(_mig_one_k)(jnp.arange(n_k)))
+            g_mig = jax.vmap(_mig_at_t)(jnp.arange(horizon))
+            if entropy_coupled_model_ig:
+                gbmr_cur = gaussian_bmr_posterior(h_state, h_cfg, red_precs)
+                max_ent = max(math.log(max(int(jnp.asarray(red_precs).shape[0]), 2)), 1e-6)
+                g_mig = g_mig * jnp.clip(gbmr_cur.entropy / max_ent, 0.0, 1.0)
+            model_ig_steps = model_ig_steps + g_mig
+
     # 3. Pragmatic Risk across horizon
     if preference_fn is not None:
         def _risk_at_t(t_idx):
@@ -598,6 +647,7 @@ def compute_efe(
         + w_ambiguity * ambig_steps
         - w_state_ig * state_ig_steps
         - w_param_ig * param_ig_steps
+        - w_model_ig * model_ig_steps
     )
     return EFEBreakdown(
         total=jnp.sum(discounts * step_total),
@@ -611,7 +661,9 @@ def compute_efe(
             "expected_ambiguity": ambig_steps,
             "state_ig": state_ig_steps,
             "param_ig": param_ig_steps,
+            "model_ig": model_ig_steps,
         },
+        model_ig=jnp.sum(discounts * model_ig_steps),
     )
 
 

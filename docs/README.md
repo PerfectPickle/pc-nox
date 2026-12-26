@@ -26,3 +26,5 @@
   - [Decoupled Bayesian Epistemic Heads (Pillar 2)](experimental_fusions/bayesian_epistemic_heads.md)
   - [Post-Settle Laplace State Uncertainty & Multi-Particle EFE Rollouts (Pillar 3)](experimental_fusions/laplace_and_efe_rollouts.md)
   - [Explicit Multi-Horizon Prediction, Discrete Action / EFE Control & 3-Tier Memory Calibration](experimental_fusions/action_and_multihorizon.md)
+  - [Orthogonal Nonparametric Discrete AIF, Active Reasoning (BMR), DP-PAM Memory & Object Slots](experimental_fusions/discrete_aif_and_dp_pam.md)
+  - [v0.4 Fusions: Settling Sparsity, Cognitive Control, Tier-2.5 Product-Key Memory, Hybrid rSLDS & Allocentric Object Identity](experimental_fusions/settling_cognitive_control_and_tier25_fusions.md)

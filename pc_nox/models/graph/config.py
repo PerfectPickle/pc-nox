@@ -162,6 +162,11 @@ class NodeSpec:
     precision_max: Optional[float] = None       # upper bound on relative precision; None = inherit
     precision_hidden: Optional[int] = None      # optional MLP hidden width for PrecisionHead; None = inherit
     precision_stop_grad_to_source: Optional[bool] = None  # block precision VFE gradients into precision_parents; None = inherit
+    prox_l1: Optional[float] = None             # exact proximal L1 soft-thresholding step tau >= 0; None = inherit
+    channel_kwta_ratio: Optional[float] = None  # filter-level k-WTA active channel ratio in (0, 1] for 3-D conv nodes
+    alm_alpha: Optional[float] = None           # Augmented Lagrangian (PC-ALM) dual ascent rate >= 0; None = inherit
+    alm_decay: Optional[float] = None           # PC-ALM dual damping in [0, 1) (0 = exact KKT, >0 = Bayesian compromise)
+    lookahead_kappa: Optional[float] = None     # Latent Equilibrium prospective lookahead gain >= 0; None = inherit
 
     def __post_init__(self):
         # --- coerce JSON-round-tripped / convenient forms to canonical ones so the spec stays hashable
@@ -283,6 +288,17 @@ class NodeSpec:
             isinstance(self.precision_hidden, bool) or not isinstance(self.precision_hidden, int) or self.precision_hidden <= 0
         ):
             errs.append(f"precision_hidden must be None or a positive int, got {self.precision_hidden!r}")
+        for f in ("prox_l1", "alm_alpha", "lookahead_kappa"):
+            v = getattr(self, f)
+            if v is not None and (not math.isfinite(v) or v < 0.0):
+                errs.append(f"{f} must be finite and >= 0, got {v!r}")
+        if self.alm_decay is not None and (not math.isfinite(self.alm_decay) or not (0.0 <= self.alm_decay < 1.0)):
+            errs.append(f"alm_decay must be finite and in [0, 1), got {self.alm_decay!r}")
+        if self.channel_kwta_ratio is not None:
+            if not math.isfinite(self.channel_kwta_ratio) or not (0.0 < self.channel_kwta_ratio <= 1.0):
+                errs.append(f"channel_kwta_ratio must be in (0, 1], got {self.channel_kwta_ratio!r}")
+            elif len(self.shape) != 3:
+                errs.append(f"channel_kwta_ratio requires a 3-D (C, H, W) spatial shape, got {self.shape}")
         if errs:
             raise ValueError(f"invalid NodeSpec {self.name!r}:\n  - " + "\n  - ".join(errs))
 
@@ -433,6 +449,11 @@ class GraphModelConfig:
     precision_init: float = 1.0
     precision_hidden: Optional[int] = None
     precision_stop_grad_to_source: bool = False
+    prox_l1: float = 0.0
+    channel_kwta_ratio: Optional[float] = None
+    alm_alpha: float = 0.0
+    alm_decay: float = 0.1
+    lookahead_kappa: float = 0.0
 
     def __post_init__(self):
         specs = tuple(s if isinstance(s, NodeSpec) else NodeSpec(**s) for s in self.node_specs)
@@ -467,9 +488,16 @@ class GraphModelConfig:
             isinstance(self.precision_hidden, bool) or not isinstance(self.precision_hidden, int) or self.precision_hidden <= 0
         ):
             errs.append(f"precision_hidden must be None or a positive int, got {self.precision_hidden!r}")
-        for field in ("weight_decay", "orthogonal_penalty", "activity_decay", "td_precision", "bu_precision"):
-            if getattr(self, field) < 0:
-                errs.append(f"{field} must be >= 0, got {getattr(self, field)}")
+        for field in ("weight_decay", "orthogonal_penalty", "activity_decay", "td_precision", "bu_precision", "prox_l1", "alm_alpha", "lookahead_kappa"):
+            val = getattr(self, field)
+            if not math.isfinite(val) or val < 0:
+                errs.append(f"{field} must be >= 0 and finite, got {val}")
+        if not math.isfinite(self.alm_decay) or not (0.0 <= self.alm_decay < 1.0):
+            errs.append(f"alm_decay must be finite and in [0, 1), got {self.alm_decay!r}")
+        if self.channel_kwta_ratio is not None and (
+            not math.isfinite(self.channel_kwta_ratio) or not (0.0 < self.channel_kwta_ratio <= 1.0)
+        ):
+            errs.append(f"channel_kwta_ratio must be None or in (0, 1], got {self.channel_kwta_ratio!r}")
         for field in ("spectral_clip_rec", "spectral_clip_ff", "spectral_clip_skip"):
             val = getattr(self, field)
             if not (math.isfinite(val) and val > 0.0):

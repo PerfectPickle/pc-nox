@@ -533,6 +533,128 @@ class GraphModel(eqx.Module, ModelBase):
             if path in precs.get(name, {})
         }
 
+    def _has_lookahead(self) -> bool:
+        return any(self.config.get(s, "lookahead_kappa") > 0.0 for s in self.config.node_specs if not s.clamped or s.release)
+
+    def _has_prox_or_kwta(self) -> bool:
+        for s in self.config.node_specs:
+            if s.clamped and not s.release:
+                continue
+            if self.config.get(s, "prox_l1") > 0.0:
+                return True
+            kwta = self.config.get(s, "channel_kwta_ratio")
+            if kwta is not None and kwta < 1.0 and len(s.shape) == 3:
+                return True
+        return False
+
+    def _has_alm(self) -> bool:
+        return any(
+            self.config.get(s, "alm_alpha") > 0.0
+            for s in self.config.node_specs
+            if not s.clamped or s.release
+        )
+
+    def prospective_states(self, states_prev: States, states_curr: States) -> States:
+        r"""Apply Latent Equilibrium prospective lookahead
+        $\breve{z}_v = z_v + \kappa_v (z_v - z_{v, \text{prev}})$ to nodes with
+        `lookahead_kappa > 0` (Haider et al., 2021; Senn et al., 2024 App. 4).
+
+        No-op (returns `states_curr` unchanged) when every node has
+        `lookahead_kappa == 0`.
+        """
+        if not self._has_lookahead():
+            return states_curr
+        out: States = {}
+        for name, z in states_curr.items():
+            kappa = float(self.config.get(self.config.spec(name), "lookahead_kappa"))
+            if kappa > 0.0 and name in states_prev:
+                out[name] = (1.0 + kappa) * z - kappa * states_prev[name]
+            else:
+                out[name] = z
+        return out
+
+    def _apply_prox_and_kwta(self, states_curr: States) -> States:
+        """Apply exact proximal L1 soft-thresholding (`prox_l1`) and/or
+        filter-level channel k-WTA (`channel_kwta_ratio`) to inferred states.
+
+        Unlike subgradient `activity_reg(kind='l1')`, proximal soft-thresholding
+        produces exact zeros (`z == 0.0`), yielding true zero-gradient soft
+        parameter isolation (Safa, 2024; Sarfraz et al., 2023).
+        """
+        if not self._has_prox_or_kwta():
+            return states_curr
+        out: States = {}
+        for name, z in states_curr.items():
+            spec = self.config.spec(name)
+            tau = float(self.config.get(spec, "prox_l1"))
+            if tau > 0.0:
+                z = jnp.sign(z) * jnp.maximum(jnp.asarray(0.0, dtype=z.dtype), jnp.abs(z) - tau)
+            kwta = self.config.get(spec, "channel_kwta_ratio")
+            if kwta is not None and kwta < 1.0 and z.ndim == 3:
+                c = z.shape[0]
+                k = max(1, min(c, int(math.floor(float(kwta) * c))))
+                if k < c:
+                    scores = jnp.sum(jnp.abs(z), axis=(1, 2))
+                    top_vals, _ = jax.lax.top_k(scores, k)
+                    thresh = top_vals[-1]
+                    mask = (scores >= thresh).astype(z.dtype)[:, None, None]
+                    z = z * mask
+            out[name] = z
+        return out
+
+    def zero_alm_duals(self, states_example: Optional[States] = None) -> States:
+        """Build zero-initialised Augmented Lagrangian dual multipliers $\\lambda_v$
+        for every inferred node with `alm_alpha > 0`."""
+        keys = states_example.keys() if states_example is not None else [s.name for s in self.config.unclamped]
+        return {
+            name: jnp.zeros(self.config.spec(name).shape, dtype=jnp.float32)
+            for name in keys
+            if self.config.get(self.config.spec(name), "alm_alpha") > 0.0
+        }
+
+    def stratified_energies(
+        self,
+        states_prev: States,
+        states_curr: States,
+        observation: Optional[Mapping[str, Array]],
+        control_input: Optional[Array] = None,
+        modulator_gates: Optional[Mapping[str, Array]] = None,
+        attention_gains: Optional[AttentionGains] = None,
+    ) -> Tuple[Array, Array, Array, Dict[str, Array]]:
+        r"""Compute layer-stratified mean prediction-error energies `(e_low, e_mid, e_high, per_node)`
+        (Li, Tang & Bogacz, 2025).
+
+        Separates sensory/instance novelty (`e_low`: clamped observed nodes)
+        from intermediate (`e_mid`) and top-level semantic/regime novelty
+        (`e_high`: level-0 root/control nodes). Each node's pure prediction-error
+        energy (excluding weight/activity regularisation) is normalised by its
+        state dimensionality so scales remain comparable across heterogeneous widths.
+        """
+        node_es = self._node_energies(
+            states_prev, states_curr, observation, control_input,
+            modulator_gates=modulator_gates, attention_gains=attention_gains,
+        )
+        obs_map = observation or {}
+        per_node: Dict[str, Array] = {}
+        low_vals: List[Array] = []
+        mid_vals: List[Array] = []
+        high_vals: List[Array] = []
+        for spec, ne in zip(self.config.node_specs, node_es):
+            mean_e = ne / float(max(prod(spec.shape), 1))
+            per_node[spec.name] = mean_e
+            if spec.clamped:
+                if spec.name in obs_map:
+                    low_vals.append(mean_e)
+            elif spec.level == 0:
+                high_vals.append(mean_e)
+            else:
+                mid_vals.append(mean_e)
+        zero = jnp.asarray(0.0, dtype=jnp.float32)
+        e_low = sum(low_vals) / float(len(low_vals)) if low_vals else zero
+        e_mid = sum(mid_vals) / float(len(mid_vals)) if mid_vals else zero
+        e_high = sum(high_vals) / float(len(high_vals)) if high_vals else zero
+        return e_low, e_mid, e_high, per_node
+
     def _node_energies(
         self,
         states_prev: States,
@@ -544,13 +666,15 @@ class GraphModel(eqx.Module, ModelBase):
         modulator_gates: Optional[Mapping[str, Array]] = None,
         external_priors: Optional[Mapping[str, Tuple[Array, Array]]] = None,
         attention_gains: Optional[AttentionGains] = None,
+        alm_duals: Optional[Mapping[str, Array]] = None,
     ) -> List[Array]:
         """Each node's precision-weighted energy, in canonical order. This
         is the ONE place energy strategies are called. `frozen` is the
         per-settle context from `frozen_context`; it is passed to each node's
         strategy (and required by those that declare an `init_frozen` hook)."""
-        predictions, _ = self.predict(states_prev, states_curr, control_input, obs, modulator_gates=modulator_gates)
-        curr = {**states_curr, **(obs or {})}
+        eff_states = self.prospective_states(states_prev, states_curr)
+        predictions, _ = self.predict(states_prev, eff_states, control_input, obs, modulator_gates=modulator_gates)
+        curr = {**eff_states, **(obs or {})}
         energies = []
 
         # --- Highway Error Propagation: output errors of the observed SOURCE nodes ---
@@ -613,9 +737,14 @@ class GraphModel(eqx.Module, ModelBase):
                 node_e = node_e + self.config.highway_alpha * hw
 
             # Optional external episodic / memory prior: 0.5 * precision * ||z - target||^2
-            if external_priors is not None and spec.name in external_priors and spec.name in states_curr:
+            if external_priors is not None and spec.name in external_priors and spec.name in eff_states:
                 prior_target, prior_prec = external_priors[spec.name]
-                node_e = node_e + 0.5 * prior_prec * jnp.sum((states_curr[spec.name] - prior_target) ** 2)
+                node_e = node_e + 0.5 * prior_prec * jnp.sum((eff_states[spec.name] - prior_target) ** 2)
+
+            # Optional Augmented Lagrangian (PC-ALM) linear dual term: <sg(lambda_v), z_v - mu_v^td>
+            if alm_duals is not None and spec.name in alm_duals and "td" in predictions[spec.name].predictions:
+                lam_v = jax.lax.stop_gradient(alm_duals[spec.name])
+                node_e = node_e + jnp.vdot(lam_v, curr[spec.name] - predictions[spec.name].predictions["td"])
 
             energies.append(node_e)
         return energies
@@ -789,6 +918,7 @@ class GraphModel(eqx.Module, ModelBase):
         modulator_gates: Optional[Mapping[str, Array]] = None,
         external_priors: Optional[Mapping[str, Tuple[Array, Array]]] = None,
         attention_gains: Optional[AttentionGains] = None,
+        alm_duals: Optional[Mapping[str, Array]] = None,
     ) -> Array:
         """Total free energy: every node's precision-weighted energy, plus
         weight and activity regularisation.
@@ -810,7 +940,7 @@ class GraphModel(eqx.Module, ModelBase):
         node_energies = jnp.stack(self._node_energies(
             states_prev, states_curr, observation, control_input, frozen, highway_matrices,
             modulator_gates=modulator_gates, external_priors=external_priors,
-            attention_gains=attention_gains,
+            attention_gains=attention_gains, alm_duals=alm_duals,
         ))
         activity = self._activity_reg_by_node(states_curr)
         if return_layerwise:
@@ -826,6 +956,7 @@ class GraphModel(eqx.Module, ModelBase):
     def _energy_closures(
         self, states_prev, observation, control_input, frozen=None,
         modulator_gates=None, external_priors=None, attention_gains=None,
+        alm_duals=None,
     ):
         """(energy(s), layerwise_energy(s)) closed over one trajectory, with
         the weight regularisation computed once and frozen, and the per-settle
@@ -833,14 +964,14 @@ class GraphModel(eqx.Module, ModelBase):
         states move."""
         weight_reg_total = jnp.sum(self._weight_reg_by_node())
         highway_matrices = self._highway_matrices()
-        energy = lambda s: self.energy_fn(
+        energy = lambda s, lam=alm_duals: self.energy_fn(
             states_prev, s, observation, control_input, weight_reg_total=weight_reg_total,
             frozen=frozen, highway_matrices=highway_matrices, modulator_gates=modulator_gates,
-            external_priors=external_priors, attention_gains=attention_gains)
-        layerwise = lambda s: self.energy_fn(
+            external_priors=external_priors, attention_gains=attention_gains, alm_duals=lam)
+        layerwise = lambda s, lam=alm_duals: self.energy_fn(
             states_prev, s, observation, control_input, return_layerwise=True,
             frozen=frozen, highway_matrices=highway_matrices, modulator_gates=modulator_gates,
-            external_priors=external_priors, attention_gains=attention_gains)
+            external_priors=external_priors, attention_gains=attention_gains, alm_duals=lam)
         return energy, layerwise
 
     def make_activity_step(
@@ -867,6 +998,7 @@ class GraphModel(eqx.Module, ModelBase):
             grads = jax.grad(energy)(states_curr)
             updates, opt_state = activity_optim.update(grads, opt_state, states_curr)
             states_curr = optax.apply_updates(states_curr, updates)
+            states_curr = self._apply_prox_and_kwta(states_curr)
             return (states_curr, opt_state), states_curr
 
         return activity_step
@@ -920,34 +1052,90 @@ class GraphModel(eqx.Module, ModelBase):
         modulator_gates: Optional[Mapping[str, Array]] = None,
         external_priors: Optional[Mapping[str, Tuple[Array, Array]]] = None,
         attention_gains: Optional[AttentionGains] = None,
+        alm_duals_init: Optional[States] = None,
+        return_alm_duals: bool = False,
     ):
         """Feedforward init, then `n_steps` of optax-driven relaxation as one
         `jax.lax.scan`. With `return_layerwise`, also returns the
         `(n_steps, n_nodes)` layerwise energy trace.
 
-        If any node's energy needs a frozen context (Meta-PCN), it is built
-        here ONCE from the initialisation states (the linearisation point
-        $z^{(0)}$) and held constant for all `n_steps`. `states_init` lets a
-        caller that already ran the init sweep pass it in to avoid repeating it."""
+        When any node enables `alm_alpha > 0` (Augmented Lagrangian Predictive
+        Coding, Seely & Gould 2026), interleaves primal state descent with
+        (optionally damped) dual ascent $\\lambda_v \\leftarrow (1-\\gamma_\\lambda)\\lambda_v
+        + \\alpha_v r_v$ across steps `0..n_steps-2` followed by a final primal
+        step. Pass `return_alm_duals=True` to receive settled duals for exact
+        KKT `param_grad(..., alm_duals=duals)` or temporal warm-starting."""
         self._warn_missing_adaptive_gates(observation, modulator_gates, stacklevel=3)
         states_curr0 = states_init if states_init is not None else self.init_activities(
             states_prev, control_input, observation, init_direction, modulator_gates=modulator_gates)
         frozen = self.frozen_context(states_prev, states_curr0, observation, control_input)
         opt_state0 = activity_optim.init(states_curr0)
-        step = self.make_activity_step(
-            activity_optim, states_prev, observation, control_input, frozen,
-            modulator_gates=modulator_gates, external_priors=external_priors,
-            attention_gains=attention_gains,
-        )
-        (states_curr, _), states_hist = jax.lax.scan(step, (states_curr0, opt_state0), xs=None, length=n_steps)
-        if not return_layerwise:
+
+        use_alm = self._has_alm() or (alm_duals_init is not None)
+        if not use_alm:
+            step = self.make_activity_step(
+                activity_optim, states_prev, observation, control_input, frozen,
+                modulator_gates=modulator_gates, external_priors=external_priors,
+                attention_gains=attention_gains,
+            )
+            (states_curr, _), states_hist = jax.lax.scan(step, (states_curr0, opt_state0), xs=None, length=n_steps)
+            alm_duals_final: States = {}
+        else:
+            duals0 = alm_duals_init if alm_duals_init is not None else self.zero_alm_duals(states_curr0)
+            energy_lam, _ = self._energy_closures(
+                states_prev, observation, control_input, frozen,
+                modulator_gates=modulator_gates, external_priors=external_priors,
+                attention_gains=attention_gains,
+            )
+            alm_alphas = {
+                name: float(self.config.get(self.config.spec(name), "alm_alpha"))
+                for name in duals0
+            }
+            alm_decays = {
+                name: float(self.config.get(self.config.spec(name), "alm_decay"))
+                for name in duals0
+            }
+
+            def alm_step(carry, step_idx):
+                states_curr, opt_state, duals = carry
+                grads = jax.grad(lambda s: energy_lam(s, duals))(states_curr)
+                updates, opt_state = activity_optim.update(grads, opt_state, states_curr)
+                states_curr = optax.apply_updates(states_curr, updates)
+                states_curr = self._apply_prox_and_kwta(states_curr)
+
+                eff_s = self.prospective_states(states_prev, states_curr)
+                preds, _ = self.predict(
+                    states_prev, eff_s, control_input, observation, modulator_gates=modulator_gates,
+                )
+                do_dual = step_idx < (n_steps - 1)
+                new_duals = {}
+                for name, lam in duals.items():
+                    if "td" in preds[name].predictions and alm_alphas[name] > 0.0:
+                        resid = eff_s[name] - preds[name].predictions["td"]
+                        cand = (1.0 - alm_decays[name]) * lam + alm_alphas[name] * resid
+                        new_duals[name] = jnp.where(do_dual, cand, lam)
+                    else:
+                        new_duals[name] = lam
+                return (states_curr, opt_state, new_duals), states_curr
+
+            (states_curr, _, alm_duals_final), states_hist = jax.lax.scan(
+                alm_step, (states_curr0, opt_state0, duals0), xs=jnp.arange(n_steps),
+            )
+
+        if not return_layerwise and not return_alm_duals:
             return states_curr
-        _, layerwise = self._energy_closures(
-            states_prev, observation, control_input, frozen,
-            modulator_gates=modulator_gates, external_priors=external_priors,
-            attention_gains=attention_gains,
-        )
-        return states_curr, jax.vmap(layerwise)(states_hist)
+        if return_layerwise:
+            _, layerwise = self._energy_closures(
+                states_prev, observation, control_input, frozen,
+                modulator_gates=modulator_gates, external_priors=external_priors,
+                attention_gains=attention_gains,
+                alm_duals=(alm_duals_final if use_alm else None),
+            )
+            lw = jax.vmap(layerwise)(states_hist)
+            if return_alm_duals:
+                return states_curr, lw, alm_duals_final
+            return states_curr, lw
+        return states_curr, alm_duals_final
 
     def make_vector_field(
         self,
@@ -1050,6 +1238,7 @@ class GraphModel(eqx.Module, ModelBase):
         states_init: Optional[States] = None,
         modulator_gates: Optional[Mapping[str, Array]] = None,
         attention_gains: Optional[AttentionGains] = None,
+        alm_duals: Optional[Mapping[str, Array]] = None,
     ) -> PyTree:
         """dE/d(weights) at the settled states. `eqx.filter_grad` ignores
         the static, non-array node metadata.
@@ -1068,6 +1257,7 @@ class GraphModel(eqx.Module, ModelBase):
             return m.energy_fn(
                 states_prev, states_curr, observation, control_input,
                 frozen=frozen, modulator_gates=modulator_gates, attention_gains=attention_gains,
+                alm_duals=alm_duals,
             )
         return eqx.filter_grad(energy_of_weights)(self)
 
@@ -1259,6 +1449,7 @@ class GraphModel(eqx.Module, ModelBase):
         control_input: Optional[Array] = None,
         modulator_gates: Optional[Mapping[str, Array]] = None,
         attention_gains: Optional[AttentionGains] = None,
+        alm_duals: Optional[Mapping[str, Array]] = None,
     ) -> PyTree:
         r"""Weight gradient using eligibility traces for every leaky (`supports_trace`)
         node's top-down parameters, in the same descent sign convention as `param_grad`.
@@ -1300,13 +1491,15 @@ class GraphModel(eqx.Module, ModelBase):
                 weight_reg_total=jnp.asarray(0.0),
                 modulator_gates=modulator_gates,
                 attention_gains=attention_gains,
+                alm_duals=alm_duals,
             )
         )(self)
 
+        eff_states = self.prospective_states(states_prev, states_curr)
         predictions, _ = self.predict(
-            states_prev, states_curr, control_input, observation, modulator_gates=modulator_gates
+            states_prev, eff_states, control_input, observation, modulator_gates=modulator_gates
         )
-        curr = {**states_curr, **(observation or {})}
+        curr = {**eff_states, **(observation or {})}
 
         where_fns = []
         replacements = []
@@ -1321,7 +1514,9 @@ class GraphModel(eqx.Module, ModelBase):
             )
             td_prec = path_w["td"].effective
             pred_td = predictions[spec.name].predictions["td"]
-            eps = td_prec * (states_curr[spec.name] - pred_td)
+            eps = td_prec * (eff_states[spec.name] - pred_td)
+            if alm_duals is not None and spec.name in alm_duals:
+                eps = eps + jax.lax.stop_gradient(alm_duals[spec.name])
 
             if accumulate:
                 grad_factor = eps

@@ -834,6 +834,258 @@ def bank_state_value(
 
 
 # --------------------------------------------------------------------------- #
+# 4b. Conjugate-RLS Multi-Scale Successor Features (Zero-Shot Goal Replanning)
+#     (Inspired by Rangarajan & Rao 2026 + Barreto SF + Pillar-2 Param IG)
+# --------------------------------------------------------------------------- #
+
+class SuccessorFeatureBank(eqx.Module):
+    r"""Multi-scale Conjugate Normal–Gamma Successor Feature (SF) bank `(A, M, sf_dim)`.
+
+    Unlike `BayesianActionHorizonBank` (which predicts task-specific future rewards
+    or VFE and must relearn when goals change), each `(action, gamma_m)` head learns
+    the discounted expected future canonical features:
+
+    $$\hat{\boldsymbol{\psi}}_{\gamma_m}(z_t, a) = \mathbb{E}\!\left[\sum_{k=0}^\infty
+      \gamma_m^k\, \boldsymbol{\phi}(z_{t+k}) \;\middle|\; z_t, a\right] \in \mathbb{R}^{d_\phi}$$
+
+    Any linear goal preference $u(z) = \mathbf{w}_C^\top \boldsymbol{\phi}(z)$ then
+    evaluates **zero-shot on goal changes** via $\mathbf{w}_C^\top \hat{\boldsymbol{\psi}}_{\gamma_m}(z_t, a)$
+    while retaining exact Pillar-2 epistemic Parameter Information Gain
+    $\operatorname{IG}_{\text{param}}(z_t, a, m) \ge 0$ (fixing tabular SR-AIF's
+    lack of epistemic exploration).
+
+    Topology-agnostic: accepts EITHER a `GraphModel` states dict (reading
+    `source_nodes`, whether dense deep traced `tPC-H`, conv+dense, or multimodal)
+    OR a direct pre-extracted 1-D feature array (e.g. pretrained embeddings or
+    `extract_pc_sensory_belief`).
+    """
+
+    heads: BayesianLinearHeadState       # batched PyTree with leading axes (A, M, ...)
+    rf_weight: Optional[Array]           # optional (rf_dim, in_dim) fixed random nonlinear basis
+    rf_bias: Optional[Array]             # optional (rf_dim,) fixed random bias
+    source_nodes: Tuple[str, ...] = eqx.field(static=True)
+    num_actions: int = eqx.field(static=True)
+    gammas: Tuple[float, ...] = eqx.field(static=True)
+    sf_dim: int = eqx.field(static=True)
+    head_config: BayesianHeadConfig = eqx.field(static=True)
+
+
+def init_successor_feature_bank(
+    model_or_config=None,
+    source_nodes: Sequence[str] = (),
+    *,
+    num_actions: int,
+    sf_dim: int,
+    gammas: Sequence[float] = (0.5, 0.85, 0.96),
+    feature_dim: Optional[int] = None,
+    rf_dim: Union[int, str, None] = "auto",
+    key: PRNGKeyArray = jr.PRNGKey(0),
+    head_config: Optional[BayesianHeadConfig] = None,
+    dtype=jnp.float32,
+) -> SuccessorFeatureBank:
+    """Initialise a multi-discount `(num_actions, len(gammas))` Conjugate-RLS Successor Feature bank.
+
+    Pass either `(model_or_config, source_nodes)` OR `feature_dim` (for direct 1-D feature vectors).
+    """
+    if num_actions < 2:
+        raise ValueError(f"num_actions must be >= 2, got {num_actions}")
+    if sf_dim < 1:
+        raise ValueError(f"sf_dim must be >= 1, got {sf_dim}")
+    gs = tuple(float(g) for g in gammas)
+    if not gs or any(not (0.0 <= g < 1.0) for g in gs):
+        raise ValueError(f"gammas must be non-empty floats in [0, 1), got {gammas}")
+
+    nodes = tuple(source_nodes)
+    if feature_dim is not None:
+        z_dim = int(feature_dim)
+    else:
+        if model_or_config is None or not nodes:
+            raise ValueError("Provide either (model_or_config, source_nodes) or explicit feature_dim")
+        cfg = getattr(model_or_config, "config", model_or_config)
+        z_dim = sum(int(math.prod(cfg.spec(n).shape)) for n in nodes)
+
+    if rf_dim is not None:
+        resolved_rf = auto_rf_dim(z_dim) if rf_dim == "auto" else int(rf_dim)
+        if resolved_rf < 1:
+            raise ValueError(f"rf_dim must be >= 1, got {rf_dim}")
+        kw, kb = jr.split(key)
+        rf_w = jr.normal(kw, (resolved_rf, z_dim), dtype=dtype) / math.sqrt(z_dim)
+        rf_b = jr.uniform(kb, (resolved_rf,), minval=-0.5, maxval=0.5, dtype=dtype)
+        in_dim = resolved_rf
+    else:
+        rf_w = None
+        rf_b = None
+        in_dim = z_dim
+
+    eff_cfg = auto_bayesian_head_config(in_dim) if head_config is None else head_config
+    single_state, resolved_cfg = init_bayesian_linear_head(in_dim, int(sf_dim), eff_cfg, dtype=dtype)
+    batched = jax.tree_util.tree_map(
+        lambda a: jnp.broadcast_to(a[None, None, ...], (int(num_actions), len(gs)) + a.shape).copy(),
+        single_state,
+    )
+    return SuccessorFeatureBank(
+        heads=batched,
+        rf_weight=rf_w,
+        rf_bias=rf_b,
+        source_nodes=nodes,
+        num_actions=int(num_actions),
+        gammas=gs,
+        sf_dim=int(sf_dim),
+        head_config=resolved_cfg,
+    )
+
+
+def _sf_feature(bank: SuccessorFeatureBank, state_or_feat: Union[Mapping[str, Array], Array]) -> Array:
+    if isinstance(state_or_feat, Mapping):
+        z = extract_graph_features(state_or_feat, bank.source_nodes)
+    else:
+        z = jnp.reshape(jnp.asarray(state_or_feat, dtype=jnp.float32), (-1,))
+    if bank.rf_weight is not None and bank.rf_bias is not None:
+        return jnp.tanh(jnp.matmul(bank.rf_weight, z, precision=jax.lax.Precision.HIGHEST) + bank.rf_bias)
+    return z
+
+
+def predict_successor_features(
+    bank: SuccessorFeatureBank,
+    state_or_feat: Union[Mapping[str, Array], Array],
+) -> Tuple[Array, Array, Array]:
+    """Predict `(psi_means, param_igs, aleatoric_vars)` across all `(A, M)` heads.
+
+    Returns:
+        psi_means: `(A, M, sf_dim)` expected discounted future features
+        param_igs: `(A, M)` non-negative Pillar-2 epistemic Parameter IG
+        aleatoric_vars: `(A, M, sf_dim)` per-feature aleatoric variance
+    """
+    feat = _sf_feature(bank, state_or_feat)
+
+    def _pred_one(h_state):
+        pr = predict_bayesian_linear_head(h_state, feat, bank.head_config)
+        return pr.mean, pr.param_ig, pr.aleatoric_var
+
+    return jax.vmap(jax.vmap(_pred_one))(bank.heads)
+
+
+def update_successor_feature_bank(
+    bank: SuccessorFeatureBank,
+    prev_state_or_feat: Union[Mapping[str, Array], Array],
+    action_idx: Array,
+    phi_curr: Array,
+    next_state_or_feat: Union[Mapping[str, Array], Array],
+    done: Array = jnp.asarray(False),
+    *,
+    next_action_probs: Optional[Array] = None,
+    valid: Array = jnp.asarray(True),
+) -> SuccessorFeatureBank:
+    r"""Online conjugate-RLS TD(0) / Expected-SARSA update across all discount scales $\gamma_m$.
+
+    For each discount $\gamma_m \in \text{bank.gammas}$, updates head `(action_idx, m)`
+    on the bootstrapped successor target:
+    $$\mathbf{y}_m = \boldsymbol{\phi}_t + (1 - \text{done})\, \gamma_m\,
+      \sum_{a'=0}^{A-1} \pi'(a')\, \hat{\boldsymbol{\psi}}_{\gamma_m}(z_{t+1}, a')$$
+    where $\pi'$ defaults to uniform exploration (`1/A`, matching Dayan SR / Rangarajan & Rao)
+    or can be set to the current policy posterior `next_action_probs` for on-policy SF.
+    """
+    prev_feat = _sf_feature(bank, prev_state_or_feat)
+    phi = jnp.reshape(jnp.asarray(phi_curr, dtype=prev_feat.dtype), (bank.sf_dim,))
+    a_i = jnp.asarray(action_idx, dtype=jnp.int32)
+    not_done = 1.0 - jnp.asarray(done, dtype=prev_feat.dtype)
+    val_flag = jnp.asarray(valid, dtype=jnp.bool_)
+
+    next_psi, _, _ = predict_successor_features(bank, next_state_or_feat)  # (A, M, sf_dim)
+    if next_action_probs is None:
+        pi_next = jnp.full((bank.num_actions,), 1.0 / bank.num_actions, dtype=prev_feat.dtype)
+    else:
+        pi_next = jnp.reshape(jnp.asarray(next_action_probs, dtype=prev_feat.dtype), (bank.num_actions,))
+    exp_next_psi = jax.lax.stop_gradient(jnp.sum(pi_next[:, None, None] * next_psi, axis=0))  # (M, sf_dim)
+
+    gammas_arr = jnp.asarray(bank.gammas, dtype=prev_feat.dtype)
+    targets = phi[None, :] + not_done * gammas_arr[:, None] * exp_next_psi  # (M, sf_dim)
+
+    # Update all M discount heads for `action_idx` in parallel via vmap
+    action_heads = jax.tree_util.tree_map(lambda arr: arr[a_i], bank.heads)  # (M, ...)
+
+    def _upd_m(h_m, tgt_m):
+        upd = update_bayesian_linear_head(h_m, prev_feat, tgt_m, bank.head_config)
+        return jax.tree_util.tree_map(lambda u, c: jnp.where(val_flag, u, c), upd, h_m)
+
+    new_action_heads = jax.vmap(_upd_m)(action_heads, targets)
+    new_heads = jax.tree_util.tree_map(
+        lambda full, leaf: full.at[a_i].set(leaf),
+        bank.heads,
+        new_action_heads,
+    )
+    return eqx.tree_at(lambda b: b.heads, bank, new_heads)
+
+
+def score_actions_from_sf(
+    bank: SuccessorFeatureBank,
+    state_or_feat: Union[Mapping[str, Array], Array],
+    preference_weights: Array,
+    *,
+    gamma_weights: Optional[Array] = None,
+    w_pragmatic: float = 1.0,
+    w_param_ig: float = 0.2,
+    beta: float = 4.0,
+) -> Tuple[Array, Array, Array, Array]:
+    r"""Zero-shot action scoring for ANY linear goal preference $\mathbf{w}_C \in \mathbb{R}^{d_\phi}$.
+
+    Computes pragmatic risk $-\mathbf{w}_C^\top \hat{\boldsymbol{\psi}}_{\gamma_m}(z_t, a)$
+    combined with exact Pillar-2 epistemic novelty $\operatorname{IG}_{\text{param}}(z_t, a, m)$:
+
+    $$G_{\text{SF}}(a \mid z_t; \mathbf{w}_C) = \sum_{m=1}^M w_m \Big(
+      -w_{\text{prag}}\, \mathbf{w}_C^\top \hat{\boldsymbol{\psi}}_{\gamma_m}(z_t, a)
+      - w_{\text{param}}\, \operatorname{IG}_{\text{param}}(z_t, a, m)\Big)$$
+
+    Returns:
+        `(action_probs, action_efe, pragmatic_per_action, ig_per_action)` each `(A,)`.
+    """
+    psi_means, param_igs, _ = predict_successor_features(bank, state_or_feat)  # (A, M, D), (A, M)
+    w_c = jnp.reshape(jnp.asarray(preference_weights, dtype=psi_means.dtype), (bank.sf_dim,))
+    utilities = jnp.einsum("amd,d->am", psi_means, w_c, precision=jax.lax.Precision.HIGHEST)
+    risks = -utilities  # lower risk = higher utility
+
+    m_len = len(bank.gammas)
+    gw = (
+        jnp.full((m_len,), 1.0 / m_len, dtype=psi_means.dtype)
+        if gamma_weights is None
+        else jnp.asarray(gamma_weights, dtype=psi_means.dtype)
+    )
+    prag = jnp.sum(risks * gw[None, :], axis=1)
+    epi = jnp.sum(param_igs * gw[None, :], axis=1)
+    efe = float(w_pragmatic) * prag - float(w_param_ig) * epi
+    probs = jax.nn.softmax(-float(beta) * efe)
+    return probs, efe, prag, epi
+
+
+def make_sf_terminal_efe_fn(
+    bank: SuccessorFeatureBank,
+    preference_weights: Array,
+    *,
+    gamma_weights: Optional[Array] = None,
+    w_pragmatic: float = 1.0,
+    w_param_ig: float = 0.1,
+    beta: float = 6.0,
+    state_to_feat_fn: Optional[Callable[[States], Array]] = None,
+) -> Callable[[States], Array]:
+    """Build a `terminal_efe_fn(z_H) -> scalar` plugging `SuccessorFeatureBank` directly into
+    `plan_discrete_efe(..., terminal_efe_fn=...)` (Design A5) for zero-shot goal replanning."""
+    def _term_efe(states: States) -> Array:
+        inp = states if state_to_feat_fn is None else state_to_feat_fn(states)
+        probs, efe, _, _ = score_actions_from_sf(
+            bank,
+            inp,
+            preference_weights,
+            gamma_weights=gamma_weights,
+            w_pragmatic=w_pragmatic,
+            w_param_ig=w_param_ig,
+            beta=beta,
+        )
+        return jnp.sum(probs * efe)
+
+    return _term_efe
+
+
+# --------------------------------------------------------------------------- #
 # 5. Live Decomposed VFE Helper (Exteroceptive vs. Interoceptive)
 # --------------------------------------------------------------------------- #
 

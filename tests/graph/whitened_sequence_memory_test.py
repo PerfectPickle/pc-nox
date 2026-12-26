@@ -38,7 +38,7 @@ def test_config_validation():
     with pytest.raises(ValueError, match="beta"):
         WhitenedSequenceMemoryConfig(beta=0.0)
     with pytest.raises(ValueError, match="similarity"):
-        WhitenedSequenceMemoryConfig(similarity="l1")
+        WhitenedSequenceMemoryConfig(similarity="hamming")
     with pytest.raises(ValueError, match="whiten_mode"):
         WhitenedSequenceMemoryConfig(whiten_mode="pca")
     with pytest.raises(ValueError, match="whiten_ridge"):

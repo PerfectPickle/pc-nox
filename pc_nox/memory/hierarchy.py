@@ -51,6 +51,20 @@ import jax.random as jr
 import optax
 from jaxtyping import Array, PRNGKeyArray, PyTree
 
+from pc_nox.memory.dp_pam import (
+    DpBudgetConfig,
+    DpBudgetState,
+    PamAssociativeConfig,
+    PamAssociativeState,
+    auto_dp_budget_config,
+    auto_pam_config,
+    dp_novelty_write_whitened_sequence_memory,
+    init_dp_budget_state,
+    init_pam_associative_state,
+    replay_pam_to_titans_hope,
+    reset_pam_episode_trace,
+    update_pam_cooccurrence,
+)
 from pc_nox.memory.episodic import context_dim, pack_context, unpack_context
 from pc_nox.memory.titans_hope import (
     TitansHopeConfig,
@@ -80,8 +94,44 @@ from pc_nox.models.graph.adaptive_dpc import (
     update_surprise_state,
 )
 from pc_nox.models.graph.config import NodeSpec
+from pc_nox.models.graph.discrete_aif import (
+    ExpandingRegimeConfig,
+    ExpandingRegimeState,
+    MacroSRConfig,
+    MacroSRState,
+    RetryPomdpConfig,
+    RetryPomdpState,
+    auto_expanding_regime_config,
+    auto_macro_sr_config,
+    bmr_consolidate_regimes,
+    init_expanding_regime,
+    init_macro_sr,
+    init_retry_pomdp,
+    reset_retry_attempt,
+    update_expanding_regime,
+    update_macro_sr,
+)
 from pc_nox.models.graph.future_runners import _future_loss_one
 from pc_nox.models.graph.model import EligibilityTraces, GraphModel, States
+from pc_nox.models.graph.object_slots import (
+    ObjectIdentityConfig,
+    ObjectIdentityState,
+    ObjectSlotConfig,
+    ObjectSlotState,
+    RelationalRuleConfig,
+    RelationalRuleState,
+    auto_object_identity_config,
+    auto_object_slot_config,
+    extract_slot_local_relations,
+    infer_and_update_object_identities,
+    init_object_identities,
+    init_object_slots,
+    init_relational_rules,
+    select_default_object_slot_node,
+    spatial_map_to_tokens,
+    update_object_slots,
+    update_relational_rules,
+)
 from pc_nox.models.graph.optim_utils import grouped_optimiser
 from pc_nox.utils.node_specs import (
     add_action_modulator,
@@ -207,10 +257,49 @@ class MemoryHierarchyConfig:
     action_key_scale: Optional[float] = None
     intero_node: Optional[str] = None
     intero_surprise_weight: float = 1.0
+    # --- Composable Plug-'n-Play Extensions (auto-calibrated when config is None) ---
+    timescale_hint: float = 20.0
+    enable_dp_pam: bool = False
+    dp_config: Optional[DpBudgetConfig] = None
+    pam_config: Optional[PamAssociativeConfig] = None
+    pam_replay_every: int = 8
+    pam_replay_pairs: int = 2
+    enable_discrete_aif: bool = False
+    regime_config: Optional[ExpandingRegimeConfig] = None
+    macro_sr_config: Optional[MacroSRConfig] = None
+    retry_config: Optional[RetryPomdpConfig] = None
+    bmr_every: int = 250
+    enable_object_slots: bool = False
+    object_slot_node: Optional[str] = None
+    object_slot_config: Optional[ObjectSlotConfig] = None
+    object_identity_config: Optional[ObjectIdentityConfig] = None
+    relational_rule_config: Optional[RelationalRuleConfig] = None
+
+
+class DpPamBundle(eqx.Module):
+    """Optional orthogonal PyTree bundle for DP-Cache novelty gating & PAM co-occurrence."""
+    dp_budget: DpBudgetState
+    pam: PamAssociativeState
+
+
+class DiscreteAifBundle(eqx.Module):
+    """Optional orthogonal PyTree bundle for nonparametric Discrete AIF (`rMM` + `Macro-SR` + `Retry`)."""
+    regime: ExpandingRegimeState
+    macro_sr: MacroSRState
+    prev_belief: Array
+    retry: Optional[RetryPomdpState] = None
+
+
+class ObjectSlotsBundle(eqx.Module):
+    """Optional orthogonal PyTree bundle for salience-gated latent object slots, iMM & relational rules."""
+    slots: ObjectSlotState
+    identities: ObjectIdentityState
+    relations: Optional[RelationalRuleState]
+    prev_feature_map: Array
 
 
 class MemoryHierarchyState(eqx.Module):
-    """Unified Equinox PyTree carrying all 3 tiers' online state (checkpointable)."""
+    """Unified Equinox PyTree carrying all 3 tiers + optional orthogonal extensions (checkpointable)."""
     titans: TitansHopeMemoryState
     wmcahn: WhitenedSequenceMemoryState
     surprise: SurpriseState
@@ -224,6 +313,9 @@ class MemoryHierarchyState(eqx.Module):
     tier1_on_t3_err_ewma: Array
     tier3_hit_count: Array
     steps: Array
+    dp_pam: Optional[DpPamBundle] = None
+    discrete_aif: Optional[DiscreteAifBundle] = None
+    object_slots: Optional[ObjectSlotsBundle] = None
 
 
 class TemporalSystem(NamedTuple):
@@ -594,11 +686,88 @@ def init_memory_hierarchy(
         if config.action_key_scale is None
         else float(config.action_key_scale)
     )
+
+    # Analytically auto-derive optional extension configs when enabled and omitted
+    dp_cfg = config.dp_config
+    pam_cfg = config.pam_config
+    if config.enable_dp_pam:
+        dp_cfg = (
+            auto_dp_budget_config(key_dim, wm_cfg.capacity)
+            if dp_cfg is None
+            else dp_cfg
+        )
+        pam_cfg = (
+            auto_pam_config(wm_cfg.capacity, max_delay=config.timescale_hint)
+            if pam_cfg is None
+            else pam_cfg
+        )
+
+    reg_cfg = config.regime_config
+    sr_cfg = config.macro_sr_config
+    retry_cfg = config.retry_config
+    if config.enable_discrete_aif:
+        n_act_est = max(2, ctrl_dim // 2 if (ctrl_dim >= 4 and ctrl_dim % 2 == 0) else max(ctrl_dim, 2))
+        reg_cfg = (
+            auto_expanding_regime_config(
+                dim, num_actions=n_act_est, num_outcomes=3, max_delay=config.timescale_hint,
+            )
+            if reg_cfg is None
+            else reg_cfg
+        )
+        sr_cfg = (
+            auto_macro_sr_config(reg_cfg.max_clusters, max_delay=config.timescale_hint)
+            if sr_cfg is None
+            else sr_cfg
+        )
+
+    obj_node = config.object_slot_node
+    obj_slot_cfg = config.object_slot_config
+    obj_id_cfg = config.object_identity_config
+    rel_cfg = config.relational_rule_config
+    obj_coord_dim = 0
+    obj_node_shape: Tuple[int, ...] = (1,)
+    if config.enable_object_slots:
+        if obj_node is None:
+            obj_node, obj_coord_dim = select_default_object_slot_node(model, obs_node=obs_node)
+        else:
+            obj_coord_dim = 2 if len(model.config.spec(obj_node).shape) == 3 else 0
+        obj_node_shape = model.config.spec(obj_node).shape
+        if len(obj_node_shape) == 3:
+            obj_feat_dim = int(obj_node_shape[0])
+            spatial_hw: Optional[Tuple[int, int]] = (int(obj_node_shape[1]), int(obj_node_shape[2]))
+        else:
+            obj_feat_dim = int(prod(obj_node_shape))
+            spatial_hw = None
+        obj_slot_cfg = (
+            auto_object_slot_config(obj_feat_dim, spatial_shape=spatial_hw, coord_dim=obj_coord_dim)
+            if obj_slot_cfg is None
+            else obj_slot_cfg
+        )
+        obj_id_cfg = (
+            auto_object_identity_config(obj_feat_dim)
+            if obj_id_cfg is None
+            else obj_id_cfg
+        )
+        rel_cfg = (
+            RelationalRuleConfig(max_types=obj_id_cfg.max_types, num_outcomes=3)
+            if rel_cfg is None
+            else rel_cfg
+        )
+
     resolved_cfg = replace(
         config,
         titans_config=titans_cfg,
         wmcahn_config=wm_cfg,
         action_key_scale=resolved_act_scale,
+        dp_config=dp_cfg,
+        pam_config=pam_cfg,
+        regime_config=reg_cfg,
+        macro_sr_config=sr_cfg,
+        retry_config=retry_cfg,
+        object_slot_node=obj_node,
+        object_slot_config=obj_slot_cfg,
+        object_identity_config=obj_id_cfg,
+        relational_rule_config=rel_cfg,
     )
 
     titans_state = init_titans_hope_memory(dim, resolved_cfg.titans_config, key_dim=key_dim, key=key)
@@ -611,6 +780,42 @@ def init_memory_hierarchy(
     surp_state = init_surprise_state(model)
     elig0 = model.zero_eligibility_state()
     states0 = GraphModel.zero_activities(model.config)
+
+    dp_pam_bundle = (
+        DpPamBundle(
+            dp_budget=init_dp_budget_state(wm_cfg.capacity, dp_cfg),
+            pam=init_pam_associative_state(wm_cfg.capacity),
+        )
+        if resolved_cfg.enable_dp_pam
+        else None
+    )
+    discrete_aif_bundle = (
+        DiscreteAifBundle(
+            regime=init_expanding_regime(dim, reg_cfg),
+            macro_sr=init_macro_sr(sr_cfg),
+            prev_belief=jnp.zeros((reg_cfg.max_clusters,), dtype=jnp.float32),
+            retry=init_retry_pomdp(retry_cfg) if retry_cfg is not None else None,
+        )
+        if resolved_cfg.enable_discrete_aif
+        else None
+    )
+    object_slots_bundle = (
+        ObjectSlotsBundle(
+            slots=init_object_slots(
+                int(obj_node_shape[0]) if len(obj_node_shape) == 3 else int(prod(obj_node_shape)),
+                coord_dim=obj_coord_dim,
+                config=obj_slot_cfg,
+            ),
+            identities=init_object_identities(
+                int(obj_node_shape[0]) if len(obj_node_shape) == 3 else int(prod(obj_node_shape)),
+                config=obj_id_cfg,
+            ),
+            relations=init_relational_rules(rel_cfg) if rel_cfg is not None else None,
+            prev_feature_map=jnp.zeros(obj_node_shape, dtype=jnp.float32),
+        )
+        if resolved_cfg.enable_object_slots
+        else None
+    )
 
     hier_state = MemoryHierarchyState(
         titans=titans_state,
@@ -626,6 +831,9 @@ def init_memory_hierarchy(
         tier1_on_t3_err_ewma=jnp.asarray(1.0, dtype=jnp.float32),
         tier3_hit_count=jnp.asarray(0, dtype=jnp.int32),
         steps=jnp.asarray(0, dtype=jnp.int32),
+        dp_pam=dp_pam_bundle,
+        discrete_aif=discrete_aif_bundle,
+        object_slots=object_slots_bundle,
     )
     return hier_state, nodes, resolved_cfg
 
@@ -644,6 +852,13 @@ def build_temporal_system(
     enable_action_modulator: Optional[bool] = None,
     enable_titans_hope: bool = True,
     enable_wmcahn: bool = True,
+    enable_dp_pam: Optional[bool] = None,
+    enable_discrete_aif: bool = False,
+    enable_object_slots: bool = False,
+    object_slot_node: Optional[str] = None,
+    num_retry_variants: int = 0,
+    bmr_every: int = 250,
+    pam_replay_every: int = 8,
     mod_dim: Optional[int] = None,
     mod_mode: str = "gain",
     dynamics_mode: str = "adaptive",
@@ -724,10 +939,30 @@ def build_temporal_system(
         key=k_model,
     )
     base_hcfg = MemoryHierarchyConfig() if hier_config is None else hier_config
+    use_dp_pam = bool(enable_wmcahn) if enable_dp_pam is None else bool(enable_dp_pam)
+    use_dp_pam = use_dp_pam and bool(enable_wmcahn)
+    retry_cfg = base_hcfg.retry_config
+    if enable_discrete_aif and int(num_retry_variants) >= 2 and retry_cfg is None:
+        m_est = (
+            base_hcfg.regime_config.max_clusters
+            if base_hcfg.regime_config is not None
+            else auto_expanding_regime_config(
+                context_dim(model, default_latent_nodes(model) if latent_nodes is None else tuple(latent_nodes))
+            ).max_clusters
+        )
+        retry_cfg = RetryPomdpConfig(num_variants=int(num_retry_variants), num_contexts=m_est)
     base_hcfg = replace(
         base_hcfg,
         enable_titans_hope=enable_titans_hope,
         enable_wmcahn=enable_wmcahn,
+        enable_dp_pam=use_dp_pam,
+        pam_replay_every=int(pam_replay_every),
+        enable_discrete_aif=bool(enable_discrete_aif),
+        retry_config=retry_cfg,
+        bmr_every=int(bmr_every),
+        enable_object_slots=bool(enable_object_slots),
+        object_slot_node=object_slot_node if object_slot_node is not None else base_hcfg.object_slot_node,
+        timescale_hint=float(max_delay) if max_delay is not None else base_hcfg.timescale_hint,
         intero_node="intero" if (intero_dim > 0 and base_hcfg.intero_node is None) else base_hcfg.intero_node,
     )
     hier_state, nodes, resolved_hcfg = init_memory_hierarchy(
@@ -1029,6 +1264,13 @@ def build_conv_temporal_system(
     enable_action_modulator: Optional[bool] = None,
     enable_titans_hope: bool = True,
     enable_wmcahn: bool = True,
+    enable_dp_pam: Optional[bool] = None,
+    enable_discrete_aif: bool = False,
+    enable_object_slots: bool = False,
+    object_slot_node: Optional[str] = None,
+    num_retry_variants: int = 0,
+    bmr_every: int = 250,
+    pam_replay_every: int = 8,
     mod_dim: Optional[int] = None,
     conv_mod_mode: Optional[str] = None,
     conv_num_bases: int = 5,
@@ -1127,10 +1369,30 @@ def build_conv_temporal_system(
         key=k_model,
     )
     base_hcfg = MemoryHierarchyConfig() if hier_config is None else hier_config
+    use_dp_pam = bool(enable_wmcahn) if enable_dp_pam is None else bool(enable_dp_pam)
+    use_dp_pam = use_dp_pam and bool(enable_wmcahn)
+    retry_cfg = base_hcfg.retry_config
+    if enable_discrete_aif and int(num_retry_variants) >= 2 and retry_cfg is None:
+        m_est = (
+            base_hcfg.regime_config.max_clusters
+            if base_hcfg.regime_config is not None
+            else auto_expanding_regime_config(
+                context_dim(model, default_latent_nodes(model) if latent_nodes is None else tuple(latent_nodes))
+            ).max_clusters
+        )
+        retry_cfg = RetryPomdpConfig(num_variants=int(num_retry_variants), num_contexts=m_est)
     base_hcfg = replace(
         base_hcfg,
         enable_titans_hope=enable_titans_hope,
         enable_wmcahn=enable_wmcahn,
+        enable_dp_pam=use_dp_pam,
+        pam_replay_every=int(pam_replay_every),
+        enable_discrete_aif=bool(enable_discrete_aif),
+        retry_config=retry_cfg,
+        bmr_every=int(bmr_every),
+        enable_object_slots=bool(enable_object_slots),
+        object_slot_node=object_slot_node if object_slot_node is not None else base_hcfg.object_slot_node,
+        timescale_hint=float(max_delay) if max_delay is not None else base_hcfg.timescale_hint,
         intero_node="intero" if (intero_dim > 0 and base_hcfg.intero_node is None) else base_hcfg.intero_node,
     )
     hier_state, nodes, resolved_hcfg = init_memory_hierarchy(
@@ -1207,13 +1469,26 @@ def save_hierarchy_checkpoint(
 
 
 def _reconstruct_hierarchy_config(raw: Mapping[str, Any]) -> MemoryHierarchyConfig:
-    """Reconstruct a hashable `MemoryHierarchyConfig` from its JSON dict."""
+    """Reconstruct a hashable `MemoryHierarchyConfig` from its JSON dict (backwards-compatible)."""
     t_raw = dict(raw["titans_config"])
     t_raw["chunk_periods"] = tuple(int(c) for c in t_raw["chunk_periods"])
     w_raw = dict(raw["wmcahn_config"])
     top = dict(raw)
     top["titans_config"] = TitansHopeConfig(**t_raw)
     top["wmcahn_config"] = WhitenedSequenceMemoryConfig(**w_raw)
+    sub_cls = {
+        "dp_config": DpBudgetConfig,
+        "pam_config": PamAssociativeConfig,
+        "regime_config": ExpandingRegimeConfig,
+        "macro_sr_config": MacroSRConfig,
+        "retry_config": RetryPomdpConfig,
+        "object_slot_config": ObjectSlotConfig,
+        "object_identity_config": ObjectIdentityConfig,
+        "relational_rule_config": RelationalRuleConfig,
+    }
+    for k, cls in sub_cls.items():
+        if k in top and top[k] is not None and isinstance(top[k], Mapping):
+            top[k] = cls(**dict(top[k]))
     return MemoryHierarchyConfig(**top)
 
 
@@ -1246,17 +1521,54 @@ def load_hierarchy_checkpoint(
 
 
 def reset_hierarchy_trajectory(hier_state: MemoryHierarchyState, model: GraphModel) -> MemoryHierarchyState:
-    """Reset transient per-episode hidden states (`states`, `eligibility`, `has_prev`)
-    while preserving all learned Tier-2 (Titans/HOPE) and Tier-3 (W-MCAHN) memories."""
+    """Reset transient per-episode hidden states (`states`, `eligibility`, `has_prev`,
+    and episode traces in optional DP-PAM / Discrete AIF / Object Slots bundles)
+    while preserving all learned Tier-2, Tier-3, regime, Macro-SR, and object-type memories."""
+    new_dp_pam = (
+        DpPamBundle(
+            dp_budget=hier_state.dp_pam.dp_budget,
+            pam=reset_pam_episode_trace(hier_state.dp_pam.pam),
+        )
+        if hier_state.dp_pam is not None
+        else None
+    )
+    new_daif = (
+        DiscreteAifBundle(
+            regime=hier_state.discrete_aif.regime,
+            macro_sr=hier_state.discrete_aif.macro_sr,
+            prev_belief=jnp.zeros_like(hier_state.discrete_aif.prev_belief),
+            retry=(
+                reset_retry_attempt(hier_state.discrete_aif.retry)
+                if hier_state.discrete_aif.retry is not None
+                else None
+            ),
+        )
+        if hier_state.discrete_aif is not None
+        else None
+    )
+    new_obj = (
+        ObjectSlotsBundle(
+            slots=hier_state.object_slots.slots,
+            identities=hier_state.object_slots.identities,
+            relations=hier_state.object_slots.relations,
+            prev_feature_map=jnp.zeros_like(hier_state.object_slots.prev_feature_map),
+        )
+        if hier_state.object_slots is not None
+        else None
+    )
     return eqx.tree_at(
-        lambda h: (h.states, h.eligibility, h.has_prev, h.prev_obs),
+        lambda h: (h.states, h.eligibility, h.has_prev, h.prev_obs, h.dp_pam, h.discrete_aif, h.object_slots),
         hier_state,
         (
             GraphModel.zero_activities(model.config),
             model.zero_eligibility_state(),
             jnp.asarray(False),
             jnp.zeros_like(hier_state.prev_obs),
+            new_dp_pam,
+            new_daif,
+            new_obj,
         ),
+        is_leaf=lambda x: x is None,
     )
 
 
@@ -1330,6 +1642,9 @@ def make_memory_hierarchy_step(
         key: Optional[PRNGKeyArray] = None,
         anchors: Optional[Mapping[int, States]] = None,
         valid: Optional[Mapping[int, Array]] = None,
+        utility: Optional[Array] = None,
+        outcome_probs: Optional[Array] = None,
+        done: Optional[Array] = None,
     ):
         steps_eff = recommended_n_infer_steps(model) if n_infer_steps is None else int(n_infer_steps)
         states_prev = hier_state.states
@@ -1548,7 +1863,12 @@ def make_memory_hierarchy_step(
             titans_next = hier_state.titans
             t2_lat_mse = jnp.asarray(0.0, dtype=jnp.float32)
 
-        # 8. Update Tier 3 (W-MCAHN: reconsolidate + stale-slot pruning, residual-gated write, TTL decay)
+        # 8. Update Tier 3 (W-MCAHN: reconsolidate + stale-slot pruning, residual-gated or DP-PAM write, TTL decay)
+        use_dp_pam = config.enable_dp_pam and (hier_state.dp_pam is not None) and config.enable_wmcahn
+        next_dp_pam = hier_state.dp_pam
+        dp_allocated = jnp.asarray(False)
+        pam_replay_loss = jnp.asarray(0.0, dtype=jnp.float32)
+
         if config.enable_wmcahn:
             t3_improved = t3_hit & (tier3_mse < best_lower_mse * 0.98)
             t3_mismatch = t3_hit & (tier3_mse > best_lower_mse * 1.05)
@@ -1559,17 +1879,187 @@ def make_memory_hierarchy_step(
             write_gate = has_prev
             if config.wmcahn_config.surprise_gated_writes:
                 write_gate = write_gate & is_surprising
-            wm_state = write_whitened_sequence_memory(
-                wm_state, mem_key, z_curr, best_lower_mse, config.wmcahn_config,
-                should_write=write_gate,
-                obs_key=hier_state.prev_obs if config.cache_obs_anchors else None,
-                obs_val=obs_curr if config.cache_obs_anchors else None,
-            )
-            wm_state = decay_whitened_sequence_memory(wm_state, config.wmcahn_config)
+            if use_dp_pam:
+                dp_cfg = config.dp_config
+                pam_cfg = config.pam_config
+                wm_state, dp_budget_next, dp_slot, dp_allocated = dp_novelty_write_whitened_sequence_memory(
+                    wm_state,
+                    hier_state.dp_pam.dp_budget,
+                    mem_key,
+                    z_curr,
+                    best_lower_mse,
+                    config.wmcahn_config,
+                    dp_cfg,
+                    should_write=write_gate,
+                    obs_key=hier_state.prev_obs if config.cache_obs_anchors else None,
+                    obs_val=obs_curr if config.cache_obs_anchors else None,
+                )
+                wm_state = decay_whitened_sequence_memory(wm_state, config.wmcahn_config)
+                # Update PAM temporal co-occurrence graph weighted by free-energy salience
+                slot_act = jnp.where(
+                    write_gate,
+                    jax.nn.one_hot(dp_slot, wm_state.keys.shape[0], dtype=jnp.float32),
+                    t3_res.attn,
+                )
+                pam_next = update_pam_cooccurrence(
+                    hier_state.dp_pam.pam,
+                    slot_act,
+                    wm_state.valid,
+                    pam_cfg,
+                    salience=1.0 + max_gate,
+                    reset_trace=~has_prev,
+                )
+                # Interleaved low-surprise CLS replay from Tier-3 PAM into Tier-2 Titans/HOPE
+                if config.enable_titans_hope and config.pam_replay_every > 0 and config.pam_replay_pairs > 0:
+                    step_num = hier_state.steps + jnp.asarray(1, dtype=jnp.int32)
+                    do_replay = (
+                        has_prev
+                        & ((step_num % int(config.pam_replay_every)) == 0)
+                        & (max_gate < 0.5)
+                        & (jnp.sum(wm_state.valid.astype(jnp.int32)) >= 2)
+                    )
+                    rep_key = jr.PRNGKey(0) if key is None else jr.fold_in(key, 777)
+                    titans_next, pam_replay_loss = jax.lax.cond(
+                        do_replay,
+                        lambda args: replay_pam_to_titans_hope(
+                            args[0], args[1], args[2], config.titans_config, pam_cfg,
+                            key=rep_key, n_pairs=int(config.pam_replay_pairs),
+                        ),
+                        lambda args: (args[2], jnp.asarray(0.0, dtype=jnp.float32)),
+                        (wm_state, pam_next, titans_next),
+                    )
+                next_dp_pam = DpPamBundle(dp_budget=dp_budget_next, pam=pam_next)
+            else:
+                wm_state = write_whitened_sequence_memory(
+                    wm_state, mem_key, z_curr, best_lower_mse, config.wmcahn_config,
+                    should_write=write_gate,
+                    obs_key=hier_state.prev_obs if config.cache_obs_anchors else None,
+                    obs_val=obs_curr if config.cache_obs_anchors else None,
+                )
+                wm_state = decay_whitened_sequence_memory(wm_state, config.wmcahn_config)
             wrote_t3 = write_gate & (best_lower_mse >= config.wmcahn_config.min_write_surprise)
         else:
             t3_improved = jnp.asarray(False)
             wrote_t3 = jnp.asarray(False)
+
+        # Shared utility & 3-bin outcome summary for optional Discrete AIF / Relational Object extensions
+        eff_utility = (
+            jnp.asarray(utility, dtype=jnp.float32)
+            if utility is not None
+            else (
+                jnp.reshape(observation[intero_name], (-1,))[0]
+                if has_intero
+                else -tier1_mse
+            )
+        )
+        eff_done = jnp.asarray(False) if done is None else jnp.asarray(done, dtype=jnp.bool_)
+        if outcome_probs is not None:
+            eff_out_probs = jnp.asarray(outcome_probs, dtype=jnp.float32)
+        else:
+            # Smooth 3-bin [negative/shock, neutral, positive] outcome summary from utility
+            eff_out_probs = jax.nn.softmax(
+                jnp.stack([-2.0 * eff_utility, jnp.asarray(0.0, dtype=jnp.float32), 2.0 * eff_utility])
+            )
+
+        # 8b. Optional Orthogonal Nonparametric Discrete AIF (`ExpandingRegimeState` + `MacroSRState` + BMR)
+        next_daif = hier_state.discrete_aif
+        regime_spawned = jnp.asarray(False)
+        bmr_merged = jnp.asarray(0, dtype=jnp.int32)
+        regime_outcome_ig = jnp.asarray(0.0, dtype=jnp.float32)
+        if config.enable_discrete_aif and hier_state.discrete_aif is not None:
+            reg_cfg = config.regime_config
+            sr_cfg = config.macro_sr_config
+            act_idx = (
+                jnp.argmax(jnp.reshape(control_input, (-1,))[: reg_cfg.num_actions]).astype(jnp.int32)
+                if (control_input is not None and model.config.input_size > 0)
+                else None
+            )
+            out_vec = eff_out_probs if eff_out_probs.shape[0] == reg_cfg.num_outcomes else None
+            reg_next, reg_inf, regime_spawned = update_expanding_regime(
+                hier_state.discrete_aif.regime,
+                z_curr,
+                reg_cfg,
+                action_idx=act_idx,
+                outcome_probs=out_vec,
+                utility=eff_utility,
+                prev_belief=hier_state.discrete_aif.prev_belief,
+            )
+            regime_outcome_ig = reg_inf.outcome_param_ig
+            sr_next = update_macro_sr(
+                hier_state.discrete_aif.macro_sr,
+                hier_state.discrete_aif.prev_belief,
+                reg_inf.belief,
+                reg_next.active_mask,
+                sr_cfg,
+                utility=eff_utility,
+                ambiguity=obs_ambig,
+                done=eff_done | (~has_prev),
+            )
+            if config.bmr_every > 0:
+                step_num = hier_state.steps + jnp.asarray(1, dtype=jnp.int32)
+                do_bmr = (step_num % int(config.bmr_every)) == 0
+                reg_next, bmr_merged = jax.lax.cond(
+                    do_bmr,
+                    lambda s: bmr_consolidate_regimes(s, reg_cfg, max_merges=4),
+                    lambda s: (s, jnp.asarray(0, dtype=jnp.int32)),
+                    reg_next,
+                )
+            next_daif = DiscreteAifBundle(
+                regime=reg_next,
+                macro_sr=sr_next,
+                prev_belief=jnp.where(eff_done, jnp.zeros_like(reg_inf.belief), reg_inf.belief),
+                retry=hier_state.discrete_aif.retry,
+            )
+
+        # 8c. Optional Topology-Agnostic Salience-Gated Object Slots + Identity iMM + Local Relations
+        next_obj = hier_state.object_slots
+        obj_scene_summary: Optional[Array] = None
+        if config.enable_object_slots and hier_state.object_slots is not None:
+            slot_node = config.object_slot_node
+            curr_fm = observation[slot_node] if slot_node in observation else states_curr[slot_node]
+            if curr_fm.ndim == 3:
+                if slot_node == obs_node:
+                    tok_f, tok_c, tok_s = spatial_map_to_tokens(
+                        curr_fm,
+                        pred_error_map=obs_curr - y_hat_t1[obs_node],
+                        precision_map=obs_prec_map,
+                    )
+                else:
+                    tok_f, tok_c, tok_s = spatial_map_to_tokens(
+                        curr_fm,
+                        prev_feature_map=jnp.where(has_prev, hier_state.object_slots.prev_feature_map, curr_fm),
+                    )
+            else:
+                tok_f = jnp.reshape(curr_fm, (1, -1))
+                tok_c = None
+                tok_s = jnp.ones((1,), dtype=curr_fm.dtype)
+
+            slots_next, _, _ = update_object_slots(
+                hier_state.object_slots.slots,
+                tok_f,
+                tok_c,
+                salience=tok_s,
+                config=config.object_slot_config,
+            )
+            ids_next, type_probs = infer_and_update_object_identities(
+                hier_state.object_slots.identities,
+                slots_next,
+                config=config.object_identity_config,
+            )
+            rels = extract_slot_local_relations(slots_next, type_probs)
+            obj_scene_summary = rels.scene_summary
+            rel_next = hier_state.object_slots.relations
+            if rel_next is not None and config.relational_rule_config is not None:
+                if eff_out_probs.shape[0] == config.relational_rule_config.num_outcomes:
+                    rel_next = update_relational_rules(
+                        rel_next, type_probs, rels, slots_next, eff_out_probs, config.relational_rule_config,
+                    )
+            next_obj = ObjectSlotsBundle(
+                slots=slots_next,
+                identities=ids_next,
+                relations=rel_next,
+                prev_feature_map=curr_fm,
+            )
 
         # 9. Update running Tier-1 vs Tier-2 & Tier-3 causal trust trackers (only when has_prev=True)
         rho = jnp.asarray(config.tier_ewma_decay, dtype=jnp.float32)
@@ -1607,6 +2097,9 @@ def make_memory_hierarchy_step(
             tier1_on_t3_err_ewma=t1_on_t3_next,
             tier3_hit_count=t3_cnt_next,
             steps=hier_state.steps + jnp.asarray(1, dtype=jnp.int32),
+            dp_pam=next_dp_pam,
+            discrete_aif=next_daif,
+            object_slots=next_obj,
         )
         info = {
             "tier1_mse": tier1_mse,
@@ -1632,6 +2125,22 @@ def make_memory_hierarchy_step(
             "forecasts": forecasts,
             "future_losses": future_losses,
         }
+        if next_dp_pam is not None:
+            info["dp_allocated"] = dp_allocated
+            info["dp_temperature"] = next_dp_pam.dp_budget.temperature
+            info["dp_active_budget"] = next_dp_pam.dp_budget.current_budget
+            info["pam_replay_loss"] = pam_replay_loss
+        if next_daif is not None:
+            info["regime_belief"] = next_daif.prev_belief
+            info["regime_active_count"] = jnp.sum(next_daif.regime.active_mask.astype(jnp.int32))
+            info["regime_spawned"] = regime_spawned
+            info["regime_outcome_ig"] = regime_outcome_ig
+            info["bmr_merged"] = bmr_merged
+        if next_obj is not None:
+            info["object_active_slots"] = jnp.sum(next_obj.slots.active_mask.astype(jnp.int32))
+            info["object_active_types"] = jnp.sum(next_obj.identities.active_mask.astype(jnp.int32))
+            if obj_scene_summary is not None:
+                info["object_scene_summary"] = obj_scene_summary
         return model, param_opt_state, next_hier, info
 
     return step

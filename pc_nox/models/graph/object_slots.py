@@ -224,6 +224,92 @@ class ObjectSlotState(eqx.Module):
     steps: Array          # () int32
 
 
+def select_default_object_slot_node(
+    model_or_config,
+    *,
+    obs_node: str = "obs",
+) -> Tuple[str, int]:
+    """Select the best default node & `coord_dim` for `ObjectSlotState` on ANY `GraphModel` topology.
+
+    - If a spatial 3-D `(C, H, W)` hidden node directly feeds `obs_node` (e.g. finest
+      `TpchConvNode` / `PcnConvNode`, even beneath a deep dense traced stack), selects it
+      with `coord_dim=2`.
+    - Else if `obs_node` itself is 3-D `(C, H, W)`, selects `obs_node` with `coord_dim=2`.
+    - Else (pure dense / flat 1-D graph), selects the lowest non-clamped temporal/hidden
+      node with `coord_dim=0` (coordinate-free abstract entity tokens).
+    """
+    cfg = getattr(model_or_config, "config", model_or_config)
+    names_set = set(cfg.names)
+    if obs_node in names_set:
+        obs_spec = cfg.spec(obs_node)
+        spatial_parents = [
+            p for p in obs_spec.parents
+            if p in names_set and (not cfg.spec(p).clamped) and len(cfg.spec(p).shape) == 3
+        ]
+        if spatial_parents:
+            return spatial_parents[0], 2
+        if len(obs_spec.shape) == 3:
+            return obs_node, 2
+
+    # Fallback for any spatial hidden node anywhere in graph
+    for s in reversed(cfg.node_specs):
+        if (not s.clamped) and len(s.shape) == 3:
+            return s.name, 2
+
+    # Pure dense / flat graph fallback: lowest non-clamped non-modulator node, coord_dim=0
+    for s in reversed(cfg.node_specs):
+        if (not s.clamped) and s.kind != "dpc_modulator":
+            return s.name, 0
+    return obs_node, 0
+
+
+def auto_object_slot_config(
+    feat_dim: int,
+    *,
+    spatial_shape: Optional[Tuple[int, int]] = None,
+    n_tokens: Optional[int] = None,
+    coord_dim: int = 2,
+    max_slots: int = 16,
+    init_feat_var: float = 0.25,
+    z_sigma: float = 2.15,
+) -> ObjectSlotConfig:
+    r"""Analytically derive `ObjectSlotConfig` from token/spatial geometry and feature dimension.
+
+    - `init_coord_var`: derived from spatial grid spacing $\Delta = 2 / \max(\min(H, W) - 1, 1)$
+      on $[-1, 1]^2$ as $\operatorname{clip}((1.25\,\Delta)^2,\; 0.02,\; 0.25)$.
+    - `active_mass_threshold`: scales gently with total token count $N$ via
+      $\operatorname{clip}(0.01\, N,\; 0.35,\; 4.0)$.
+    - `spawn_ll_threshold`: exact weighted per-dimension Gaussian tail quantile at `z_sigma`.
+    """
+    df = max(int(feat_dim), 1)
+    dc = max(int(coord_dim), 0)
+    if spatial_shape is not None and len(spatial_shape) == 2:
+        h, w = int(spatial_shape[0]), int(spatial_shape[1])
+        delta = 2.0 / float(max(min(h, w) - 1, 1))
+        init_cvar = float(min(0.25, max(0.02, (1.25 * delta) ** 2)))
+        n_tok = h * w if n_tokens is None else int(n_tokens)
+    else:
+        init_cvar = 0.08
+        n_tok = 64 if n_tokens is None else int(n_tokens)
+
+    mass_th = float(min(4.0, max(0.35, 0.01 * float(max(n_tok, 1)))))
+    cw, fw = 2.0, 1.0
+    ll_f = -0.5 * (math.log(2.0 * math.pi * max(float(init_feat_var), 1e-6)) + float(z_sigma) ** 2)
+    ll_c = -0.5 * (math.log(2.0 * math.pi * max(init_cvar, 1e-6)) + float(z_sigma) ** 2)
+    denom = fw * df + (cw * dc if dc > 0 else 0.0)
+    spawn_th = float((fw * df * ll_f + (cw * dc * ll_c if dc > 0 else 0.0)) / max(denom, 1e-6))
+
+    return ObjectSlotConfig(
+        max_slots=max(1, int(max_slots)),
+        coord_weight=cw,
+        feat_weight=fw,
+        init_coord_var=init_cvar,
+        init_feat_var=float(init_feat_var),
+        spawn_ll_threshold=spawn_th,
+        active_mass_threshold=mass_th,
+    )
+
+
 def init_object_slots(
     feat_dim: int,
     coord_dim: int = 2,
@@ -485,6 +571,24 @@ class ObjectIdentityState(eqx.Module):
     type_mean: Array     # (V, D_feat)
     type_var: Array      # (V, D_feat)
     type_counts: Array   # (V,)
+
+
+def auto_object_identity_config(
+    feat_dim: int,
+    *,
+    max_types: int = 16,
+    init_var: float = 0.25,
+    z_sigma: float = 2.15,
+) -> ObjectIdentityConfig:
+    """Analytically derive `ObjectIdentityConfig` (`iMM`) with exact Gaussian tail spawn threshold."""
+    _ = int(feat_dim)
+    v = max(float(init_var), 1e-6)
+    spawn_th = float(-0.5 * (math.log(2.0 * math.pi * v) + float(z_sigma) ** 2))
+    return ObjectIdentityConfig(
+        max_types=max(2, int(max_types)),
+        init_var=v,
+        spawn_ll_threshold=spawn_th,
+    )
 
 
 def init_object_identities(

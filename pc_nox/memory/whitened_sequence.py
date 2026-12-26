@@ -70,8 +70,8 @@ class BranchRecallResult(NamedTuple):
 class WhitenedSequenceMemoryConfig:
     """Static, hashable configuration for `WhitenedSequenceMemoryState`."""
     capacity: int = 512
-    beta: float = 20.0
-    similarity: str = "whitened_cosine"    # "whitened_cosine" | "whitened_dot" | "cosine" | "dot"
+    beta: Optional[float] = 20.0           # None -> auto-derived unit-variance c*sqrt(D) (V-HMN App. A.2)
+    similarity: str = "whitened_cosine"    # "whitened_cosine" | "whitened_dot" | "cosine" | "dot" | "l1" | "whitened_l1"
     whiten_mode: str = "sherman_morrison"  # "sherman_morrison" | "low_rank_diag" | "exact" | "none" | "auto"
     whiten_rank: Optional[int] = None      # rank r for "low_rank_diag"; None -> auto-scaled from D
     whiten_ridge: float = 1e-2             # ridge regularisation lambda > 0
@@ -100,12 +100,12 @@ class WhitenedSequenceMemoryConfig:
     def __post_init__(self):
         if self.capacity < 1:
             raise ValueError(f"capacity must be >= 1, got {self.capacity}")
-        if self.beta <= 0.0:
-            raise ValueError(f"beta must be > 0, got {self.beta}")
-        if self.similarity not in ("whitened_cosine", "whitened_dot", "cosine", "dot"):
+        if self.beta is not None and self.beta <= 0.0:
+            raise ValueError(f"beta must be > 0 or None, got {self.beta}")
+        if self.similarity not in ("whitened_cosine", "whitened_dot", "cosine", "dot", "l1", "whitened_l1"):
             raise ValueError(
                 f"similarity must be one of 'whitened_cosine', 'whitened_dot', 'cosine', 'dot', "
-                f"got {self.similarity!r}"
+                f"'l1', 'whitened_l1', got {self.similarity!r}"
             )
         if self.whiten_mode not in WHITEN_MODES:
             raise ValueError(f"whiten_mode must be one of {WHITEN_MODES}, got {self.whiten_mode!r}")
@@ -169,23 +169,67 @@ def auto_similarity_threshold(key_dim: int) -> float:
     return float(min(0.88, max(0.72, 0.68 + 0.9 / math.sqrt(d))))
 
 
+def auto_hopfield_beta(key_dim: int, *, scale: float = 3.0) -> float:
+    r"""Unit-variance dimension-aware Hopfield inverse temperature $\beta(D) =
+    \operatorname{clip}(c\sqrt{D}, 12.0, 64.0)$ (V-HMN App. A.2).
+
+    Since $\operatorname{Var}(\hat{z}^\top \hat{k}_j) = 1/D$ on the unit sphere,
+    scaling $\beta \propto \sqrt{D}$ keeps softmax sharpness invariant across
+    latent dimensions.
+    """
+    import math
+    d = max(int(key_dim), 1)
+    return float(min(64.0, max(12.0, float(scale) * math.sqrt(d))))
+
+
+def vendi_diversity_score(vectors: Array, valid_mask: Optional[Array] = None, *, eps: float = 1e-8) -> Array:
+    r"""Vendi Score $\mathrm{VS} = \exp(-\sum_i \lambda_i \ln \lambda_i)$ measuring
+    effective number of distinct prototypes / episodic diversity vs. gist collapse
+    (Friedman & Dieng, 2023; GENESIS, D'Alessandro et al., 2025)."""
+    X = jnp.asarray(vectors, dtype=jnp.float32)
+    norms = jnp.linalg.norm(X, axis=-1, keepdims=True) + eps
+    Xn = X / norms
+    if valid_mask is not None:
+        m = jnp.asarray(valid_mask, dtype=jnp.float32)
+        Xn = Xn * m[:, None]
+        n_eff = jnp.maximum(jnp.sum(m), 1.0)
+    else:
+        n_eff = jnp.asarray(float(X.shape[0]), dtype=jnp.float32)
+    # Use smaller of (N, N) or (D, D) Gram matrix for speed
+    if Xn.shape[0] <= Xn.shape[1]:
+        K = jnp.matmul(Xn, Xn.T, precision=_HI) / n_eff
+    else:
+        K = jnp.matmul(Xn.T, Xn, precision=_HI) / n_eff
+    K = 0.5 * (K + K.T)
+    eigs = jnp.maximum(jnp.linalg.eigvalsh(K), 0.0)
+    eigs = eigs / jnp.maximum(jnp.sum(eigs), eps)
+    ent = -jnp.sum(jnp.where(eigs > eps, eigs * jnp.log(jnp.maximum(eigs, eps)), 0.0))
+    return jnp.exp(ent)
+
+
 def resolve_wmcahn_config(
     dim: int,
     config: WhitenedSequenceMemoryConfig = WhitenedSequenceMemoryConfig(),
     *,
     low_rank_threshold: int = 256,
 ) -> WhitenedSequenceMemoryConfig:
-    """Resolve `"auto"` `whiten_mode`, `None` `whiten_rank`, and `None` `similarity_threshold`
-    from packed key dimension `dim`."""
+    """Resolve `"auto"` `whiten_mode`, `None` `whiten_rank`, `None` `beta`, and
+    `None` `similarity_threshold` from packed key dimension `dim`."""
     from dataclasses import replace
     mode = config.whiten_mode
     if mode == "auto":
         mode = "low_rank_diag" if dim > low_rank_threshold else "sherman_morrison"
     rank = auto_whiten_rank(dim) if config.whiten_rank is None else min(int(config.whiten_rank), dim)
+    beta_val = auto_hopfield_beta(dim) if config.beta is None else float(config.beta)
     sim_th = auto_similarity_threshold(dim) if config.similarity_threshold is None else float(config.similarity_threshold)
-    if mode == config.whiten_mode and rank == config.whiten_rank and sim_th == config.similarity_threshold:
+    if (
+        mode == config.whiten_mode
+        and rank == config.whiten_rank
+        and beta_val == config.beta
+        and sim_th == config.similarity_threshold
+    ):
         return config
-    return replace(config, whiten_mode=mode, whiten_rank=rank, similarity_threshold=sim_th)
+    return replace(config, whiten_mode=mode, whiten_rank=rank, beta=beta_val, similarity_threshold=sim_th)
 
 
 def init_whitened_sequence_memory(
@@ -381,6 +425,23 @@ def _whitened_similarities_low_rank_diag(
     eps: float = 1e-8,
 ) -> Array:
     """Compute `(C,)` whitened similarities in $\\mathcal{O}(C D r + r^3)$ via Woodbury."""
+    if similarity == "l1":
+        diff = jnp.abs(keys - query[None, :])
+        scale = jnp.mean(jnp.abs(query)) + 1e-4
+        return jnp.exp(-jnp.mean(diff, axis=-1) / scale)
+    if similarity == "whitened_l1":
+        # Diagonal precision weight from Woodbury: diag(P) = D^-1 - sum_j (W C)_{ij} W_{ij}
+        inv_d = 1.0 / jnp.maximum(lr_diag, 1e-8)
+        W = inv_d[:, None] * lr_factors
+        r = lr_factors.shape[1]
+        core = jnp.eye(r, dtype=keys.dtype) + jnp.matmul(lr_factors.T, W, precision=_HI)
+        C = jnp.linalg.solve(0.5 * (core + core.T), jnp.eye(r, dtype=keys.dtype))
+        diag_p = jnp.maximum(inv_d - jnp.sum(jnp.matmul(W, C, precision=_HI) * W, axis=-1), 1e-6)
+        w_sqrt = jnp.sqrt(diag_p)
+        diff = jnp.abs((keys - query[None, :]) * w_sqrt[None, :])
+        scale = jnp.mean(jnp.abs((query - mean) * w_sqrt)) + 1e-4
+        return jnp.exp(-jnp.mean(diff, axis=-1) / scale)
+
     kc = keys - mean[None, :]
     qc = query - mean
     inv_d = 1.0 / jnp.maximum(lr_diag, 1e-8)
@@ -425,6 +486,33 @@ def _whitened_similarities_dense(
         return jnp.matmul(kn, qn, precision=_HI)
     if similarity == "dot":
         return jnp.matmul(keys, query, precision=_HI)
+    if similarity == "l1":
+        diff = jnp.abs(keys - query[None, :])
+        scale = jnp.mean(jnp.abs(query)) + 1e-4
+        return jnp.exp(-jnp.mean(diff, axis=-1) / scale)
+    if similarity == "whitened_l1":
+        diag_p = jnp.maximum(jnp.diag(precision), 1e-6)
+        w_sqrt = jnp.sqrt(diag_p)
+        diff = jnp.abs((keys - query[None, :]) * w_sqrt[None, :])
+        scale = jnp.mean(jnp.abs((query - mean) * w_sqrt)) + 1e-4
+        return jnp.exp(-jnp.mean(diff, axis=-1) / scale)
+
+    if similarity == "l1":
+        diff = jnp.abs(keys - query[None, :])
+        scale = jnp.mean(jnp.abs(query)) + 1e-4
+        return jnp.exp(-jnp.mean(diff, axis=-1) / scale)
+    if similarity == "whitened_l1":
+        # Diagonal precision weight from Woodbury: diag(P) = D^-1 - sum_j (W C)_{ij} W_{ij}
+        inv_d = 1.0 / jnp.maximum(lr_diag, 1e-8)
+        W = inv_d[:, None] * lr_factors
+        r = lr_factors.shape[1]
+        core = jnp.eye(r, dtype=keys.dtype) + jnp.matmul(lr_factors.T, W, precision=_HI)
+        C = jnp.linalg.solve(0.5 * (core + core.T), jnp.eye(r, dtype=keys.dtype))
+        diag_p = jnp.maximum(inv_d - jnp.sum(jnp.matmul(W, C, precision=_HI) * W, axis=-1), 1e-6)
+        w_sqrt = jnp.sqrt(diag_p)
+        diff = jnp.abs((keys - query[None, :]) * w_sqrt[None, :])
+        scale = jnp.mean(jnp.abs((query - mean) * w_sqrt)) + 1e-4
+        return jnp.exp(-jnp.mean(diff, axis=-1) / scale)
 
     kc = keys - mean[None, :]
     qc = query - mean

@@ -178,13 +178,39 @@ from pc_nox.models.graph import (
 from pc_nox.models.graph.policy import sequences_to_control
 
 # CarRacing-v3 discrete actions: 0=noop, 1=right, 2=left, 3=gas, 4=brake
-# Continuous actions: [steer in [-1, 1], gas in [0, 1], brake in [0, 1]]
+# Note: Gymnasium CarRacing discrete physics uses steer=±0.60, gas=0.20, brake=0.80!
+# Continuous actions: [steer in [-1, 1], gas in [0, 1], brake in [0, 1]].
+# Policy outputs 2-D [steer, accel] in [-1, 1]^2 mapped to controllable Box2D physics
+# [0.85*steer, 0.45*max(accel,0), 0.80*max(-accel,0)] so gas and brake never fight
+# and ep-1 cruises on-track at controllable speed instead of spinning out at gas=0.7!
 NUM_ACTIONS = 5
 CONT_ACTION_DIM = 3
-CONT_LOW = (-1.0, 0.0, 0.0)
-CONT_HIGH = (1.0, 1.0, 1.0)
+STEER_SCALE = 0.85
+GAS_SCALE = 0.45
+BRAKE_SCALE = 0.80
+CONT_LOW = (-STEER_SCALE, 0.0, 0.0)
+CONT_HIGH = (STEER_SCALE, GAS_SCALE, BRAKE_SCALE)
+PEDAL_DIM = 2
+PEDAL_LOW = (-1.0, -1.0)
+PEDAL_HIGH = (1.0, 1.0)
 ACTION_NAMES = "[noop, right, left, gas, brake]"
 CROP_SIZE = 84  # frame[:84, 6:90] drops the bottom dashboard indicator bar
+
+
+def pedal_to_car_action(pedal_2d: jnp.ndarray) -> jnp.ndarray:
+    """Map continuous 2-D `[steer, accel] in [-1, 1]^2` to Box2D `[steer, gas, brake]`."""
+    steer = STEER_SCALE * jnp.clip(pedal_2d[..., 0], -1.0, 1.0)
+    accel = jnp.clip(pedal_2d[..., 1], -1.0, 1.0)
+    gas = GAS_SCALE * jnp.maximum(accel, 0.0)
+    brake = BRAKE_SCALE * jnp.maximum(-accel, 0.0)
+    return jnp.stack([steer, gas, brake], axis=-1)
+
+
+def car_action_to_pedal(car_3d: jnp.ndarray) -> jnp.ndarray:
+    """Inverse projection from 3-D `[steer, gas, brake]` back to 2-D `[steer, accel]`."""
+    steer = jnp.clip(car_3d[..., 0] / STEER_SCALE, -1.0, 1.0)
+    accel = jnp.clip(car_3d[..., 1] / GAS_SCALE - car_3d[..., 2] / BRAKE_SCALE, -1.0, 1.0)
+    return jnp.stack([steer, accel], axis=-1)
 
 
 # --------------------------------------------------------------------------- #
@@ -548,6 +574,7 @@ def run(args: argparse.Namespace, run_dir: Path) -> None:
         lookahead_kappa=float(args.lookahead_kappa),
         channel_kwta_ratio=args.channel_kwta_ratio,
         enable_dpc_modulator=True,
+        conv_mod_temperature=float(args.conv_mod_temperature),
         enable_precision_modulator=args.enable_precision_modulator,
         enable_titans_hope=args.use_3tier,
         enable_wmcahn=args.use_3tier,
@@ -576,8 +603,12 @@ def run(args: argparse.Namespace, run_dir: Path) -> None:
     wm_opt_state = wm_optim.init(eqx.filter(model, eqx.is_array))
     rollout_hist = HierarchyStateHistory(model, horizons=future_horizons) if future_horizons else None
 
-    # Canonical drift-free PC Sensory Belief dim: H*W recon + (H//2)*(W//2) pred_err + 3 intero
-    pc_belief_dim = obs_size * obs_size + (obs_size // 2) * (obs_size // 2) + 3
+    # Canonical drift-free PC Sensory Belief: keep policy/critic compact (~544-D at 42x42 via
+    # exact 2x2 pool to 21x21 + 10x10 err, or 983-D at 28x28) so online linear spatial control
+    # converges in 20-50 eps even while the world model sees full 42x42 HD frames!
+    belief_hw = (obs_size // 2, obs_size // 2) if obs_size > 28 else (obs_size, obs_size)
+    belief_err_hw = (belief_hw[0] // 2, belief_hw[1] // 2)
+    pc_belief_dim = belief_hw[0] * belief_hw[1] + belief_err_hw[0] * belief_err_hw[1] + 3
     policy_nodes = recommended_policy_nodes(model)  # used by optional discrete --controller bank
     mh_feat_nodes = ("core", "d0", "c0") if "d0" in model.nodes else ("core", "c0")
 
@@ -593,16 +624,22 @@ def run(args: argparse.Namespace, run_dir: Path) -> None:
         cpol_cfg_in = BayesianContinuousHabitualPolicyConfig(
             horizons=value_horizons,
             hidden_dim=int(args.policy_hidden_dim) if int(args.policy_hidden_dim) > 0 else None,
-            action_low=CONT_LOW,
-            action_high=CONT_HIGH,
-            init_mean_bias=(0.0, 0.55, -1.8),  # ep-1 starts accelerating smoothly down track
-            init_log_std=-0.75,
+            action_low=PEDAL_LOW,
+            action_high=PEDAL_HIGH,
+            init_mean_bias=(0.0, 0.25),  # ep-1 cruises gently on-road (gas~0.11, brake=0.0, matching discrete ep-1 speed!)
+            init_log_std=-0.50,          # rich proportional steering & throttle exploration from ep 1
+            log_std_min=-1.2,
+            log_std_max=0.0,
             policy_lr=args.policy_lr,
             kl_ema_coef=args.kl_ema_coef,
+            kl_prior_coef=0.020,         # Active Inference Gaussian prior KL prevents dead-corner collapse
+            prior_raw_u=(0.0, 0.25),
+            prior_std=1.0,
             entropy_coef=float(args.cont_entropy_coef),
+            update_mode="reinforce",
         )
         cpol_state, cpol_optim, cpol_cfg = init_bayesian_continuous_habitual_policy(
-            model, CONT_ACTION_DIM, feature_dim=pc_belief_dim, config=cpol_cfg_in, key=k_ctrl,
+            model, PEDAL_DIM, feature_dim=pc_belief_dim, config=cpol_cfg_in, key=k_ctrl,
         )
     else:
         pol_cfg_in = BayesianHabitualPolicyConfig(
@@ -722,28 +759,35 @@ def run(args: argparse.Namespace, run_dir: Path) -> None:
     latent_nodes = sys_obj.latent_nodes
     cont_low_j = jnp.asarray(CONT_LOW, dtype=jnp.float32)
     cont_high_j = jnp.asarray(CONT_HIGH, dtype=jnp.float32)
-    cont_center_j = 0.5 * (cont_high_j + cont_low_j)
-    cont_half_j = 0.5 * (cont_high_j - cont_low_j)
-    cont_prior_raw_u = jnp.asarray((0.0, 0.55, -1.8), dtype=jnp.float32)
-    cont_cem_std_j = jnp.asarray((0.35, 0.25, 0.18), dtype=jnp.float32)
+    cont_cem_std_j = jnp.asarray((0.30, 0.15, 0.15), dtype=jnp.float32)
+
+    def _compact_belief(o_j, y_after, y_prior, i_j):
+        if belief_hw != (obs_size, obs_size):
+            o_b = pool_spatial_target(o_j, belief_hw)
+            ya_b = pool_spatial_target(y_after, belief_hw)
+            yp_b = pool_spatial_target(y_prior, belief_hw)
+        else:
+            o_b, ya_b, yp_b = o_j, y_after, y_prior
+        return extract_pc_sensory_belief(o_b, ya_b, yp_b, i_j, err_pool_shape=belief_err_hw)
 
     @eqx.filter_jit
-    def step_act_cont_policy(cp_st, o_j, y_after, y_prior, i_j, rng_k, eps, noise_scale, update_norm: bool, eval_mode: bool):
-        belief = extract_pc_sensory_belief(o_j, y_after, y_prior, i_j)
+    def step_act_cont_policy(cp_st, o_j, y_after, y_prior, i_j, rng_k, noise_scale, update_norm: bool, eval_mode: bool):
+        belief = _compact_belief(o_j, y_after, y_prior, i_j)
+        # Strictly zero-mean on-policy sampling (no off-policy mean shift -> zero anti-gas pump!)
         return act_bayesian_continuous_habitual_policy(
             cp_st,
             features=belief,
             config=cpol_cfg,
             key=rng_k,
-            explore_eps=eps,
-            prior_raw_u=cont_prior_raw_u,
+            explore_eps=jnp.asarray(0.0, dtype=jnp.float32),
+            prior_raw_u=None,
             explore_noise_scale=noise_scale,
             update_norm=update_norm,
             greedy=eval_mode,
         )
 
     @eqx.filter_jit
-    def step_update_cont_policy(cp_st, phi, raw_u, tgs_m, v_ref):
+    def step_update_cont_policy(cp_st, phi, raw_u, tgs_m, v_ref, beh_mu, beh_std):
         return update_bayesian_continuous_habitual_policy(
             cp_st,
             cpol_optim,
@@ -752,6 +796,8 @@ def run(args: argparse.Namespace, run_dir: Path) -> None:
             tgs_m,
             config=cpol_cfg,
             value_preds_at_t=v_ref,
+            behavior_mu=beh_mu,
+            behavior_std=beh_std,
         )
 
     @eqx.filter_jit
@@ -806,7 +852,7 @@ def run(args: argparse.Namespace, run_dir: Path) -> None:
 
     @eqx.filter_jit
     def step_act_policy(p_st, o_j, y_after, y_prior, i_j, rng_k, eps, update_norm: bool, eval_mode: bool):
-        belief = extract_pc_sensory_belief(o_j, y_after, y_prior, i_j)
+        belief = _compact_belief(o_j, y_after, y_prior, i_j)
         p_out, phi, logits, probs, vals, act_train = act_bayesian_habitual_policy(
             p_st,
             features=belief,
@@ -844,7 +890,7 @@ def run(args: argparse.Namespace, run_dir: Path) -> None:
     ):
         """Stage-1 (~0.2 ms) System-1 habitual policy + v0.4 M3/M2/M1 MetaControl &
         calibration-free Intermittent Active Inference gate."""
-        belief = extract_pc_sensory_belief(o_j, y_after, y_prior, intero_j)
+        belief = _compact_belief(o_j, y_after, y_prior, intero_j)
         p_st, phi, habit_logits, _, v_cur, _ = act_bayesian_habitual_policy(
             p_st, features=belief, config=pol_cfg, key=rng_k, update_norm=update_norm, greedy=True,
         )
@@ -1070,24 +1116,24 @@ def run(args: argparse.Namespace, run_dir: Path) -> None:
                 )
                 st_with_i = {**h_eval.states, "intero": i_j}
                 if args.continuous:
-                    _, _, mean_act, _, _, _, act_pol = step_act_cont_policy(
+                    _, _, mean_pedal, _, _, _, act_pedal = step_act_cont_policy(
                         cpol_state, o_j, info["y_hat_after"], info["y_hat_combined"], i_j,
-                        ka, jnp.asarray(0.0, dtype=jnp.float32), jnp.asarray(0.0, dtype=jnp.float32), False, True,
+                        ka, jnp.asarray(0.0, dtype=jnp.float32), False, True,
                     )
+                    mean_car = pedal_to_car_action(mean_pedal)
                     efe_w_eval = min(1.0, max(0, ep_completed - 8) / 20.0)
                     w_blend = efe_w_eval * float(args.cont_efe_blend)
                     if args.controller == "efe" and w_blend > 1e-3:
                         cont_cem_eval, best_cont_seq = step_act_cont_efe(
-                            model, h_eval.wmcahn, h_eval.states, cont_cem_eval, mean_act,
+                            model, h_eval.wmcahn, h_eval.states, cont_cem_eval, mean_car,
                             jnp.asarray(st_i > 0), ka,
                         )
-                        act_j = jnp.clip(
-                            (1.0 - w_blend) * act_pol + w_blend * best_cont_seq[0],
-                            cont_low_j, cont_high_j,
-                        )
+                        cem_pedal0 = car_action_to_pedal(best_cont_seq[0])
+                        pedal_exec = jnp.clip((1.0 - w_blend) * act_pedal + w_blend * cem_pedal0, -1.0, 1.0)
+                        act_j = pedal_to_car_action(pedal_exec)
                         eval_delib.append(1.0)
                     else:
-                        act_j = act_pol
+                        act_j = pedal_to_car_action(act_pedal)
                         best_cont_seq = jnp.broadcast_to(act_j[None, :], (imag_h, CONT_ACTION_DIM))
                         eval_delib.append(0.0)
                     env_action = np.asarray(act_j, dtype=np.float32)
@@ -1152,10 +1198,10 @@ def run(args: argparse.Namespace, run_dir: Path) -> None:
                         cf_rows = []
                         if args.continuous:
                             cf_specs = (
-                                ("Left+Gas", (-0.75, 0.70, 0.0)),
-                                ("Straight Gas", (0.0, 0.80, 0.0)),
-                                ("Right+Gas", (0.75, 0.70, 0.0)),
-                                ("Hard Brake", (0.0, 0.0, 0.85)),
+                                ("Left+Gas", (-0.75, 0.25, 0.0)),
+                                ("Straight Gas", (0.0, 0.35, 0.0)),
+                                ("Right+Gas", (0.75, 0.25, 0.0)),
+                                ("Hard Brake", (0.0, 0.0, 0.80)),
                             )
                             for ci, (cf_name, cf_vec) in enumerate(cf_specs):
                                 cf_seq = jnp.broadcast_to(
@@ -1331,7 +1377,7 @@ def run(args: argparse.Namespace, run_dir: Path) -> None:
                 frac = 0.0
                 explore_eps = args.explore_eps
             explore_eps_j = jnp.asarray(explore_eps, dtype=jnp.float32)
-            cont_noise_j = jnp.asarray(0.75 + 0.35 * frac, dtype=jnp.float32)
+            cont_noise_j = jnp.asarray(0.65 + 0.35 * frac, dtype=jnp.float32)
             wm_active = (args.freeze_wm_after < 0) or (ep < args.freeze_wm_after)
 
             t_ep = time.perf_counter()
@@ -1339,6 +1385,8 @@ def run(args: argparse.Namespace, run_dir: Path) -> None:
             ep_bank_states: List[Optional[dict]] = []
             ep_actions: List[int] = []
             ep_raw_us: List[Optional[jnp.ndarray]] = []
+            ep_beh_mus: List[Optional[jnp.ndarray]] = []
+            ep_beh_stds: List[Optional[jnp.ndarray]] = []
             ep_rews: List[float] = []
             ep_vals: List[np.ndarray] = []
             next_to_update = 0
@@ -1371,9 +1419,13 @@ def run(args: argparse.Namespace, run_dir: Path) -> None:
                         ep_raw_us[ti],
                         jnp.asarray(tg),
                         jnp.asarray(ep_vals[ti]),
+                        ep_beh_mus[ti],
+                        ep_beh_stds[ti],
                     )
                     ep_phis[ti] = None
                     ep_raw_us[ti] = None
+                    ep_beh_mus[ti] = None
+                    ep_beh_stds[ti] = None
                 elif args.controller == "bank":
                     bank = step_update_bank(
                         bank, ep_bank_states[ti], jnp.asarray(ep_actions[ti], dtype=jnp.int32), jnp.asarray(tg),
@@ -1422,30 +1474,35 @@ def run(args: argparse.Namespace, run_dir: Path) -> None:
 
                 # Step 2: Action selection (Continuous Squashed-Gaussian + CEM, or Discrete EFE/Policy/Bank)
                 if args.continuous:
-                    cpol_state, phi, mean_act, raw_u, _, v_cur, act_pol = step_act_cont_policy(
+                    cpol_state, phi, mean_pedal, raw_u, pol_std, v_cur, act_pedal = step_act_cont_policy(
                         cpol_state, o_j, info["y_hat_after"], info["y_hat_combined"], i_j,
-                        ka, explore_eps_j, cont_noise_j, True, False,
+                        ka, cont_noise_j, True, False,
                     )
+                    mean_car = pedal_to_car_action(mean_pedal)
+                    mean_raw_u = jnp.arctanh(jnp.clip(mean_pedal, -0.95, 0.95))
                     efe_w = min(1.0, max(0, ep - 8) / 20.0)
                     w_blend = efe_w * float(args.cont_efe_blend)
                     if args.controller == "efe" and w_blend > 1e-3:
                         cont_cem_mean, best_cont_seq = step_act_cont_efe(
-                            model, hier.wmcahn, hier.states, cont_cem_mean, mean_act,
+                            model, hier.wmcahn, hier.states, cont_cem_mean, mean_car,
                             jnp.asarray(st_i > 0), ka,
                         )
-                        act_j = jnp.clip(
-                            (1.0 - w_blend) * act_pol + w_blend * best_cont_seq[0],
-                            cont_low_j, cont_high_j,
-                        )
-                        raw_u_exec = jnp.arctanh(
-                            jnp.clip((act_j - cont_center_j) / jnp.maximum(cont_half_j, 1e-6), -0.95, 0.95)
+                        cem_pedal0 = car_action_to_pedal(best_cont_seq[0])
+                        pedal_exec = jnp.clip((1.0 - w_blend) * act_pedal + w_blend * cem_pedal0, -1.0, 1.0)
+                        act_j = pedal_to_car_action(pedal_exec)
+                        raw_u_exec = jnp.arctanh(jnp.clip(pedal_exec, -0.95, 0.95))
+                        beh_mu = jnp.arctanh(
+                            jnp.clip((1.0 - w_blend) * mean_pedal + w_blend * cem_pedal0, -0.95, 0.95)
                         )
                         ep_delib_cnt += 1
                     else:
-                        act_j = act_pol
+                        act_j = pedal_to_car_action(act_pedal)
                         raw_u_exec = raw_u
+                        beh_mu = mean_raw_u
                     ep_phis.append(phi)
                     ep_raw_us.append(raw_u_exec)
+                    ep_beh_mus.append(beh_mu)
+                    ep_beh_stds.append(pol_std * cont_noise_j)
                     ep_bank_states.append(None)
                     ep_vals.append(np.asarray(v_cur))
                     env_action = np.asarray(act_j, dtype=np.float32)
@@ -1538,7 +1595,7 @@ def run(args: argparse.Namespace, run_dir: Path) -> None:
                         _, _, _, _, _, v_end, _ = step_act_cont_policy(
                             cpol_state,
                             jnp.asarray(o_np), info_end["y_hat_after"], info_end["y_hat_combined"], jnp.asarray(i_np),
-                            ka, jnp.asarray(0.0, dtype=jnp.float32), jnp.asarray(0.0, dtype=jnp.float32), False, True,
+                            ka, jnp.asarray(0.0, dtype=jnp.float32), False, True,
                         )
                         ep_vals.append(np.asarray(v_end))
                     elif truncated and args.controller != "bank":
@@ -1636,12 +1693,14 @@ def parse_args(argv: Optional[List[str]] = None) -> argparse.Namespace:
                    help="Action-conditioned delayed multi-step rollout horizons trained online via HierarchyStateHistory (default: 2 4; pass 0 to disable)")
     p.add_argument("--future-weight", type=float, default=0.25,
                    help="Weight of action-conditioned multi-step rollout loss in Tier-1 WM update (default: 0.25)")
-    p.add_argument("--policy-hidden-dim", type=int, default=128,
-                   help="Residual MLP hidden width for continuous Squashed-Gaussian policy head (default: 128; 0=linear)")
+    p.add_argument("--policy-hidden-dim", type=int, default=0,
+                   help="Optional residual MLP hidden width for continuous Squashed-Gaussian policy head (default: 0 -> fast spatial linear template)")
     p.add_argument("--cont-efe-blend", type=float, default=0.20,
                    help="System-2 continuous plan_cem_efe action blend weight over System-1 habitual policy (default: 0.20)")
     p.add_argument("--cont-entropy-coef", type=float, default=0.005,
                    help="Differential Gaussian entropy bonus for continuous policy (default: 0.005)")
+    p.add_argument("--conv-mod-temperature", type=float, default=0.25,
+                   help="Softmax temperature for K-basis conv action modulation HyperNet (default: 0.25 for crisp counterfactual routing)")
     p.add_argument("--eval-every", type=int, default=100, help="Evaluate & render/save video every N episodes (0=off)")
     p.add_argument("--eval-episodes", type=int, default=3, help="Fixed unseen tracks per evaluation")
     p.add_argument("--controller", choices=("efe", "policy", "bank"), default="efe",

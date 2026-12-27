@@ -2065,8 +2065,9 @@ def make_memory_hierarchy_step(
                 lambda a, b: jnp.where(has_prev, a, b), strat_upd, hier_state.stratified_novelty,
             )
             vigilance_scale = jnp.where(has_prev, strat_res.plasticity_scale, jnp.asarray(1.0, dtype=jnp.float32))
+        eff_states_curr = model.prospective_states(states_prev, states_curr)
         _, y_hat_after_dict = model.predict(
-            states_prev, states_curr, control_input, observation, modulator_gates=mod_gates,
+            states_prev, eff_states_curr, control_input, observation, modulator_gates=mod_gates,
         )
         energy_after = model.energy_fn(
             states_prev, states_curr, observation, control_input, modulator_gates=mod_gates,

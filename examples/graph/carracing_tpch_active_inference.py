@@ -17,14 +17,12 @@ Architecture overview
      `dense_fast_bottom_layers=0`, hierarchical log-spaced timescales
      `max_delay=30.0 -> max_delay_bottom=6.0`, `tPC-E` eligibility traces
      enabled across ALL three dense layers `('core', 'd0', 'd1')`), **Error
-     Highways** (`highway_every=2`, `core_highway=True`, `highway_alpha=0.1`),
-     **damped Augmented Lagrangian PC** (`alm_alpha=0.15, alm_decay=0.08`, 3.1x
-     sharper deep-stack credit assignment with exact `param_grad_traced` parity),
-     **Discrete Latent Equilibrium prospective lookahead**
-     (`lookahead_kappa=0.10`, reducing phase lag on fast rotating corners),
-     optional exact proximal $L_1$ (`--prox-l1`) & conv channel $k$-WTA
-     (`--channel-kwta-ratio`), and spectral-norm clipping
-     (`weight_norm="spectral_clip"`).
+     Highways** (`highway_every=2`, `core_highway=True`, `highway_alpha=0.1`) so
+     `obs` errors reach `c1`, `d1`, and `core` on settling step 1, and
+     spectral-norm clipping (`weight_norm="spectral_clip"`). Optional settling
+     ablations (`--alm-alpha`, `--lookahead-kappa`, `--prox-l1`,
+     `--channel-kwta-ratio`) are exposed via CLI (kept off by default because
+     `bPC + HEP + Adam` settling already preserves smooth latent manifolds).
    - **Layer-Stratified Hierarchical Novelty & ART Vigilance Guard
      (`enable_stratified_novelty=True`):** Separately tracks Winsorised online
      sensory ($E_{\text{low}}$) vs. semantic ($E_{\text{high}}$) energies and
@@ -62,19 +60,16 @@ Architecture overview
      + `MacroSRState` + BMR), and `--enable-object-slots` (`ObjectSlotState` +
      `ObjectIdentityState`).
 
-2. **Effort-Aware Active Inference Controller (`--controller efe | policy | bank`)**
-   - **`efe` (default, recommended — 4-Tier Cognitive Control + Intermittent
-     System-2 Imagination + System-1 Habitual Prior):**
+2. **Continual Active Inference Controller (`--controller efe | policy | bank`)**
+   - **`efe` (default, recommended — System-2 Warm-CEM Imagination + System-1
+     Habitual Prior, with optional `--enable-cognitive-control`):**
      Pairs System-1 `BayesianHabitualPolicyState` (reading `GraphModel`'s
-     canonical drift-free 983-D PC Sensory Belief) with **v0.4 4-Tier Cognitive
-     Control (`MetaControlState`: M3 Habit / M2 Surprise Deliberation / M1
-     Conflict Prospective Override $\gamma'$ + online Bayesian VoC head)** and
-     **Calibration-Free Intermittent Active Inference (`IntermittentPlanState`)**:
-     routine straightaways execute fast System-1 habit / cached plan steps
-     without redundant conv rollouts, while surprise, habit conflict, or
-     realised EFE error ($G(k) > \hat{G}(k)$) immediately engage System-2
-     `plan_discrete_efe` with **AXIOM Alg. 3 persistent warm-started structured
-     CEM** (`DiscreteCEMState`, automatically engaged when `A^H > 64`).
+     canonical drift-free 983-D PC Sensory Belief) with every-step System-2
+     `plan_discrete_efe` using **AXIOM Alg. 3 persistent warm-started 1-iter
+     structured CEM** (`DiscreteCEMState`, automatically engaged when `A^H > 64`).
+     Pass `--enable-cognitive-control` to opt into 4-tier `MetaControlState`
+     (M3/M2/M1) + Intermittent Active Inference gating when running deeper
+     horizons (`H >= 4`) or larger candidate budgets.
    - **`policy` (fast System-1 only):** `BayesianHabitualPolicyState` with
      Pillar-2 conjugate Normal–Gamma multi-horizon state-value critic
      (`horizons=(5, 20, 40)`), EMA acting copy, and KL-to-EMA trust region.
@@ -97,8 +92,8 @@ Requires: `pip install "gymnasium[box2d]"` (and `imageio[ffmpeg]` for `.mp4` sav
     # Headless / server run (saves .mp4 videos every 100 eps without opening a window):
     python examples/graph/carracing_tpch_active_inference.py --no-render-eval
 
-    # Full every-step System-2 Active Inference (disabling M3 habit / intermittent skipping):
-    python examples/graph/carracing_tpch_active_inference.py --controller efe --no-cognitive-control
+    # Opt-in 4-tier MetaControl + Intermittent gating (useful for deeper H>=4 / larger CEM budgets):
+    python examples/graph/carracing_tpch_active_inference.py --controller efe --enable-cognitive-control
 
     # Domain-randomised robust stack (heteroscedastic precision + whitened_l1 W-MCAHN):
     python examples/graph/carracing_tpch_active_inference.py --domain-randomize --enable-precision-modulator --wmcahn-similarity whitened_l1
@@ -565,15 +560,19 @@ def run(args: argparse.Namespace, run_dir: Path) -> None:
         key=k_mh,
     )
 
-    # 2b. v0.4 4-Tier Cognitive Control (`MetaControlState`) + Calibration-Free Intermittent Planning
+    # 2b. Optional v0.4 4-Tier Cognitive Control (`MetaControlState`) + Intermittent Planning
+    # Note: we feed beta-scaled `efe_weight * efe_beta * efe_centered` into `decide_meta_control`
+    # so `gamma_init=1.0` matches standard `-efe_beta * efe_centered` without CEM `1/beta` inflation.
     meta_cfg = MetaControlConfig(
-        gamma_init=max(float(args.efe_beta), 0.1),
-        gamma_min=0.05,
-        gamma_max=max(float(args.efe_beta) * 4.0, 2.0),
+        gamma_init=1.0,
+        gamma_min=0.5,
+        gamma_max=1.35,
         surprise_trigger_z=float(args.cognitive_surprise_z),
-        conflict_override_kl=0.35,
-        effort_cost_m2=0.03,
-        effort_cost_m1=0.08,
+        conflict_override_kl=0.60,
+        habit_weight_m2=1.0,
+        habit_weight_m1=0.75,
+        effort_cost_m2=0.05,
+        effort_cost_m1=0.25,
     )
     meta_state = init_meta_control(meta_cfg)
     inter_cfg = IntermittentPlanConfig(
@@ -699,28 +698,23 @@ def run(args: argparse.Namespace, run_dir: Path) -> None:
         else:
             should_delib = wm_ready
 
-        # Fast M3 / cached open-loop action path (used directly whenever ~should_delib)
-        cached_act, inter_adv = advance_intermittent_plan(inter_st)
-        use_cached = inter_st.has_plan & (~inter_trig.should_replan) & (~habit_confident)
+        # Fast M3 reactive action path (ALWAYS reacts to live camera frame via System-1 `habit_logits`
+        # instead of executing stale blind open-loop cached actions on fast 80ms driving steps!)
+        _, inter_adv = advance_intermittent_plan(inter_st)
         if eval_mode:
             if args.greedy_eval:
-                fast_act = jnp.where(use_cached, cached_act, jnp.argmax(habit_logits).astype(jnp.int32))
+                fast_act = jnp.argmax(habit_logits).astype(jnp.int32)
                 fast_probs = habit_probs
             else:
                 sharp = habit_logits / max(float(args.eval_temperature), 1e-3)
-                fast_act = jnp.where(use_cached, cached_act, jr.categorical(jr.fold_in(rng_k, 1), sharp).astype(jnp.int32))
+                fast_act = jr.categorical(jr.fold_in(rng_k, 1), sharp).astype(jnp.int32)
                 fast_probs = jax.nn.softmax(sharp)
         else:
             mixed = (1.0 - eps) * habit_probs + eps * gas_prior
-            sampled = jr.categorical(jr.fold_in(rng_k, 1), jnp.log(jnp.maximum(mixed, 1e-8))).astype(jnp.int32)
-            fast_act = jnp.where(use_cached, cached_act, sampled)
+            fast_act = jr.categorical(jr.fold_in(rng_k, 1), jnp.log(jnp.maximum(mixed, 1e-8))).astype(jnp.int32)
             fast_probs = habit_probs
 
-        fast_seq = jnp.where(
-            use_cached,
-            inter_st.plan_actions,
-            jnp.full((args.efe_horizon,), fast_act, dtype=jnp.int32),
-        )
+        fast_seq = jnp.full((args.efe_horizon,), fast_act, dtype=jnp.int32)
         return (
             p_st, meta_m3, inter_adv, phi, habit_logits, habit_probs, v_cur,
             should_delib, fast_act, fast_probs, fast_seq,
@@ -763,12 +757,13 @@ def run(args: argparse.Namespace, run_dir: Path) -> None:
         efe_centered = plan.action_efe - jnp.mean(plan.action_efe)
 
         if args.use_cognitive_control:
-            # 4-tier MetaControl arbitrates M2 deliberation vs. M1 prospective habit override
+            # 4-tier MetaControl arbitrates M2 deliberation vs. gentle M1 moderation using
+            # beta-scaled EFE so CEM's 1/beta normalisation never inflates fictive_gain.
             meta_next, dec = decide_meta_control(
                 meta_st,
                 habit_probs,
                 surprise_z=surp_z,
-                delib_efe_per_action=efe_weight * efe_centered,
+                delib_efe_per_action=(efe_weight * float(args.efe_beta)) * efe_centered,
                 config=meta_cfg,
             )
             combined_logits = jnp.log(jnp.maximum(dec.action_probs, 1e-8))
@@ -1324,24 +1319,24 @@ def parse_args(argv: Optional[List[str]] = None) -> argparse.Namespace:
     p.add_argument("--efe-cem-candidates", type=int, default=24,
                    help="Structured CEM candidate sequences per step when A^H > 64 (default: 24)")
     p.add_argument("--efe-beta", type=float, default=0.35, help="System-2 EFE precision relative to habitual prior")
-    p.add_argument("--no-cognitive-control", dest="use_cognitive_control", action="store_false",
-                   help="Disable v0.4 4-tier MetaControl (M3/M2/M1) + Intermittent Active Inference (run System-2 every step)")
+    p.add_argument("--enable-cognitive-control", dest="use_cognitive_control", action="store_true",
+                   help="Opt into v0.4 4-tier MetaControl (M3/M2/M1) + Intermittent Active Inference (useful for H>=4 / large CEM budgets)")
     p.add_argument("--cognitive-surprise-z", type=float, default=1.2,
-                   help="Surprise z-score threshold waking M3 habit -> M2 System-2 deliberation (default: 1.2)")
+                   help="Surprise z-score threshold waking M3 habit -> M2 System-2 deliberation when --enable-cognitive-control (default: 1.2)")
     p.add_argument("--core-dim", type=int, default=64,
                    help="Top-level traced tpch_control core width above dense layers (default: 64)")
     p.add_argument("--dense-widths", type=int, nargs="*", default=[48, 48],
                    help="Traced dense tpch_hidden widths between core and c0 (default: 48 48; pass 0 for conv+core only)")
-    p.add_argument("--alm-alpha", type=float, default=0.15,
-                   help="Damped PC-ALM dual ascent rate for deep 6-layer credit propagation (default: 0.15; 0=off)")
+    p.add_argument("--alm-alpha", type=float, default=0.0,
+                   help="Optional damped PC-ALM dual ascent rate (excels on unidirectional SGD-settled chains without HEP; keep 0.0 with Adam+HEP+bPC)")
     p.add_argument("--alm-decay", type=float, default=0.08,
-                   help="PC-ALM dual damping preventing long-T ringing (default: 0.08)")
-    p.add_argument("--lookahead-kappa", type=float, default=0.10,
-                   help="Discrete Latent Equilibrium prospective velocity lookahead (default: 0.10; 0=off)")
+                   help="PC-ALM dual damping preventing long-T ringing when --alm-alpha > 0 (default: 0.08)")
+    p.add_argument("--lookahead-kappa", type=float, default=0.0,
+                   help="Optional Discrete Latent Equilibrium prospective velocity lookahead (for low n_infer_steps=1..3; default: 0.0)")
     p.add_argument("--prox-l1", type=float, default=0.0,
-                   help="Optional exact proximal L1 activity sparsity soft-thresholding (default: 0.0)")
+                   help="Optional exact proximal L1 activity sparsity soft-thresholding (scale <= 0.05*activity_lr, e.g. 5e-4 for Adam 1.5e-2; default: 0.0)")
     p.add_argument("--channel-kwta-ratio", type=float, default=None,
-                   help="Optional filter-level conv channel k-WTA keep ratio in (0, 1] (default: None)")
+                   help="Optional filter-level conv channel k-WTA keep ratio in (0, 1] (best on wide >=32-ch conv stacks; default: None)")
     p.add_argument("--no-stratified-novelty", dest="use_stratified_novelty", action="store_false",
                    help="Disable layer-stratified novelty & ART vigilance slow-weight guard")
     p.add_argument("--no-product-key", dest="use_product_key", action="store_false",

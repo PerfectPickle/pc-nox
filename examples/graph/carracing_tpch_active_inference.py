@@ -628,15 +628,16 @@ def run(args: argparse.Namespace, run_dir: Path) -> None:
             action_high=PEDAL_HIGH,
             init_mean_bias=(0.0, 0.25),  # ep-1 cruises gently on-road (gas~0.11, brake=0.0, matching discrete ep-1 speed!)
             init_log_std=-0.50,          # rich proportional steering & throttle exploration from ep 1
-            log_std_min=-1.2,
+            log_std_min=-1.0,
             log_std_max=0.0,
             policy_lr=args.policy_lr,
-            kl_ema_coef=args.kl_ema_coef,
+            kl_ema_coef=max(float(args.kl_ema_coef), 0.15),
             kl_prior_coef=0.020,         # Active Inference Gaussian prior KL prevents dead-corner collapse
             prior_raw_u=(0.0, 0.25),
             prior_std=1.0,
             entropy_coef=float(args.cont_entropy_coef),
             update_mode="reinforce",
+            natural_grad=True,           # Fisher-Natural PG eliminates 1/std^2 late-training oscillations!
         )
         cpol_state, cpol_optim, cpol_cfg = init_bayesian_continuous_habitual_policy(
             model, PEDAL_DIM, feature_dim=pc_belief_dim, config=cpol_cfg_in, key=k_ctrl,
@@ -805,7 +806,7 @@ def run(args: argparse.Namespace, run_dir: Path) -> None:
         """Warm-started System-2 continuous `plan_cem_efe` around the habitual mean action."""
         def pref_intero_cont(obs_tau, _st_tau, _hs_tau):
             i = obs_tau["intero"]
-            return 0.55 * i[:, 0] + 0.15 * i[:, 1] + 0.25 * i[:, 2]
+            return 0.55 * i[:, 0] + 0.05 * i[:, 1] + 0.40 * i[:, 2]
 
         hab_tile = jnp.broadcast_to(habit_mean_act[None, :], (args.efe_horizon, CONT_ACTION_DIM))
         shifted = jnp.concatenate([prev_cem_mean[1:], habit_mean_act[None, :]], axis=0)
@@ -1075,7 +1076,7 @@ def run(args: argparse.Namespace, run_dir: Path) -> None:
 
     # ---- Evaluation helper (renders live AND saves .mp4 & counterfactual .png!) ---- #
     def evaluate(ep_completed: int, viewer: LiveFrameViewer, eval_env: CarRacingWrapper):
-        nonlocal key
+        eval_key = jr.PRNGKey(int(args.seed) + 999_999 + int(ep_completed))
         eval_rets, eval_speeds, eval_ontrack = [], [], []
         eval_t1, eval_comb, eval_t2, eval_t3, eval_trust = [], [], [], [], []
         eval_t25, eval_vig, eval_delib, eval_m1 = [], [], [], []
@@ -1108,7 +1109,7 @@ def run(args: argparse.Namespace, run_dir: Path) -> None:
             ep_ret = 0.0
             speeds, ontracks = [], []
             for st_i in range(args.max_steps):
-                key, ks, ka, ki = jr.split(key, 4)
+                eval_key, ks, ka, ki = jr.split(eval_key, 4)
                 o_j, i_j = jnp.asarray(o_np), jnp.asarray(i_np)
                 _, _, h_eval, info = sys_obj.step_fn(
                     model, h_eval, {"obs": o_j, "intero": i_j},

@@ -1744,6 +1744,7 @@ class BayesianContinuousHabitualPolicyConfig:
     prior_std: float = 1.0
     entropy_coef: float = 0.005
     update_mode: str = "reinforce"
+    natural_grad: bool = True
     awr_temperature: float = 0.75
     awr_max_weight: float = 8.0
     target_clip: Optional[Tuple[float, float]] = (-10.0, 15.0)
@@ -1881,6 +1882,7 @@ def init_bayesian_continuous_habitual_policy(
         prior_std=config.prior_std,
         entropy_coef=config.entropy_coef,
         update_mode=config.update_mode,
+        natural_grad=config.natural_grad,
         awr_temperature=config.awr_temperature,
         awr_max_weight=config.awr_max_weight,
         target_clip=config.target_clip,
@@ -2025,10 +2027,22 @@ def update_bayesian_continuous_habitual_policy(
     else:
         pg_weight = is_ratio * adv_norm
 
+    use_nat = bool(config.natural_grad)
+
     def _pol_loss(pol_params, pol_static):
         pol = eqx.combine(pol_params, pol_static)
-        lp, mu, std = pol.log_prob_raw(phi, u_act)
-        pg = -pg_weight * lp
+        if use_nat:
+            mu, std = pol.mean_and_std(phi)
+            mu_sg = jax.lax.stop_gradient(mu)
+            # Exact Fisher-Natural Policy Gradient for diagonal Gaussian:
+            #   F_mu = 1 / std^2  => F_mu^{-1} grad_mu(-log pi) = -(u - mu)  [eliminates 1/std^2 blowup!]
+            #   F_log_std = 2     => damped 0.25x score prevents single-episode variance collapse
+            lp_mu_nat = -0.5 * jnp.sum((u_act - mu) ** 2)
+            lp_std_nat = -0.125 * jnp.sum(((u_act - mu_sg) / std) ** 2 + 2.0 * jnp.log(std))
+            pg = -pg_weight * (lp_mu_nat + lp_std_nat)
+        else:
+            lp, mu, std = pol.log_prob_raw(phi, u_act)
+            pg = -pg_weight * lp
         ent = jnp.sum(jnp.log(std) + 0.5 * (1.0 + math.log(2.0 * math.pi)))
         kl_trust = jnp.sum(
             jnp.log(std / ref_std) + (ref_std ** 2 + (ref_mu - mu) ** 2) / (2.0 * std ** 2) - 0.5

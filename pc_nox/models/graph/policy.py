@@ -1599,3 +1599,426 @@ def update_bayesian_habitual_policy(
         horizon_weights=state.horizon_weights,
         critic_config=state.critic_config,
     )
+
+
+# --------------------------------------------------------------------------- #
+# 7. Continuous Active Inference Habitual Policy (`ContinuousPolicyHead` +
+#    `BayesianContinuousHabitualPolicyState`)
+# --------------------------------------------------------------------------- #
+
+class ContinuousPolicyHead(eqx.Module):
+    r"""Squashed-Gaussian continuous habitual policy $\pi_\theta(a \mid \phi)$
+    with spatial-preserving linear path + optional nonlinear residual MLP
+    (learns proportional steering on episode 1 and nonlinear speed$\times$curve
+    throttle/braking smoothly online)."""
+
+    lin_mean: eqx.nn.Linear
+    mlp_in: Optional[eqx.nn.Linear]
+    mlp_out: Optional[eqx.nn.Linear]
+    log_std: Array
+    action_low: Tuple[float, ...] = eqx.field(static=True)
+    action_high: Tuple[float, ...] = eqx.field(static=True)
+    feat_scale: float = eqx.field(static=True)
+    max_mean: float = eqx.field(static=True)
+    log_std_min: float = eqx.field(static=True)
+    log_std_max: float = eqx.field(static=True)
+    source_nodes: Tuple[str, ...] = eqx.field(static=True)
+    action_dim: int = eqx.field(static=True)
+
+    def __init__(
+        self,
+        feature_dim: int,
+        action_dim: int,
+        *,
+        action_low: Sequence[float],
+        action_high: Sequence[float],
+        hidden_dim: Optional[int] = 128,
+        init_mean_bias: Optional[Sequence[float]] = None,
+        init_log_std: float = -0.75,
+        log_std_min: float = -1.6,
+        log_std_max: float = -0.15,
+        max_mean: float = 2.2,
+        source_nodes: Sequence[str] = (),
+        key: PRNGKeyArray,
+        dtype=jnp.float32,
+    ):
+        k1, k2, k3 = jr.split(key, 3)
+        f_dim = int(feature_dim)
+        a_dim = int(action_dim)
+        # Dimension-invariant scaling keeps AdamW step size O(0.02) regardless of feature_dim
+        f_scale = 1.0 / math.sqrt(max(f_dim / 64.0, 1.0))
+        lin = eqx.nn.Linear(f_dim, a_dim, key=k1, dtype=dtype)
+        lin = eqx.tree_at(
+            lambda l: l.weight,
+            lin,
+            0.005 * jr.normal(k1, lin.weight.shape, dtype=dtype),
+        )
+        if init_mean_bias is not None:
+            lin = eqx.tree_at(
+                lambda l: l.bias,
+                lin,
+                jnp.asarray(init_mean_bias, dtype=dtype).reshape((a_dim,)),
+            )
+        else:
+            lin = eqx.tree_at(lambda l: l.bias, lin, jnp.zeros((a_dim,), dtype=dtype))
+        self.lin_mean = lin
+
+        if hidden_dim is not None and int(hidden_dim) > 0:
+            h_dim = int(hidden_dim)
+            m_in = eqx.nn.Linear(f_dim, h_dim, key=k2, dtype=dtype)
+            m_out = eqx.nn.Linear(h_dim, a_dim, use_bias=False, key=k3, dtype=dtype)
+            m_out = eqx.tree_at(
+                lambda l: l.weight,
+                m_out,
+                0.002 * jr.normal(k3, m_out.weight.shape, dtype=dtype),
+            )
+            self.mlp_in = m_in
+            self.mlp_out = m_out
+        else:
+            self.mlp_in = None
+            self.mlp_out = None
+
+        self.log_std = jnp.full((a_dim,), float(init_log_std), dtype=dtype)
+        self.action_low = tuple(float(x) for x in action_low)
+        self.action_high = tuple(float(x) for x in action_high)
+        self.feat_scale = float(f_scale)
+        self.max_mean = float(max_mean)
+        self.log_std_min = float(log_std_min)
+        self.log_std_max = float(log_std_max)
+        self.source_nodes = tuple(source_nodes)
+        self.action_dim = a_dim
+
+    def mean_and_std(self, phi: Array) -> Tuple[Array, Array]:
+        """Return smoothly bounded pre-squash Gaussian `(mu, std)` of shape `(action_dim,)`."""
+        mu_raw = self.lin_mean(phi * self.feat_scale)
+        if self.mlp_in is not None and self.mlp_out is not None:
+            h = self.mlp_in(phi)
+            h = h / jnp.sqrt(jnp.mean(h * h) + 1e-4)  # RMSNorm stabilises online B=1 MLP!
+            mu_raw = mu_raw + self.mlp_out(jax.nn.silu(h))
+        # Smooth saturation guard prevents tanh dead-zone collapse while preserving 98% range
+        mu = self.max_mean * jnp.tanh(mu_raw / self.max_mean)
+        ls = jnp.clip(self.log_std, self.log_std_min, self.log_std_max)
+        return mu, jnp.exp(ls)
+
+    def squash(self, raw_u: Array) -> Array:
+        """Map unconstrained `raw_u` to `[action_low, action_high]` via smooth `tanh`."""
+        lo = jnp.asarray(self.action_low, dtype=raw_u.dtype)
+        hi = jnp.asarray(self.action_high, dtype=raw_u.dtype)
+        center = 0.5 * (hi + lo)
+        half = 0.5 * (hi - lo)
+        return center + half * jnp.tanh(raw_u)
+
+    def log_prob_raw(self, phi: Array, raw_u: Array) -> Tuple[Array, Array, Array]:
+        """Exact squashed-Gaussian `(log_prob, mu, std)` evaluated at `raw_u`."""
+        mu, std = self.mean_and_std(phi)
+        lo = jnp.asarray(self.action_low, dtype=raw_u.dtype)
+        hi = jnp.asarray(self.action_high, dtype=raw_u.dtype)
+        half = jnp.maximum(0.5 * (hi - lo), 1e-6)
+        z = (raw_u - mu) / std
+        lp_gauss = -0.5 * (z * z + 2.0 * jnp.log(std) + math.log(2.0 * math.pi))
+        t = jnp.tanh(raw_u)
+        log_det = jnp.log(half * jnp.maximum(1.0 - t * t, 1e-6))
+        return jnp.sum(lp_gauss - log_det), mu, std
+
+
+@dataclass(frozen=True)
+class BayesianContinuousHabitualPolicyConfig:
+    """Plug-and-play configuration for `BayesianContinuousHabitualPolicyState`."""
+    horizons: Tuple[int, ...] = (5, 20, 40)
+    horizon_weights: Optional[Tuple[float, ...]] = None
+    hidden_dim: Optional[int] = 128
+    action_low: Tuple[float, ...] = (-1.0, 0.0, 0.0)
+    action_high: Tuple[float, ...] = (1.0, 1.0, 1.0)
+    init_mean_bias: Optional[Tuple[float, ...]] = None
+    init_log_std: float = -0.75
+    log_std_min: float = -1.6
+    log_std_max: float = -0.15
+    policy_lr: float = 3.0e-4
+    weight_decay: float = 1.0e-4
+    grad_clip: float = 1.0
+    grad_accum: int = 4
+    ema_decay: float = 0.99
+    kl_ema_coef: float = 0.10
+    entropy_coef: float = 0.005
+    target_clip: Optional[Tuple[float, float]] = (-10.0, 15.0)
+    adv_clip: float = 5.0
+    adv_floor: float = 0.05
+    adv_ema_decay: float = 0.99
+    norm_decay: float = 0.999
+    norm_eps: float = 1e-2
+    critic_config: Optional[BayesianHeadConfig] = None
+
+
+class BayesianContinuousHabitualPolicyState(eqx.Module):
+    """System-1 Continuous Active Inference Habitual Policy + Pillar-2 Conjugate Bayesian Critic."""
+    norm: RunningFeatureNormState
+    critic: BayesianLinearHeadState
+    policy: ContinuousPolicyHead
+    policy_ema: ContinuousPolicyHead
+    opt_state: Any
+    adv_mean: Array
+    adv_ema: Array
+    adv_scale: Array
+    adv_count: Array
+    source_nodes: Tuple[str, ...] = eqx.field(static=True)
+    action_dim: int = eqx.field(static=True)
+    horizons: Tuple[int, ...] = eqx.field(static=True)
+    horizon_weights: Tuple[float, ...] = eqx.field(static=True)
+    critic_config: BayesianHeadConfig = eqx.field(static=True)
+
+
+def init_bayesian_continuous_habitual_policy(
+    model_or_config,
+    action_dim: int,
+    *,
+    source_nodes: Optional[Sequence[str]] = None,
+    feature_dim: Optional[int] = None,
+    config: BayesianContinuousHabitualPolicyConfig = BayesianContinuousHabitualPolicyConfig(),
+    key: PRNGKeyArray = jr.PRNGKey(0),
+    dtype=jnp.float32,
+) -> Tuple[BayesianContinuousHabitualPolicyState, optax.GradientTransformation, BayesianContinuousHabitualPolicyConfig]:
+    """Initialise a continuous `BayesianContinuousHabitualPolicyState` and its Optax optimiser."""
+    hs = tuple(sorted(set(int(h) for h in config.horizons)))
+    if config.horizon_weights is None:
+        hw = tuple(1.0 / len(hs) for _ in hs)
+    else:
+        s_w = sum(float(w) for w in config.horizon_weights)
+        hw = tuple(float(w) / s_w for w in config.horizon_weights)
+
+    if feature_dim is not None:
+        nodes = tuple(source_nodes) if source_nodes is not None else ()
+        feat_dim = int(feature_dim)
+    else:
+        cfg = getattr(model_or_config, "config", model_or_config)
+        nodes = recommended_policy_nodes(cfg) if source_nodes is None else tuple(source_nodes)
+        feat_dim = sum(int(math.prod(cfg.spec(n).shape)) for n in nodes)
+
+    norm_state = init_running_feature_norm(feat_dim, dtype=dtype)
+    if config.critic_config is not None:
+        eff_critic_cfg = config.critic_config
+    elif feat_dim > 256:
+        eff_critic_cfg = BayesianHeadConfig(
+            cov_mode="diagonal",
+            prior_precision=max(2.0, 0.05 * feat_dim),
+            bias_prior_precision=1.0,
+            forgetting=0.998,
+            adaptive_forgetting=True,
+            forgetting_min=0.994,
+        )
+    else:
+        eff_critic_cfg = auto_bayesian_head_config(feat_dim)
+
+    critic_state, resolved_critic_cfg = init_bayesian_linear_head(
+        feat_dim, len(hs), eff_critic_cfg, dtype=dtype,
+    )
+    pol = ContinuousPolicyHead(
+        feat_dim,
+        int(action_dim),
+        action_low=config.action_low,
+        action_high=config.action_high,
+        hidden_dim=config.hidden_dim,
+        init_mean_bias=config.init_mean_bias,
+        init_log_std=config.init_log_std,
+        log_std_min=config.log_std_min,
+        log_std_max=config.log_std_max,
+        source_nodes=nodes,
+        key=jr.fold_in(key, 1),
+        dtype=dtype,
+    )
+    pol_ema = jax.tree_util.tree_map(lambda a: a.copy() if eqx.is_array(a) else a, pol)
+
+    base_opt = optax.chain(
+        optax.clip_by_global_norm(float(config.grad_clip)),
+        optax.adamw(float(config.policy_lr), weight_decay=float(config.weight_decay)),
+    )
+    optim = (
+        optax.MultiSteps(base_opt, every_k_schedule=int(config.grad_accum)).gradient_transformation()
+        if int(config.grad_accum) > 1
+        else base_opt
+    )
+    opt_state = optim.init(eqx.filter(pol, eqx.is_array))
+
+    state = BayesianContinuousHabitualPolicyState(
+        norm=norm_state,
+        critic=critic_state,
+        policy=pol,
+        policy_ema=pol_ema,
+        opt_state=opt_state,
+        adv_mean=jnp.asarray(0.0, dtype=dtype),
+        adv_ema=jnp.asarray(0.0, dtype=dtype),
+        adv_scale=jnp.asarray(0.0, dtype=dtype),
+        adv_count=jnp.asarray(0.0, dtype=dtype),
+        source_nodes=nodes,
+        action_dim=int(action_dim),
+        horizons=hs,
+        horizon_weights=hw,
+        critic_config=resolved_critic_cfg,
+    )
+    resolved_cfg = BayesianContinuousHabitualPolicyConfig(
+        horizons=hs,
+        horizon_weights=hw,
+        hidden_dim=config.hidden_dim,
+        action_low=config.action_low,
+        action_high=config.action_high,
+        init_mean_bias=config.init_mean_bias,
+        init_log_std=config.init_log_std,
+        log_std_min=config.log_std_min,
+        log_std_max=config.log_std_max,
+        policy_lr=config.policy_lr,
+        weight_decay=config.weight_decay,
+        grad_clip=config.grad_clip,
+        grad_accum=config.grad_accum,
+        ema_decay=config.ema_decay,
+        kl_ema_coef=config.kl_ema_coef,
+        entropy_coef=config.entropy_coef,
+        target_clip=config.target_clip,
+        adv_clip=config.adv_clip,
+        adv_floor=config.adv_floor,
+        adv_ema_decay=config.adv_ema_decay,
+        norm_decay=config.norm_decay,
+        norm_eps=config.norm_eps,
+        critic_config=resolved_critic_cfg,
+    )
+    return state, optim, resolved_cfg
+
+
+def act_bayesian_continuous_habitual_policy(
+    state: BayesianContinuousHabitualPolicyState,
+    graph_states: Optional[Mapping[str, Array]] = None,
+    *,
+    features: Optional[Array] = None,
+    config: BayesianContinuousHabitualPolicyConfig,
+    key: PRNGKeyArray,
+    explore_eps: Array = jnp.asarray(0.0, dtype=jnp.float32),
+    prior_raw_u: Optional[Array] = None,
+    explore_noise_scale: Array = jnp.asarray(1.0, dtype=jnp.float32),
+    update_norm: bool = True,
+    greedy: bool = False,
+) -> Tuple[BayesianContinuousHabitualPolicyState, Array, Array, Array, Array, Array, Array]:
+    """Normalise features, predict multi-horizon values & Squashed-Gaussian continuous action.
+
+    When `not greedy` and `prior_raw_u` is provided, smoothly mixes `explore_eps`
+    of the Active Inference habitual prior `prior_raw_u` into the sampling mean
+    (exact continuous analogue of discrete `prior_probs` mixing).
+
+    Returns:
+        `(new_state, phi, mean_action, raw_u, std, values, action)`
+    """
+    if features is not None:
+        raw_feat = jnp.reshape(jnp.asarray(features, dtype=jnp.float32), (-1,))
+    elif graph_states is not None:
+        raw_feat = extract_graph_features(graph_states, state.source_nodes)
+    else:
+        raise ValueError("Pass either `graph_states` or `features`")
+    new_norm, phi = apply_running_feature_norm(
+        state.norm, raw_feat, update=update_norm, decay=config.norm_decay, eps=config.norm_eps,
+    )
+    values = predict_bayesian_linear_head(state.critic, phi, state.critic_config).mean
+    mu, std = state.policy_ema.mean_and_std(phi)
+    mean_action = state.policy_ema.squash(mu)
+    if greedy:
+        raw_u = mu
+    else:
+        if prior_raw_u is not None:
+            eps_c = jnp.clip(jnp.asarray(explore_eps, dtype=mu.dtype), 0.0, 1.0)
+            mu_samp = (1.0 - eps_c) * mu + eps_c * jnp.asarray(prior_raw_u, dtype=mu.dtype)
+        else:
+            mu_samp = mu
+        raw_u = mu_samp + (std * jnp.asarray(explore_noise_scale, dtype=std.dtype)) * jr.normal(key, mu.shape, dtype=mu.dtype)
+    action = state.policy_ema.squash(raw_u)
+    new_state = eqx.tree_at(lambda s: s.norm, state, new_norm) if update_norm else state
+    return new_state, phi, mean_action, raw_u, std, values, action
+
+
+def update_bayesian_continuous_habitual_policy(
+    state: BayesianContinuousHabitualPolicyState,
+    optim: optax.GradientTransformation,
+    phi: Array,
+    raw_u: Array,
+    value_targets: Array,
+    *,
+    config: BayesianContinuousHabitualPolicyConfig,
+    value_preds_at_t: Optional[Array] = None,
+    valid: Array = jnp.asarray(True),
+) -> BayesianContinuousHabitualPolicyState:
+    """Pure-JAX online update for the Pillar-2 Bayesian critic and KL-anchored
+    Squashed-Gaussian continuous Active Inference habitual policy."""
+    tgs = jnp.reshape(jnp.asarray(value_targets, dtype=phi.dtype), (len(state.horizons),))
+    if config.target_clip is not None:
+        tgs = jnp.clip(tgs, float(config.target_clip[0]), float(config.target_clip[1]))
+    u_act = jnp.reshape(jnp.asarray(raw_u, dtype=phi.dtype), (state.action_dim,))
+    hw = jnp.asarray(state.horizon_weights, dtype=phi.dtype)
+
+    v_ref = (
+        predict_bayesian_linear_head(state.critic, phi, state.critic_config).mean
+        if value_preds_at_t is None
+        else jnp.reshape(jnp.asarray(value_preds_at_t, dtype=phi.dtype), (len(state.horizons),))
+    )
+    raw_adv = jnp.sum(hw * (tgs - v_ref))
+
+    # 1. Exact conjugate Bayesian update for multi-horizon state-value critic V_h(z)
+    crit_cand = update_bayesian_linear_head(state.critic, phi, tgs, state.critic_config)
+    new_critic = jax.tree_util.tree_map(lambda n, o: jnp.where(valid, n, o), crit_cand, state.critic)
+
+    # 2. Pure-JAX running advantage outlier clip, centring, and scaling
+    has_stats = state.adv_count > 0.0
+    d_ema = float(config.adv_ema_decay)
+    floor = float(config.adv_floor)
+    bnd = float(config.adv_clip) * jnp.maximum(state.adv_ema, floor)
+    adv_c = jnp.where(has_stats & (config.adv_clip > 0.0), jnp.clip(raw_adv, -bnd, bnd), raw_adv)
+    new_mean = jnp.where(has_stats, d_ema * state.adv_mean + (1.0 - d_ema) * adv_c, adv_c)
+    adv_cent = adv_c - new_mean
+    mag = jnp.abs(adv_cent)
+    new_ema = jnp.where(has_stats, d_ema * state.adv_ema + (1.0 - d_ema) * mag, mag)
+    new_scale = jnp.where(has_stats, d_ema * state.adv_scale + (1.0 - d_ema) * mag, mag)
+    adv_norm = adv_cent / (jnp.maximum(new_scale, floor) + 1e-8)
+
+    # 3. Exact analytical Gaussian KL-anchored continuous Active Inference policy update
+    ref_mu, ref_std = jax.lax.stop_gradient(state.policy_ema.mean_and_std(phi))
+    ent_c = float(config.entropy_coef)
+    kl_c = float(config.kl_ema_coef)
+
+    def _pol_loss(pol_params, pol_static):
+        pol = eqx.combine(pol_params, pol_static)
+        lp, mu, std = pol.log_prob_raw(phi, u_act)
+        pg = -adv_norm * lp
+        ent = jnp.sum(jnp.log(std) + 0.5 * (1.0 + math.log(2.0 * math.pi)))
+        kl_trust = jnp.sum(
+            jnp.log(std / ref_std) + (ref_std ** 2 + (ref_mu - mu) ** 2) / (2.0 * std ** 2) - 0.5
+        )
+        return pg - ent_c * ent + kl_c * kl_trust
+
+    pol_params, pol_static = eqx.partition(state.policy, eqx.is_array)
+    grads = jax.grad(_pol_loss)(pol_params, pol_static)
+    updates, opt_cand = optim.update(grads, state.opt_state, pol_params)
+    new_pol_params = optax.apply_updates(pol_params, updates)
+    pol_cand = eqx.combine(new_pol_params, pol_static)
+
+    ema_d = float(config.ema_decay)
+    ema_params, _ = eqx.partition(state.policy_ema, eqx.is_array)
+    ema_params_cand = jax.tree_util.tree_map(
+        lambda e, n: ema_d * e + (1.0 - ema_d) * n, ema_params, new_pol_params,
+    )
+    ema_cand = eqx.combine(ema_params_cand, pol_static)
+
+    def _gate(cand, cur):
+        return jax.tree_util.tree_map(
+            lambda n, o: jnp.where(valid, n, o) if eqx.is_array(n) else n, cand, cur,
+        )
+
+    return BayesianContinuousHabitualPolicyState(
+        norm=state.norm,
+        critic=new_critic,
+        policy=_gate(pol_cand, state.policy),
+        policy_ema=_gate(ema_cand, state.policy_ema),
+        opt_state=_gate(opt_cand, state.opt_state),
+        adv_mean=jnp.where(valid, new_mean, state.adv_mean),
+        adv_ema=jnp.where(valid, new_ema, state.adv_ema),
+        adv_scale=jnp.where(valid, new_scale, state.adv_scale),
+        adv_count=jnp.where(valid, state.adv_count + 1.0, state.adv_count),
+        source_nodes=state.source_nodes,
+        action_dim=state.action_dim,
+        horizons=state.horizons,
+        horizon_weights=state.horizon_weights,
+        critic_config=state.critic_config,
+    )

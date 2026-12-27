@@ -59,29 +59,62 @@ from .runners import _frame, _frame_traced, zero_eligibility, zero_states
 # Rollout and loss (single example)
 # --------------------------------------------------------------------------- #
 
-def rollout_forecast(model, anchor_states: PyTree, control_input: Optional[Array], horizon: int) -> Dict[str, Array]:
+def rollout_forecast(
+    model,
+    anchor_states: PyTree,
+    control_input: Optional[Array],
+    horizon: int,
+    *,
+    modulator_gates: Optional[Mapping[str, Array]] = None,
+) -> Dict[str, Array]:
     """Open-loop forecast of the clamped nodes `horizon` steps after `anchor_states`.
 
+    Supports either a constant `control_input` of shape `(D_a,)` or an exact
+    action sequence of shape `(horizon, D_a)` applied step-by-step during rollout.
     Returns `{clamped_node: prediction}` (unbatched), like `y_hat`."""
+    if control_input is not None and control_input.ndim == 2 and control_input.shape[0] == horizon:
+        def body_seq(carry, u_t):
+            _, s_curr = carry
+            s_next = model.init_activities(s_curr, u_t, None, "td", modulator_gates=modulator_gates)
+            return (s_curr, s_next), None
+
+        (s_prev, s_curr), _ = jax.lax.scan(body_seq, (anchor_states, anchor_states), control_input)
+        _, y_hat = model.predict(s_prev, s_curr, control_input[-1], None, modulator_gates=modulator_gates)
+        return y_hat
+
     def body(carry, _):
         _, s_curr = carry
-        s_next = model.init_activities(s_curr, control_input, None, "td")
+        s_next = model.init_activities(s_curr, control_input, None, "td", modulator_gates=modulator_gates)
         return (s_curr, s_next), None
 
     (s_prev, s_curr), _ = jax.lax.scan(body, (anchor_states, anchor_states), None, length=horizon)
-    _, y_hat = model.predict(s_prev, s_curr, control_input, None)
+    _, y_hat = model.predict(s_prev, s_curr, control_input, None, modulator_gates=modulator_gates)
     return y_hat
 
 
-def _future_loss_one(model, anchors, valid, observation, control_input, horizons, weights):
+def _future_loss_one(
+    model,
+    anchors,
+    valid,
+    observation,
+    control_input,
+    horizons,
+    weights,
+    *,
+    control_seqs: Optional[Mapping[int, Array]] = None,
+    modulator_gates: Optional[Mapping[str, Array]] = None,
+):
     """Sum over horizons of weight_h * valid_h * 0.5 * ||obs - forecast_h||^2 for ONE example.
 
     `anchors[h]` is the settled state from h steps ago, `valid[h]` is False while
-    fewer than h frames have been seen (that horizon's loss is then 0)."""
+    fewer than h frames have been seen (that horizon's loss is then 0). When
+    `control_seqs` is supplied (`{h: (h, D_a)}`), each horizon rolls out through
+    the exact recorded action sequence `(u_{t-h}, ..., u_{t-1})`."""
     total = 0.0
     forecasts, losses = {}, {}
     for h in horizons:
-        y_hat = rollout_forecast(model, anchors[h], control_input, h)
+        u_h = control_seqs[h] if (control_seqs is not None and h in control_seqs) else control_input
+        y_hat = rollout_forecast(model, anchors[h], u_h, h, modulator_gates=modulator_gates)
         keys = [k for k in y_hat if k in observation]
         if not keys:
             raise ValueError("no clamped node with a prediction is present in `observation`")

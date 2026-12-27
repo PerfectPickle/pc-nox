@@ -7,22 +7,26 @@ Intermittent Active Inference + Explicit Multi-Horizon Forecasting — with a
 
 Architecture overview
 ---------------------
-1. **Optimal v0.4 Hybrid Conv + Deep Hierarchical Traced Dense World Model
+1. **Optimal v0.4 HD Conv + Deep Hierarchical Traced Dense World Model
    (`build_conv_temporal_system`)**
-   - **Tier 1 (Neocortex):** Bidirectional `TpchConvNode` pyramid (`16 -> 16 -> 16`,
-     spatial `4x4 -> 7x7 -> 14x14 -> 28x28`) with **fused $K$-basis spatial conv
-     modulation** (`conv_mod_mode="basis"`, `conv_num_bases=5` — auto-selected
-     when `action_dim > 0`) feeding a **3-layer deep traced dense stack above
+   - **Tier 1 (Neocortex):** Bidirectional `TpchConvNode` HD pyramid
+     (`32 -> 32 -> 24`, spatial `6x6 -> 11x11 -> 21x21 -> 42x42`,
+     `rec_kernel_size=(3, 5, 5)` for fast 3–5 px/step optical flow advection,
+     synchronised spatial skip `skip_span=2` from `c0 -> c2`) with **fused
+     $K$-basis spatial conv modulation** (`conv_mod_mode="basis"`,
+     `conv_num_bases=5`) feeding a **3-layer deep traced dense stack above
      the conv pyramid** (`core(64) -> d0(48) -> d1(48)`,
      `dense_fast_bottom_layers=0`, hierarchical log-spaced timescales
      `max_delay=30.0 -> max_delay_bottom=6.0`, `tPC-E` eligibility traces
      enabled across ALL three dense layers `('core', 'd0', 'd1')`), **Error
-     Highways** (`highway_every=2`, `core_highway=True`, `highway_alpha=0.1`) so
-     `obs` errors reach `c1`, `d1`, and `core` on settling step 1, and
-     spectral-norm clipping (`weight_norm="spectral_clip"`). Optional settling
-     ablations (`--alm-alpha`, `--lookahead-kappa`, `--prox-l1`,
-     `--channel-kwta-ratio`) are exposed via CLI (kept off by default because
-     `bPC + HEP + Adam` settling already preserves smooth latent manifolds).
+     Highways** (`highway_every=2`, `core_highway=True`, `highway_alpha=0.1`),
+     and spectral-norm clipping (`weight_norm="spectral_clip"`).
+   - **Action-Conditioned Delayed Multi-Step Rollout Training
+     (`HierarchyStateHistory`, `future_horizons=(2, 4)`, `future_weight=0.25`):**
+     Records `(states_t, u_t)` in an online ring buffer and directly backpropagates
+     exact multi-step open-loop rollouts `s_{t-h} --[u_{t-h}..u_{t-1}]--> obs_t`
+     through the live world model on every step, keeping `t+2..t+4` counterfactuals
+     and imaginations sharp without any replay buffer or offline phase.
    - **Layer-Stratified Hierarchical Novelty & ART Vigilance Guard
      (`enable_stratified_novelty=True`):** Separately tracks Winsorised online
      sensory ($E_{\text{low}}$) vs. semantic ($E_{\text{high}}$) energies and
@@ -31,10 +35,14 @@ Architecture overview
      still letting fast episodic memory absorb novel events.
    - **Dual Orthogonal Modulators:** Adaptive surprise-gated `dpc_mod` (tracks
      track/surface regime) + static `action_mod(use_control_input=True)` (injects
-     instantaneous discrete action modulation into every conv layer) + `core`
-     low-rank `control_input` modulation.
-   - **Efference-Copy `control_input` (10-D):** `[one_hot(a_{t-1}), probs(pi_{t-1})]`
-     via `encode_discrete_action(a, 5, extra_features=probs)`.
+     instantaneous continuous/discrete action modulation into every conv layer) +
+     `core` low-rank `control_input` modulation.
+   - **Native Continuous Control (`--continuous`, default) or Discrete (`--discrete`):**
+     Continuous mode feeds `[steer ∈ [-1, 1], gas ∈ [0, 1], brake ∈ [0, 1]]` (3-D)
+     directly into the world model and pairs `BayesianContinuousHabitualPolicyState`
+     (Squashed-Gaussian + Pillar-2 Bayesian critic) with warm-started per-dim
+     bounded `plan_cem_efe`! Discrete mode feeds 10-D efference copy
+     `[one_hot(a_{t-1}), probs(pi_{t-1})]` into `plan_discrete_efe`.
    - **Sibling Interoceptive Tail (`intero(3)`):** `[progress, speed_norm, on_track]`
      attached directly to flat-layout `core` with analytically auto-calibrated
      `intero_precision` (avoids 3-D/1-D spatial child conflicts under `bPC`).
@@ -125,15 +133,18 @@ import numpy as np
 import optax
 
 from pc_nox.memory import (
+    HierarchyStateHistory,
     MemoryHierarchyConfig,
     build_conv_temporal_system,
     reset_hierarchy_trajectory,
     save_hierarchy_checkpoint,
 )
 from pc_nox.models.graph import (
+    BayesianContinuousHabitualPolicyConfig,
     BayesianHabitualPolicyConfig,
     IntermittentPlanConfig,
     MetaControlConfig,
+    act_bayesian_continuous_habitual_policy,
     act_bayesian_habitual_policy,
     advance_intermittent_plan,
     check_intermittent_replan_trigger,
@@ -143,6 +154,7 @@ from pc_nox.models.graph import (
     extract_pc_sensory_belief,
     get_anchor,
     init_bayesian_action_horizon_bank,
+    init_bayesian_continuous_habitual_policy,
     init_bayesian_habitual_policy,
     init_bayesian_rf_horizon_head,
     init_discrete_cem_state,
@@ -150,6 +162,7 @@ from pc_nox.models.graph import (
     init_intermittent_plan_state,
     init_meta_control,
     log_spaced_horizons,
+    plan_cem_efe,
     plan_discrete_efe,
     pool_spatial_target,
     predict_bayesian_rf_horizon_head,
@@ -158,25 +171,40 @@ from pc_nox.models.graph import (
     rollout_particles,
     score_actions_from_bank,
     update_action_horizon_bank,
+    update_bayesian_continuous_habitual_policy,
     update_bayesian_habitual_policy,
     update_bayesian_rf_horizon_head,
 )
 from pc_nox.models.graph.policy import sequences_to_control
 
 # CarRacing-v3 discrete actions: 0=noop, 1=right, 2=left, 3=gas, 4=brake
+# Continuous actions: [steer in [-1, 1], gas in [0, 1], brake in [0, 1]]
 NUM_ACTIONS = 5
+CONT_ACTION_DIM = 3
+CONT_LOW = (-1.0, 0.0, 0.0)
+CONT_HIGH = (1.0, 1.0, 1.0)
 ACTION_NAMES = "[noop, right, left, gas, brake]"
 CROP_SIZE = 84  # frame[:84, 6:90] drops the bottom dashboard indicator bar
 
 
 # --------------------------------------------------------------------------- #
-# 1. Environment Wrapper (RGB 3x28x28 + 3-D Interoception + Frame Capture)
+# 1. Environment Wrapper (RGB 3xHxW + 3-D Interoception + Frame Capture)
 # --------------------------------------------------------------------------- #
 
-def preprocess_frame(frame: np.ndarray) -> np.ndarray:
-    """Crop 96x96x3 uint8 -> (3, 28, 28) float32 CHW in [-0.5, 0.5]."""
+def preprocess_frame(frame: np.ndarray, obs_size: int = 42) -> np.ndarray:
+    """Crop 96x96x3 uint8 -> `(3, obs_size, obs_size)` float32 CHW in `[-0.5, 0.5]`.
+
+    Uses exact zero-aliasing integer average pooling when `obs_size` divides 84
+    (e.g. `42` = 2x2 pool, `28` = 3x3 pool, `84` = native), and smooth bilinear
+    resampling otherwise.
+    """
     crop = frame[:CROP_SIZE, 6 : 6 + CROP_SIZE].astype(np.float32) / 255.0
-    ds = crop.reshape(28, 3, 28, 3, 3).mean(axis=(1, 3))
+    s = int(obs_size)
+    if CROP_SIZE % s == 0:
+        f = CROP_SIZE // s
+        ds = crop.reshape(s, f, s, f, 3).mean(axis=(1, 3))
+    else:
+        ds = np.asarray(jax.image.resize(crop, (s, s, 3), method="bilinear"), dtype=np.float32)
     return np.transpose(ds - 0.5, (2, 0, 1)).astype(np.float32)
 
 
@@ -187,14 +215,14 @@ def estimate_on_track(frame: np.ndarray) -> float:
     return float(1.0 - np.mean(is_grass))
 
 
-def downsample_mh_target(obs_3x28x28: jnp.ndarray, intero_3: jnp.ndarray) -> jnp.ndarray:
-    """Pool (3, 28, 28) RGB -> (3, 7, 7) (147-D) + intero (3-D) = 150-D forecast target."""
-    pooled = pool_spatial_target(obs_3x28x28, (7, 7)).reshape(-1)
+def downsample_mh_target(obs_chw: jnp.ndarray, intero_3: jnp.ndarray) -> jnp.ndarray:
+    """Pool `(3, H, W)` RGB -> `(3, 7, 7)` (147-D) + intero (3-D) = 150-D forecast target."""
+    pooled = pool_spatial_target(obs_chw, (7, 7)).reshape(-1)
     return jnp.concatenate([pooled, intero_3])
 
 
 class CarRacingWrapper:
-    """Clean discrete CarRacing-v3 wrapper returning RGB obs + 3-D interoception.
+    """Clean continuous or discrete CarRacing-v3 wrapper returning RGB obs + 3-D interoception.
 
     Uses `render_mode="rgb_array"` during evaluation so the exact same crisp
     400x600 rendered frames can be BOTH displayed live in a window AND saved
@@ -204,6 +232,8 @@ class CarRacingWrapper:
     def __init__(
         self,
         *,
+        continuous: bool = True,
+        obs_size: int = 42,
         action_repeat: int = 4,
         stall_limit: int = 100,
         speed_bonus: float = 0.05,
@@ -212,6 +242,8 @@ class CarRacingWrapper:
         domain_randomize: bool = False,
         capture_rgb: bool = False,
     ):
+        self.continuous = bool(continuous)
+        self.obs_size = int(obs_size)
         self.action_repeat = int(action_repeat)
         self.stall_limit = int(stall_limit)
         self.speed_bonus = float(speed_bonus)
@@ -219,7 +251,7 @@ class CarRacingWrapper:
         self.capture_rgb = bool(capture_rgb)
         self.env = gym.make(
             "CarRacing-v3",
-            continuous=False,
+            continuous=self.continuous,
             lap_complete_percent=lap_complete_percent,
             domain_randomize=domain_randomize,
             render_mode="rgb_array" if capture_rgb else None,
@@ -229,16 +261,17 @@ class CarRacingWrapper:
     def reset(self, seed: int) -> Tuple[np.ndarray, np.ndarray, Optional[np.ndarray]]:
         frame, _ = self.env.reset(seed=int(seed))
         self.stall = 0
+        noop = np.zeros((3,), dtype=np.float32) if self.continuous else 0
         # Skip initial camera zoom-in (12 noop frames) so the temporal conv WM sees steady driving
         for _ in range(12):
-            frame, _, _, _, _ = self.env.step(0)
-        obs = preprocess_frame(frame)
+            frame, _, _, _, _ = self.env.step(noop)
+        obs = preprocess_frame(frame, self.obs_size)
         intero = np.asarray([0.0, 0.0, estimate_on_track(frame)], dtype=np.float32)
         rgb = self.env.render() if self.capture_rgb else None
         return obs, intero, rgb
 
     def step(
-        self, action: int
+        self, action
     ) -> Tuple[np.ndarray, np.ndarray, float, float, bool, bool, float, List[np.ndarray]]:
         raw_reward = 0.0
         bonus = 0.0
@@ -246,9 +279,17 @@ class CarRacingWrapper:
         speeds: List[float] = []
         rgb_frames: List[np.ndarray] = []
         frame = None
+        if self.continuous:
+            env_act = np.clip(
+                np.asarray(action, dtype=np.float32).reshape(3),
+                np.asarray(CONT_LOW, dtype=np.float32),
+                np.asarray(CONT_HIGH, dtype=np.float32),
+            )
+        else:
+            env_act = int(action)
 
         for _ in range(self.action_repeat):
-            frame, r, terminated, truncated, _ = self.env.step(int(action))
+            frame, r, terminated, truncated, _ = self.env.step(env_act)
             raw_reward += float(r)
             v = self.env.unwrapped.car.hull.linearVelocity
             spd = float(np.hypot(v[0], v[1]))
@@ -276,7 +317,7 @@ class CarRacingWrapper:
         )
         shaped_reward = self.reward_scale * (raw_reward + bonus)
         return (
-            preprocess_frame(frame),
+            preprocess_frame(frame, self.obs_size),
             intero,
             raw_reward,
             shaped_reward,
@@ -363,13 +404,16 @@ def save_video(frames: List[np.ndarray], path: Path, fps: int = 30) -> Optional[
             return None
 
 
-def chw_to_uint8_tile(img_chw: np.ndarray, tile_size: int = 112) -> np.ndarray:
+def chw_to_uint8_tile(img_chw: np.ndarray, tile_size: int = 126) -> np.ndarray:
     """Convert a `(3, H, W)` float image in `[-0.5, 0.5]` to a crisp nearest-upscaled `(tile, tile, 3)` uint8 RGB tile."""
     rgb = np.clip((np.asarray(img_chw, dtype=np.float32) + 0.5) * 255.0, 0.0, 255.0).astype(np.uint8)
     hwc = np.transpose(rgb, (1, 2, 0))
-    scale = max(1, tile_size // hwc.shape[0])
-    up = np.repeat(np.repeat(hwc, scale, axis=0), scale, axis=1)
-    return up[:tile_size, :tile_size]
+    h, w = hwc.shape[:2]
+    if tile_size % h == 0 and tile_size % w == 0:
+        return np.repeat(np.repeat(hwc, tile_size // h, axis=0), tile_size // w, axis=1)
+    y_idx = np.clip((np.arange(tile_size) * h) // tile_size, 0, h - 1)
+    x_idx = np.clip((np.arange(tile_size) * w) // tile_size, 0, w - 1)
+    return hwc[np.ix_(y_idx, x_idx)]
 
 
 def make_imagination_strip(
@@ -378,7 +422,7 @@ def make_imagination_strip(
     imagined_h_chw: np.ndarray,
     mh_far_chw: np.ndarray,
     *,
-    tile_size: int = 112,
+    tile_size: int = 126,
     border: int = 4,
 ) -> np.ndarray:
     """Assemble horizontal strip `[Actual | WM 1-step | Imag t+1 .. t+H | Explicit MH t+H_max]`."""
@@ -418,7 +462,7 @@ def save_counterfactual_storyboard(
         n_rows = len(counterfactuals)
         n_h = counterfactuals[0][1].shape[0]
         fig, axes = plt.subplots(n_rows, n_h + 1, figsize=(2.1 * (n_h + 1), 2.2 * n_rows), squeeze=False)
-        actual_tile = chw_to_uint8_tile(actual_chw, 112)
+        actual_tile = chw_to_uint8_tile(actual_chw, 126)
         for r_idx, (act_label, roll_chw) in enumerate(counterfactuals):
             axes[r_idx, 0].imshow(actual_tile)
             axes[r_idx, 0].set_ylabel(act_label, fontsize=10, fontweight="bold")
@@ -426,7 +470,7 @@ def save_counterfactual_storyboard(
                 axes[r_idx, 0].set_title("Actual t", fontsize=10)
             axes[r_idx, 0].set_xticks([]); axes[r_idx, 0].set_yticks([])
             for h_i in range(n_h):
-                axes[r_idx, h_i + 1].imshow(chw_to_uint8_tile(roll_chw[h_i], 112))
+                axes[r_idx, h_i + 1].imshow(chw_to_uint8_tile(roll_chw[h_i], 126))
                 if r_idx == 0:
                     axes[r_idx, h_i + 1].set_title(f"Imag t+{h_i + 1}", fontsize=10)
                 axes[r_idx, h_i + 1].set_xticks([]); axes[r_idx, h_i + 1].set_yticks([])
@@ -455,7 +499,17 @@ def run(args: argparse.Namespace, run_dir: Path) -> None:
     key = jr.PRNGKey(args.seed)
     key, k_sys, k_ctrl, k_mh = jr.split(key, 4)
 
-    # 1. Optimal v0.4 hybrid conv + deep hierarchical traced dense world model (100% online, never frozen!)
+    # 1. Optimal v0.4 HD Conv + Deep Traced Dense World Model + Action-Conditioned Multi-Step Rollouts
+    obs_size = int(args.obs_size)
+    channels = tuple(int(c) for c in args.channels)
+    rec_ks = (
+        tuple(int(k) for k in args.rec_kernel_size)
+        if len(args.rec_kernel_size) == len(channels)
+        else int(args.rec_kernel_size[0])
+    )
+    future_horizons = tuple(sorted({int(h) for h in args.future_horizons if int(h) > 0}))
+    future_weights = {h: 1.0 / (1.0 + 0.25 * (h - 1)) for h in future_horizons}
+    ctrl_dim = CONT_ACTION_DIM if args.continuous else (2 * NUM_ACTIONS)
     dense_widths = tuple(int(w) for w in args.dense_widths if int(w) > 0)
     dense_skip_span = 2 if len(dense_widths) >= 3 else None
     wm_optim = optax.chain(optax.clip_by_global_norm(1.0), optax.adam(args.wm_lr))
@@ -469,8 +523,8 @@ def run(args: argparse.Namespace, run_dir: Path) -> None:
         ),
     )
     sys_obj = build_conv_temporal_system(
-        obs_shape=(3, 28, 28),
-        channels=(16, 16, 16),
+        obs_shape=(3, obs_size, obs_size),
+        channels=channels,
         core_dim=int(args.core_dim),
         core_alpha="log_spaced",
         dense_widths=dense_widths,
@@ -478,8 +532,10 @@ def run(args: argparse.Namespace, run_dir: Path) -> None:
         max_delay=30.0,
         max_delay_bottom=6.0,
         dense_skip_span=dense_skip_span,
-        top_spatial=4,
-        action_dim=2 * NUM_ACTIONS,       # 10-D efference copy: [one_hot(5), probs(5)]
+        rec_kernel_size=rec_ks,
+        top_spatial=int(args.top_spatial),
+        skip_span=int(args.skip_span) if (args.skip_span is not None and int(args.skip_span) >= 2) else None,
+        action_dim=ctrl_dim,              # 3-D continuous [steer, gas, brake] or 10-D discrete efference copy
         intero_dim=3,                     # [progress, speed_norm, on_track]
         bidirectional=True,
         bu_precision=0.05,
@@ -510,43 +566,65 @@ def run(args: argparse.Namespace, run_dir: Path) -> None:
         activity_optim_fn=optax.adam,
         activity_lr=1.5e-2,
         n_infer_steps=args.n_infer_steps,
+        future_horizons=future_horizons,
+        future_weight=float(args.future_weight),
+        future_weights=future_weights,
         prior_align_weight=1.0,           # crisp action-conditioned K-basis open-loop rollouts!
         key=k_sys,
     )
     model, hier = sys_obj.model, sys_obj.hier_state
     wm_opt_state = wm_optim.init(eqx.filter(model, eqx.is_array))
+    rollout_hist = HierarchyStateHistory(model, horizons=future_horizons) if future_horizons else None
 
-    # Canonical drift-free PC Sensory Belief dim: 28x28 recon + 14x14 pred_err + 3 intero = 983
-    pc_belief_dim = 28 * 28 + 14 * 14 + 3
-    policy_nodes = recommended_policy_nodes(model)  # used by optional --controller bank
+    # Canonical drift-free PC Sensory Belief dim: H*W recon + (H//2)*(W//2) pred_err + 3 intero
+    pc_belief_dim = obs_size * obs_size + (obs_size // 2) * (obs_size // 2) + 3
+    policy_nodes = recommended_policy_nodes(model)  # used by optional discrete --controller bank
     mh_feat_nodes = ("core", "d0", "c0") if "d0" in model.nodes else ("core", "c0")
 
-    # 2. Continual Active Inference Controller (`efe`, `policy`, or `bank`)
+    # 2. Continual Active Inference Controller (Continuous Squashed-Gaussian + CEM, or Discrete)
     value_horizons = (5, 20, 40)
     max_val_h = max(value_horizons)
-    pol_cfg_in = BayesianHabitualPolicyConfig(
-        horizons=value_horizons,
-        policy_lr=args.policy_lr,
-        kl_ema_coef=args.kl_ema_coef,
-        entropy_coef=args.entropy_coef,
-    )
-    pol_state, pol_optim, pol_cfg = init_bayesian_habitual_policy(
-        model, NUM_ACTIONS, feature_dim=pc_belief_dim, config=pol_cfg_in, key=k_ctrl,
-    )
-
+    pol_state = pol_optim = pol_cfg = None
+    cpol_state = cpol_optim = cpol_cfg = None
     bank = None
     bank_h_weights = None
-    if args.controller == "bank":
-        bank = init_bayesian_action_horizon_bank(
-            model,
-            policy_nodes,
-            num_actions=NUM_ACTIONS,
+
+    if args.continuous:
+        cpol_cfg_in = BayesianContinuousHabitualPolicyConfig(
             horizons=value_horizons,
-            out_dim=1,
-            dueling_baseline=True,
-            key=k_ctrl,
+            hidden_dim=int(args.policy_hidden_dim) if int(args.policy_hidden_dim) > 0 else None,
+            action_low=CONT_LOW,
+            action_high=CONT_HIGH,
+            init_mean_bias=(0.0, 0.55, -1.8),  # ep-1 starts accelerating smoothly down track
+            init_log_std=-0.75,
+            policy_lr=args.policy_lr,
+            kl_ema_coef=args.kl_ema_coef,
+            entropy_coef=float(args.cont_entropy_coef),
         )
-        bank_h_weights = jnp.full((len(value_horizons),), 1.0 / len(value_horizons), dtype=jnp.float32)
+        cpol_state, cpol_optim, cpol_cfg = init_bayesian_continuous_habitual_policy(
+            model, CONT_ACTION_DIM, feature_dim=pc_belief_dim, config=cpol_cfg_in, key=k_ctrl,
+        )
+    else:
+        pol_cfg_in = BayesianHabitualPolicyConfig(
+            horizons=value_horizons,
+            policy_lr=args.policy_lr,
+            kl_ema_coef=args.kl_ema_coef,
+            entropy_coef=args.entropy_coef,
+        )
+        pol_state, pol_optim, pol_cfg = init_bayesian_habitual_policy(
+            model, NUM_ACTIONS, feature_dim=pc_belief_dim, config=pol_cfg_in, key=k_ctrl,
+        )
+        if args.controller == "bank":
+            bank = init_bayesian_action_horizon_bank(
+                model,
+                policy_nodes,
+                num_actions=NUM_ACTIONS,
+                horizons=value_horizons,
+                out_dim=1,
+                dueling_baseline=True,
+                key=k_ctrl,
+            )
+            bank_h_weights = jnp.full((len(value_horizons),), 1.0 / len(value_horizons), dtype=jnp.float32)
 
     # 3. Explicit Multi-Horizon Visual + Interoceptive Forecaster (`multihorizon.py`)
     mh_horizons = log_spaced_horizons(args.max_horizon, 4)
@@ -556,7 +634,7 @@ def run(args: argparse.Namespace, run_dir: Path) -> None:
         mh_feat_nodes,
         target_shape=(150,),              # pooled (3, 7, 7) RGB + intero (3)
         max_horizon=max_mh,
-        action_dim=2 * NUM_ACTIONS,
+        action_dim=ctrl_dim,
         key=k_mh,
     )
 
@@ -587,11 +665,16 @@ def run(args: argparse.Namespace, run_dir: Path) -> None:
     traced_nodes = tuple(s.name for s in model.config.node_specs if model.nodes[s.name].supports_trace)
     hw_nodes = tuple(s.name for s in model.config.node_specs if s.highway_from_td)
     hcfg = sys_obj.hier_config
+    n_wm_params = sum(int(x.size) for x in jax.tree_util.tree_leaves(eqx.filter(model, eqx.is_array)))
+    active_pol_cfg = cpol_cfg if args.continuous else pol_cfg
     print("Auto-resolved v0.4 temporal GraphModel & memory hierarchy calibration:")
+    print(f"  action_mode          = {'CONTINUOUS [steer, gas, brake]' if args.continuous else 'DISCRETE (5 actions)'} | "
+          f"obs=(3, {obs_size}, {obs_size}) | channels={channels} | rec_ks={rec_ks} | skip_span={args.skip_span} | params={n_wm_params:,}")
     print(f"  traced dense stack   = core({args.core_dim}) -> dense{dense_widths} | traced_nodes = {traced_nodes} | latent_nodes = {sys_obj.latent_nodes}")
+    print(f"  rollout training     = future_horizons={future_horizons} (weight={args.future_weight:.2f}, action-conditioned) | prior_align=1.0")
     print(f"  settling v0.4        = highways={hw_nodes} (alpha={model.config.highway_alpha:.2f}) | "
           f"PC-ALM(alpha={args.alm_alpha:.2f}, decay={args.alm_decay:.2f}) | "
-          f"lookahead_kappa={args.lookahead_kappa:.2f} | prox_l1={args.prox_l1:.3f} | "
+          f"lookahead_kappa={args.lookahead_kappa:.2f} | prox_l1={args.prox_l1:.4f} | "
           f"chan_kwta={args.channel_kwta_ratio} | n_infer={args.n_infer_steps}")
     print(f"  obs / intero prec    = obs_td={model.config.spec('obs').td_precision:.2f} | intero={model.config.spec('intero').td_precision:.2f}")
     print(f"  W-MCAHN (Tier 3)     = sim={hcfg.wmcahn_config.similarity} | auto_beta={hcfg.wmcahn_config.beta:.2f} | "
@@ -615,13 +698,20 @@ def run(args: argparse.Namespace, run_dir: Path) -> None:
           + (f" ({hcfg.object_slot_node})" if hcfg.enable_object_slots else ""))
     print(f"  conv_mod_mode        = {sys_obj.metadata['model_defaults']['mod_mode']} "
           f"(num_bases={sys_obj.metadata['model_defaults']['conv_num_bases']})")
-    print(f"  pc_belief_dim        = {pc_belief_dim} (critic cov={pol_cfg.critic_config.cov_mode}, "
-          f"lam_w={pol_cfg.critic_config.prior_precision:.1f}, lam_b={pol_cfg.critic_config.bias_prior_precision})")
-    efe_mode = "exact" if (NUM_ACTIONS ** args.efe_horizon <= 64) else f"warm-CEM(iters={args.efe_cem_iters}, cand={args.efe_cem_candidates})"
-    cc_str = f" + MetaControl(M3/M2/M1, z={args.cognitive_surprise_z:.1f}) + Intermittent" if args.use_cognitive_control else " (every-step)"
-    print(f"  controller           = {args.controller}"
-          + (f" (H={args.efe_horizon}, {efe_mode}{cc_str})" if args.controller == "efe" else "")
-          + f" | value_horizons = {value_horizons} | mh_horizons = {mh_horizons} ({mh_feat_nodes})")
+    print(f"  pc_belief_dim        = {pc_belief_dim} (critic cov={active_pol_cfg.critic_config.cov_mode}, "
+          f"lam_w={active_pol_cfg.critic_config.prior_precision:.1f}, lam_b={active_pol_cfg.critic_config.bias_prior_precision}, "
+          f"pol_hidden={args.policy_hidden_dim if args.continuous else None})")
+    if args.continuous:
+        ctrl_desc = (
+            f"continuous-efe (H={args.efe_horizon}, CEM(iters={args.efe_cem_iters}, cand={args.efe_cem_candidates}), blend={args.cont_efe_blend:.2f})"
+            if args.controller == "efe"
+            else "continuous-policy"
+        )
+    else:
+        efe_mode = "exact" if (NUM_ACTIONS ** args.efe_horizon <= 64) else f"warm-CEM(iters={args.efe_cem_iters}, cand={args.efe_cem_candidates})"
+        cc_str = f" + MetaControl(M3/M2/M1, z={args.cognitive_surprise_z:.1f}) + Intermittent" if args.use_cognitive_control else " (every-step)"
+        ctrl_desc = args.controller + (f" (H={args.efe_horizon}, {efe_mode}{cc_str})" if args.controller == "efe" else "")
+    print(f"  controller           = {ctrl_desc} | value_horizons = {value_horizons} | mh_horizons = {mh_horizons} ({mh_feat_nodes})")
     print("=" * 88, flush=True)
 
     # ---- JIT-compiled per-step helpers (static shapes -> compile once!) ---- #
@@ -630,6 +720,89 @@ def run(args: argparse.Namespace, run_dir: Path) -> None:
     wm_cfg = sys_obj.hier_config.wmcahn_config
     wm_act_scale = float(sys_obj.hier_config.action_key_scale or 1.0)
     latent_nodes = sys_obj.latent_nodes
+    cont_low_j = jnp.asarray(CONT_LOW, dtype=jnp.float32)
+    cont_high_j = jnp.asarray(CONT_HIGH, dtype=jnp.float32)
+    cont_center_j = 0.5 * (cont_high_j + cont_low_j)
+    cont_half_j = 0.5 * (cont_high_j - cont_low_j)
+    cont_prior_raw_u = jnp.asarray((0.0, 0.55, -1.8), dtype=jnp.float32)
+    cont_cem_std_j = jnp.asarray((0.35, 0.25, 0.18), dtype=jnp.float32)
+
+    @eqx.filter_jit
+    def step_act_cont_policy(cp_st, o_j, y_after, y_prior, i_j, rng_k, eps, noise_scale, update_norm: bool, eval_mode: bool):
+        belief = extract_pc_sensory_belief(o_j, y_after, y_prior, i_j)
+        return act_bayesian_continuous_habitual_policy(
+            cp_st,
+            features=belief,
+            config=cpol_cfg,
+            key=rng_k,
+            explore_eps=eps,
+            prior_raw_u=cont_prior_raw_u,
+            explore_noise_scale=noise_scale,
+            update_norm=update_norm,
+            greedy=eval_mode,
+        )
+
+    @eqx.filter_jit
+    def step_update_cont_policy(cp_st, phi, raw_u, tgs_m, v_ref):
+        return update_bayesian_continuous_habitual_policy(
+            cp_st,
+            cpol_optim,
+            phi,
+            raw_u,
+            tgs_m,
+            config=cpol_cfg,
+            value_preds_at_t=v_ref,
+        )
+
+    @eqx.filter_jit
+    def step_act_cont_efe(m, wm_state, states, prev_cem_mean, habit_mean_act, has_prev, rng_k):
+        """Warm-started System-2 continuous `plan_cem_efe` around the habitual mean action."""
+        def pref_intero_cont(obs_tau, _st_tau, _hs_tau):
+            i = obs_tau["intero"]
+            return 0.55 * i[:, 0] + 0.15 * i[:, 1] + 0.25 * i[:, 2]
+
+        hab_tile = jnp.broadcast_to(habit_mean_act[None, :], (args.efe_horizon, CONT_ACTION_DIM))
+        shifted = jnp.concatenate([prev_cem_mean[1:], habit_mean_act[None, :]], axis=0)
+        init_mean = jnp.where(has_prev, 0.5 * shifted + 0.5 * hab_tile, hab_tile)
+        wm_arg = (wm_state, wm_cfg, latent_nodes) if args.use_3tier else None
+        plan = plan_cem_efe(
+            m,
+            states,
+            horizon=args.efe_horizon,
+            action_dim=CONT_ACTION_DIM,
+            key=rng_k,
+            n_candidates=args.efe_cem_candidates,
+            n_elites=max(4, args.efe_cem_candidates // 4),
+            n_iters=args.efe_cem_iters,
+            n_particles=args.efe_particles,
+            action_low=cont_low_j,
+            action_high=cont_high_j,
+            init_mean=init_mean,
+            init_std=cont_cem_std_j,
+            min_std=0.05,
+            include_mean_candidate=True,
+            wmcahn_memory=wm_arg,
+            wmcahn_action_scale=wm_act_scale,
+            modulator_gates=closed_gates,
+            efe_kwargs={"preference_fn": pref_intero_cont, "w_pragmatic": 1.0, "w_state_ig": 0.0, "w_param_ig": 0.0},
+        )
+        return plan.mean_actions, plan.best_actions
+
+    @eqx.filter_jit
+    def imagine_cont_sequence_frames(m, wm_state, states, ctrl_seq, rng_k):
+        """Open-loop imagination rollout for continuous `(H, 3)` controls -> `(H, 3, obs_size, obs_size)`."""
+        wm_arg = (wm_state, wm_cfg, latent_nodes) if args.use_3tier else None
+        roll = rollout_particles(
+            m,
+            states,
+            control_seq=ctrl_seq,
+            key=rng_k,
+            n_particles=args.efe_particles,
+            wmcahn_memory=wm_arg,
+            wmcahn_action_scale=wm_act_scale,
+            modulator_gates=closed_gates,
+        )
+        return jnp.mean(roll.obs_preds["obs"], axis=0)
 
     @eqx.filter_jit
     def step_act_policy(p_st, o_j, y_after, y_prior, i_j, rng_k, eps, update_norm: bool, eval_mode: bool):
@@ -729,7 +902,7 @@ def run(args: argparse.Namespace, run_dir: Path) -> None:
         4-Tier M2/M1 cognitive-conflict arbitration, and intermittent plan commit."""
         def pref_intero(obs_tau, _st_tau, _hs_tau):
             i = obs_tau["intero"]
-            return 0.5 * i[:, 0] + 0.15 * i[:, 1]
+            return 0.55 * i[:, 0] + 0.15 * i[:, 1] + 0.25 * i[:, 2]
 
         wm_arg = (wm_state, wm_cfg, latent_nodes) if args.use_3tier else None
         plan = plan_discrete_efe(
@@ -862,6 +1035,7 @@ def run(args: argparse.Namespace, run_dir: Path) -> None:
         eval_t25, eval_vig, eval_delib, eval_m1 = [], [], [], []
         eval_dp_budgets, eval_regimes, eval_slots, eval_rslds = [], [], [], []
         eval_mh_list, action_counts = [], np.zeros(NUM_ACTIONS, dtype=np.int64)
+        cont_actions_log: List[np.ndarray] = []
         saved_paths: List[Path] = []
         imag_h = args.efe_horizon if args.controller == "efe" else args.imagination_horizon
         lat_dim_inter = int(hier.wmcahn.values.shape[1])
@@ -871,12 +1045,13 @@ def run(args: argparse.Namespace, run_dir: Path) -> None:
             o_np, i_np, rgb0 = eval_env.reset(track_seed)
             h_eval = reset_hierarchy_trajectory(hier, model)
             cem_eval = init_discrete_cem_state(NUM_ACTIONS, args.efe_horizon)
+            cont_cem_eval = jnp.zeros((args.efe_horizon, CONT_ACTION_DIM), dtype=jnp.float32)
             meta_eval = meta_state
             inter_eval = init_intermittent_plan_state(
                 args.efe_horizon, (), lat_dim_inter, action_dtype=jnp.int32,
             )
-            buf = init_horizon_buffer(model, max_mh, state_nodes=mh_feat_nodes, action_dim=2 * NUM_ACTIONS)
-            ctrl = jnp.zeros((2 * NUM_ACTIONS,), dtype=jnp.float32)
+            buf = init_horizon_buffer(model, max_mh, state_nodes=mh_feat_nodes, action_dim=ctrl_dim)
+            ctrl = jnp.zeros((ctrl_dim,), dtype=jnp.float32)
             ep_id = jnp.asarray(idx, dtype=jnp.int32)
             video_frames: List[np.ndarray] = [rgb0] if (rgb0 is not None and idx == 0) else []
             imag_frames: List[np.ndarray] = []
@@ -894,47 +1069,78 @@ def run(args: argparse.Namespace, run_dir: Path) -> None:
                     param_opt_state=None, control_input=ctrl, key=ks,
                 )
                 st_with_i = {**h_eval.states, "intero": i_j}
-                if args.controller == "efe":
-                    efe_w_eval = jnp.asarray(min(1.0, ep_completed / 20.0), dtype=jnp.float32)
-                    realised_efe = -(0.5 * i_j[0] + 0.15 * i_j[1])
-                    (
-                        _, meta_m3, inter_adv, _, hab_l, hab_p, _,
-                        do_delib, fast_a, fast_p, fast_seq,
-                    ) = step_act_habit_and_gate(
-                        pol_state, meta_eval, inter_eval,
-                        o_j, info["y_hat_after"], info["y_hat_combined"], i_j,
-                        info["surprise_z"], realised_efe,
-                        ka, jnp.asarray(0.0), efe_w_eval, False, True,
+                if args.continuous:
+                    _, _, mean_act, _, _, _, act_pol = step_act_cont_policy(
+                        cpol_state, o_j, info["y_hat_after"], info["y_hat_combined"], i_j,
+                        ka, jnp.asarray(0.0, dtype=jnp.float32), jnp.asarray(0.0, dtype=jnp.float32), False, True,
                     )
-                    if bool(do_delib):
-                        cem_eval, meta_eval, inter_eval, probs, a_j, best_seq, mode_j = step_act_efe_delib(
-                            model, h_eval.wmcahn, h_eval.states, cem_eval, meta_eval, inter_eval,
-                            hab_l, hab_p, info["surprise_z"], ka, jnp.asarray(0.0), efe_w_eval, True,
+                    efe_w_eval = min(1.0, max(0, ep_completed - 8) / 20.0)
+                    w_blend = efe_w_eval * float(args.cont_efe_blend)
+                    if args.controller == "efe" and w_blend > 1e-3:
+                        cont_cem_eval, best_cont_seq = step_act_cont_efe(
+                            model, h_eval.wmcahn, h_eval.states, cont_cem_eval, mean_act,
+                            jnp.asarray(st_i > 0), ka,
+                        )
+                        act_j = jnp.clip(
+                            (1.0 - w_blend) * act_pol + w_blend * best_cont_seq[0],
+                            cont_low_j, cont_high_j,
                         )
                         eval_delib.append(1.0)
-                        eval_m1.append(1.0 if int(mode_j) == 2 else 0.0)
                     else:
-                        meta_eval, inter_eval = meta_m3, inter_adv
-                        a_j, probs, best_seq = fast_a, fast_p, fast_seq
+                        act_j = act_pol
+                        best_cont_seq = jnp.broadcast_to(act_j[None, :], (imag_h, CONT_ACTION_DIM))
                         eval_delib.append(0.0)
-                        eval_m1.append(0.0)
-                elif args.controller == "bank":
-                    a_j, probs, _ = step_act_bank(bank, st_with_i, ka, jnp.asarray(0.0), True)
-                    best_seq = jnp.full((imag_h,), a_j, dtype=jnp.int32)
+                    env_action = np.asarray(act_j, dtype=np.float32)
+                    cont_actions_log.append(env_action)
+                    next_ctrl = act_j
                 else:
-                    _, _, _, probs, _, a_j = step_act_policy(
-                        pol_state, o_j, info["y_hat_after"], info["y_hat_combined"], i_j,
-                        ka, jnp.asarray(0.0), False, True,
-                    )
-                    best_seq = jnp.full((imag_h,), a_j, dtype=jnp.int32)
-                a = int(a_j)
-                action_counts[a] += 1
-                next_ctrl = encode_discrete_action(a, NUM_ACTIONS, extra_features=probs)
+                    if args.controller == "efe":
+                        efe_w_eval = jnp.asarray(min(1.0, ep_completed / 20.0), dtype=jnp.float32)
+                        realised_efe = -(0.55 * i_j[0] + 0.15 * i_j[1] + 0.25 * i_j[2])
+                        (
+                            _, meta_m3, inter_adv, _, hab_l, hab_p, _,
+                            do_delib, fast_a, fast_p, fast_seq,
+                        ) = step_act_habit_and_gate(
+                            pol_state, meta_eval, inter_eval,
+                            o_j, info["y_hat_after"], info["y_hat_combined"], i_j,
+                            info["surprise_z"], realised_efe,
+                            ka, jnp.asarray(0.0), efe_w_eval, False, True,
+                        )
+                        if bool(do_delib):
+                            cem_eval, meta_eval, inter_eval, probs, a_j, best_seq, mode_j = step_act_efe_delib(
+                                model, h_eval.wmcahn, h_eval.states, cem_eval, meta_eval, inter_eval,
+                                hab_l, hab_p, info["surprise_z"], ka, jnp.asarray(0.0), efe_w_eval, True,
+                            )
+                            eval_delib.append(1.0)
+                            eval_m1.append(1.0 if int(mode_j) == 2 else 0.0)
+                        else:
+                            meta_eval, inter_eval = meta_m3, inter_adv
+                            a_j, probs, best_seq = fast_a, fast_p, fast_seq
+                            eval_delib.append(0.0)
+                            eval_m1.append(0.0)
+                    elif args.controller == "bank":
+                        a_j, probs, _ = step_act_bank(bank, st_with_i, ka, jnp.asarray(0.0), True)
+                        best_seq = jnp.full((imag_h,), a_j, dtype=jnp.int32)
+                    else:
+                        _, _, _, probs, _, a_j = step_act_policy(
+                            pol_state, o_j, info["y_hat_after"], info["y_hat_combined"], i_j,
+                            ka, jnp.asarray(0.0), False, True,
+                        )
+                        best_seq = jnp.full((imag_h,), a_j, dtype=jnp.int32)
+                    a = int(a_j)
+                    action_counts[a] += 1
+                    env_action = a
+                    next_ctrl = encode_discrete_action(a, NUM_ACTIONS, extra_features=probs)
                 _, buf, mh_mse = step_mh_forecaster(mh_head, buf, h_eval.states, next_ctrl, o_j, i_j, ep_id, False)
 
-                # Capture visual imagination strip & on-track Left/Gas/Right counterfactuals on track 0
+                # Capture visual imagination strip & on-track counterfactuals on track 0
                 if idx == 0 and args.save_imagination:
-                    imag_rgb = np.asarray(imagine_sequence_frames(model, h_eval.wmcahn, h_eval.states, best_seq, ki))
+                    if args.continuous:
+                        imag_rgb = np.asarray(
+                            imagine_cont_sequence_frames(model, h_eval.wmcahn, h_eval.states, best_cont_seq, ki)
+                        )
+                    else:
+                        imag_rgb = np.asarray(imagine_sequence_frames(model, h_eval.wmcahn, h_eval.states, best_seq, ki))
                     mh_far_rgb = np.asarray(predict_mh_far_rgb(mh_head, h_eval.states, next_ctrl))
                     imag_frames.append(
                         make_imagination_strip(o_np, np.asarray(info["y_hat_combined"]), imag_rgb, mh_far_rgb)
@@ -944,17 +1150,35 @@ def run(args: argparse.Namespace, run_dir: Path) -> None:
                     if cf_saved_path is None and (is_good_cf_frame or is_fallback_cf_frame):
                         cf_h = max(imag_h, args.imagination_horizon)
                         cf_rows = []
-                        for cf_name, cf_a in (("Left (a=2)", 2), ("Gas (a=3)", 3), ("Right (a=1)", 1)):
-                            cf_seq = jnp.full((cf_h,), cf_a, dtype=jnp.int32)
-                            cf_roll = np.asarray(
-                                imagine_sequence_frames(model, h_eval.wmcahn, h_eval.states, cf_seq, jr.fold_in(ki, cf_a))
+                        if args.continuous:
+                            cf_specs = (
+                                ("Left+Gas", (-0.75, 0.70, 0.0)),
+                                ("Straight Gas", (0.0, 0.80, 0.0)),
+                                ("Right+Gas", (0.75, 0.70, 0.0)),
+                                ("Hard Brake", (0.0, 0.0, 0.85)),
                             )
-                            cf_rows.append((cf_name, cf_roll))
+                            for ci, (cf_name, cf_vec) in enumerate(cf_specs):
+                                cf_seq = jnp.broadcast_to(
+                                    jnp.asarray(cf_vec, dtype=jnp.float32)[None, :], (cf_h, CONT_ACTION_DIM)
+                                )
+                                cf_roll = np.asarray(
+                                    imagine_cont_sequence_frames(
+                                        model, h_eval.wmcahn, h_eval.states, cf_seq, jr.fold_in(ki, ci + 1)
+                                    )
+                                )
+                                cf_rows.append((cf_name, cf_roll))
+                        else:
+                            for cf_name, cf_a in (("Left (a=2)", 2), ("Gas (a=3)", 3), ("Right (a=1)", 1)):
+                                cf_seq = jnp.full((cf_h,), cf_a, dtype=jnp.int32)
+                                cf_roll = np.asarray(
+                                    imagine_sequence_frames(model, h_eval.wmcahn, h_eval.states, cf_seq, jr.fold_in(ki, cf_a))
+                                )
+                                cf_rows.append((cf_name, cf_roll))
                         cf_saved_path = save_counterfactual_storyboard(
                             o_np,
                             cf_rows,
                             run_dir / "videos" / f"eval_ep{ep_completed:04d}_counterfactual.png",
-                            title=f"pc-nox Counterfactual Imagination | Ep {ep_completed}, Step {st_i}",
+                            title=f"pc-nox Counterfactual Imagination ({obs_size}x{obs_size}) | Ep {ep_completed}, Step {st_i}",
                         )
                         if cf_saved_path is not None:
                             saved_paths.append(cf_saved_path)
@@ -980,7 +1204,7 @@ def run(args: argparse.Namespace, run_dir: Path) -> None:
                 if st_i >= max_mh:
                     eval_mh_list.append(np.asarray(mh_mse))
 
-                o_np, i_np, raw_r, _, term, trunc, spd, rgbs = eval_env.step(a)
+                o_np, i_np, raw_r, _, term, trunc, spd, rgbs = eval_env.step(env_action)
                 ctrl = next_ctrl
                 ep_ret += raw_r
                 speeds.append(spd)
@@ -1021,7 +1245,10 @@ def run(args: argparse.Namespace, run_dir: Path) -> None:
         if eval_vig:
             extra_diag.append(f"vig={np.mean(eval_vig):.2f}")
         if eval_delib:
-            extra_diag.append(f"delib={100.0 * np.mean(eval_delib):.0f}%(M1={100.0 * np.mean(eval_m1):.0f}%)")
+            if eval_m1:
+                extra_diag.append(f"delib={100.0 * np.mean(eval_delib):.0f}%(M1={100.0 * np.mean(eval_m1):.0f}%)")
+            else:
+                extra_diag.append(f"cem={100.0 * np.mean(eval_delib):.0f}%")
         if eval_dp_budgets:
             extra_diag.append(f"dpB={int(round(np.mean(eval_dp_budgets)))}")
         if eval_regimes:
@@ -1037,7 +1264,16 @@ def run(args: argparse.Namespace, run_dir: Path) -> None:
             f"{extra_str} | MH[{mh_str}]",
             flush=True,
         )
-        print(f"    actions {ACTION_NAMES} = {act_dist}", flush=True)
+        if args.continuous and cont_actions_log:
+            ca = np.asarray(cont_actions_log, dtype=np.float32)
+            cm, cs = np.mean(ca, axis=0), np.std(ca, axis=0)
+            print(
+                f"    cont actions [steer, gas, brake] mean=({cm[0]:+.2f}, {cm[1]:.2f}, {cm[2]:.2f}) "
+                f"std=({cs[0]:.2f}, {cs[1]:.2f}, {cs[2]:.2f})",
+                flush=True,
+            )
+        else:
+            print(f"    actions {ACTION_NAMES} = {act_dist}", flush=True)
         for sp in saved_paths:
             print(f"    saved visual: {sp}", flush=True)
         if args.save_checkpoints:
@@ -1052,12 +1288,16 @@ def run(args: argparse.Namespace, run_dir: Path) -> None:
 
     # ---- Online Training Loop (1000 episodes by default, 100% online WM!) ---- #
     train_env = CarRacingWrapper(
+        continuous=args.continuous,
+        obs_size=obs_size,
         action_repeat=args.action_repeat,
         stall_limit=args.stall_limit,
         domain_randomize=args.domain_randomize,
         capture_rgb=False,
     )
     eval_env = CarRacingWrapper(
+        continuous=args.continuous,
+        obs_size=obs_size,
         action_repeat=args.action_repeat,
         stall_limit=args.stall_limit,
         domain_randomize=args.domain_randomize,
@@ -1072,12 +1312,15 @@ def run(args: argparse.Namespace, run_dir: Path) -> None:
         for ep in range(args.episodes):
             o_np, i_np, _ = train_env.reset(args.seed + ep)
             hier = reset_hierarchy_trajectory(hier, model)
+            if rollout_hist is not None:
+                rollout_hist.reset()
             cem_state = init_discrete_cem_state(NUM_ACTIONS, args.efe_horizon)
+            cont_cem_mean = jnp.zeros((args.efe_horizon, CONT_ACTION_DIM), dtype=jnp.float32)
             inter_state = init_intermittent_plan_state(
                 args.efe_horizon, (), int(hier.wmcahn.values.shape[1]), action_dtype=jnp.int32,
             )
-            buf = init_horizon_buffer(model, max_mh, state_nodes=mh_feat_nodes, action_dim=2 * NUM_ACTIONS)
-            ctrl = jnp.zeros((2 * NUM_ACTIONS,), dtype=jnp.float32)
+            buf = init_horizon_buffer(model, max_mh, state_nodes=mh_feat_nodes, action_dim=ctrl_dim)
+            ctrl = jnp.zeros((ctrl_dim,), dtype=jnp.float32)
             ep_id = jnp.asarray(ep, dtype=jnp.int32)
             prev_utility = 0.0
 
@@ -1085,14 +1328,17 @@ def run(args: argparse.Namespace, run_dir: Path) -> None:
                 frac = max(0.0, 1.0 - ep / args.explore_decay_episodes)
                 explore_eps = args.explore_eps_end + (args.explore_eps - args.explore_eps_end) * frac
             else:
+                frac = 0.0
                 explore_eps = args.explore_eps
             explore_eps_j = jnp.asarray(explore_eps, dtype=jnp.float32)
+            cont_noise_j = jnp.asarray(0.75 + 0.35 * frac, dtype=jnp.float32)
             wm_active = (args.freeze_wm_after < 0) or (ep < args.freeze_wm_after)
 
             t_ep = time.perf_counter()
             ep_phis: List[Optional[jnp.ndarray]] = []
             ep_bank_states: List[Optional[dict]] = []
             ep_actions: List[int] = []
+            ep_raw_us: List[Optional[jnp.ndarray]] = []
             ep_rews: List[float] = []
             ep_vals: List[np.ndarray] = []
             next_to_update = 0
@@ -1103,7 +1349,7 @@ def run(args: argparse.Namespace, run_dir: Path) -> None:
             terminated = truncated = False
 
             def learn_transition(ti: int, episode_end: bool = False) -> None:
-                nonlocal pol_state, bank
+                nonlocal pol_state, cpol_state, bank
                 n_tr = len(ep_rews)
                 tg = np.zeros((len(value_horizons),), dtype=np.float32)
                 for hi, h in enumerate(value_horizons):
@@ -1118,7 +1364,17 @@ def run(args: argparse.Namespace, run_dir: Path) -> None:
                         v_boot = 0.0
                     tg[hi] = disc_r + (gamma_td ** n_s) * v_boot
 
-                if args.controller == "bank":
+                if args.continuous:
+                    cpol_state = step_update_cont_policy(
+                        cpol_state,
+                        ep_phis[ti],
+                        ep_raw_us[ti],
+                        jnp.asarray(tg),
+                        jnp.asarray(ep_vals[ti]),
+                    )
+                    ep_phis[ti] = None
+                    ep_raw_us[ti] = None
+                elif args.controller == "bank":
                     bank = step_update_bank(
                         bank, ep_bank_states[ti], jnp.asarray(ep_actions[ti], dtype=jnp.int32), jnp.asarray(tg),
                     )
@@ -1137,13 +1393,20 @@ def run(args: argparse.Namespace, run_dir: Path) -> None:
                 key, ks, ka = jr.split(key, 3)
                 o_j, i_j = jnp.asarray(o_np), jnp.asarray(i_np)
 
-                # Step 1: Online 3-tier perception + Tier-1/2/3 + DP-PAM memory updates (always online!)
+                # Step 1: Online 3-tier perception + Tier-1/2/3 + action-conditioned rollout training
+                if rollout_hist is not None:
+                    r_anc, r_val, r_cseqs = rollout_hist.anchors_with_controls()
+                else:
+                    r_anc = r_val = r_cseqs = None
                 model, wm_opt_state, hier, info = sys_obj.step_fn(
                     model,
                     hier,
                     {"obs": o_j, "intero": i_j},
                     param_opt_state=wm_opt_state if wm_active else None,
                     control_input=ctrl,
+                    anchors=r_anc,
+                    valid=r_val,
+                    control_seqs=r_cseqs,
                     key=ks,
                     utility=jnp.asarray(prev_utility, dtype=jnp.float32),
                     done=jnp.asarray(False),
@@ -1157,51 +1420,87 @@ def run(args: argparse.Namespace, run_dir: Path) -> None:
 
                 st_with_i = {**hier.states, "intero": i_j}
 
-                # Step 2: Action selection (`efe` with M3/M2/M1 Cognitive Control + Intermittent, `policy`, or `bank`)
-                if args.controller == "efe":
-                    efe_w = jnp.asarray(min(1.0, ep / 20.0), dtype=jnp.float32)
-                    realised_efe = -(0.5 * i_j[0] + 0.15 * i_j[1])
-                    (
-                        pol_state, meta_m3, inter_adv, phi, hab_l, hab_p, v_cur,
-                        do_delib, fast_a, fast_p, _,
-                    ) = step_act_habit_and_gate(
-                        pol_state, meta_state, inter_state,
-                        o_j, info["y_hat_after"], info["y_hat_combined"], i_j,
-                        info["surprise_z"], realised_efe,
-                        ka, explore_eps_j, efe_w, True, False,
+                # Step 2: Action selection (Continuous Squashed-Gaussian + CEM, or Discrete EFE/Policy/Bank)
+                if args.continuous:
+                    cpol_state, phi, mean_act, raw_u, _, v_cur, act_pol = step_act_cont_policy(
+                        cpol_state, o_j, info["y_hat_after"], info["y_hat_combined"], i_j,
+                        ka, explore_eps_j, cont_noise_j, True, False,
                     )
-                    if bool(do_delib):
-                        cem_state, meta_state, inter_state, probs, a_j, _, mode_j = step_act_efe_delib(
-                            model, hier.wmcahn, hier.states, cem_state, meta_state, inter_state,
-                            hab_l, hab_p, info["surprise_z"], ka, explore_eps_j, efe_w, False,
+                    efe_w = min(1.0, max(0, ep - 8) / 20.0)
+                    w_blend = efe_w * float(args.cont_efe_blend)
+                    if args.controller == "efe" and w_blend > 1e-3:
+                        cont_cem_mean, best_cont_seq = step_act_cont_efe(
+                            model, hier.wmcahn, hier.states, cont_cem_mean, mean_act,
+                            jnp.asarray(st_i > 0), ka,
+                        )
+                        act_j = jnp.clip(
+                            (1.0 - w_blend) * act_pol + w_blend * best_cont_seq[0],
+                            cont_low_j, cont_high_j,
+                        )
+                        raw_u_exec = jnp.arctanh(
+                            jnp.clip((act_j - cont_center_j) / jnp.maximum(cont_half_j, 1e-6), -0.95, 0.95)
                         )
                         ep_delib_cnt += 1
-                        if int(mode_j) == 2:
-                            ep_m1_cnt += 1
                     else:
-                        meta_state, inter_state = meta_m3, inter_adv
-                        a_j, probs = fast_a, fast_p
-                    a = int(a_j)
+                        act_j = act_pol
+                        raw_u_exec = raw_u
                     ep_phis.append(phi)
+                    ep_raw_us.append(raw_u_exec)
                     ep_bank_states.append(None)
                     ep_vals.append(np.asarray(v_cur))
-                elif args.controller == "bank":
-                    a_j, probs, _ = step_act_bank(bank, st_with_i, ka, explore_eps_j, False)
-                    a = int(a_j)
-                    ep_phis.append(None)
-                    ep_bank_states.append(st_with_i)
-                    ep_vals.append(np.zeros((len(value_horizons),), dtype=np.float32))
+                    env_action = np.asarray(act_j, dtype=np.float32)
+                    next_ctrl = act_j
                 else:
-                    pol_state, phi, _, probs, v_cur, a_j = step_act_policy(
-                        pol_state, o_j, info["y_hat_after"], info["y_hat_combined"], i_j,
-                        ka, explore_eps_j, True, False,
-                    )
-                    a = int(a_j)
-                    ep_phis.append(phi)
-                    ep_bank_states.append(None)
-                    ep_vals.append(np.asarray(v_cur))
+                    if args.controller == "efe":
+                        efe_w = jnp.asarray(min(1.0, ep / 20.0), dtype=jnp.float32)
+                        realised_efe = -(0.55 * i_j[0] + 0.15 * i_j[1] + 0.25 * i_j[2])
+                        (
+                            pol_state, meta_m3, inter_adv, phi, hab_l, hab_p, v_cur,
+                            do_delib, fast_a, fast_p, _,
+                        ) = step_act_habit_and_gate(
+                            pol_state, meta_state, inter_state,
+                            o_j, info["y_hat_after"], info["y_hat_combined"], i_j,
+                            info["surprise_z"], realised_efe,
+                            ka, explore_eps_j, efe_w, True, False,
+                        )
+                        if bool(do_delib):
+                            cem_state, meta_state, inter_state, probs, a_j, _, mode_j = step_act_efe_delib(
+                                model, hier.wmcahn, hier.states, cem_state, meta_state, inter_state,
+                                hab_l, hab_p, info["surprise_z"], ka, explore_eps_j, efe_w, False,
+                            )
+                            ep_delib_cnt += 1
+                            if int(mode_j) == 2:
+                                ep_m1_cnt += 1
+                        else:
+                            meta_state, inter_state = meta_m3, inter_adv
+                            a_j, probs = fast_a, fast_p
+                        a = int(a_j)
+                        ep_phis.append(phi)
+                        ep_bank_states.append(None)
+                        ep_vals.append(np.asarray(v_cur))
+                    elif args.controller == "bank":
+                        a_j, probs, _ = step_act_bank(bank, st_with_i, ka, explore_eps_j, False)
+                        a = int(a_j)
+                        ep_phis.append(None)
+                        ep_bank_states.append(st_with_i)
+                        ep_vals.append(np.zeros((len(value_horizons),), dtype=np.float32))
+                    else:
+                        pol_state, phi, _, probs, v_cur, a_j = step_act_policy(
+                            pol_state, o_j, info["y_hat_after"], info["y_hat_combined"], i_j,
+                            ka, explore_eps_j, True, False,
+                        )
+                        a = int(a_j)
+                        ep_phis.append(phi)
+                        ep_bank_states.append(None)
+                        ep_vals.append(np.asarray(v_cur))
+                    ep_actions.append(a)
+                    ep_raw_us.append(None)
+                    env_action = a
+                    next_ctrl = encode_discrete_action(a, NUM_ACTIONS, extra_features=probs)
 
-                next_ctrl = encode_discrete_action(a, NUM_ACTIONS, extra_features=probs)
+                # Record (s_t, u_t) for action-conditioned multi-step rollout training at t+h
+                if rollout_hist is not None:
+                    rollout_hist.push(hier.states, control_input=next_ctrl)
 
                 # Step 3: Online delayed explicit multi-horizon visual+intero forecast update
                 mh_head, buf, _ = step_mh_forecaster(
@@ -1209,8 +1508,7 @@ def run(args: argparse.Namespace, run_dir: Path) -> None:
                 )
 
                 # Step 4: Step environment
-                ep_actions.append(a)
-                o_np, i_np, raw_r, shaped_r, terminated, truncated, spd, _ = train_env.step(a)
+                o_np, i_np, raw_r, shaped_r, terminated, truncated, spd, _ = train_env.step(env_action)
                 prev_utility = shaped_r
                 ctrl = next_ctrl
                 ep_ret += raw_r
@@ -1224,14 +1522,26 @@ def run(args: argparse.Namespace, run_dir: Path) -> None:
                     next_to_update += 1
 
                 if terminated or truncated:
+                    if rollout_hist is not None:
+                        r_anc, r_val, r_cseqs = rollout_hist.anchors_with_controls()
+                    else:
+                        r_anc = r_val = r_cseqs = None
                     model, wm_opt_state, hier, info_end = sys_obj.step_fn(
                         model, hier, {"obs": jnp.asarray(o_np), "intero": jnp.asarray(i_np)},
-                        param_opt_state=wm_opt_state if wm_active else None, control_input=ctrl, key=ks,
+                        param_opt_state=wm_opt_state if wm_active else None, control_input=ctrl,
+                        anchors=r_anc, valid=r_val, control_seqs=r_cseqs, key=ks,
                         utility=jnp.asarray(shaped_r, dtype=jnp.float32),
                         done=jnp.asarray(True),
                     )
                     last_info = info_end
-                    if truncated and args.controller != "bank":
+                    if truncated and args.continuous:
+                        _, _, _, _, _, v_end, _ = step_act_cont_policy(
+                            cpol_state,
+                            jnp.asarray(o_np), info_end["y_hat_after"], info_end["y_hat_combined"], jnp.asarray(i_np),
+                            ka, jnp.asarray(0.0, dtype=jnp.float32), jnp.asarray(0.0, dtype=jnp.float32), False, True,
+                        )
+                        ep_vals.append(np.asarray(v_end))
+                    elif truncated and args.controller != "bank":
                         _, _, _, _, v_end, _ = step_act_policy(
                             pol_state,
                             jnp.asarray(o_np), info_end["y_hat_after"], info_end["y_hat_combined"], jnp.asarray(i_np),
@@ -1261,7 +1571,10 @@ def run(args: argparse.Namespace, run_dir: Path) -> None:
                 v_mean = float(np.mean([np.mean(v) for v in ep_vals[:T]])) if T else 0.0
                 ext_bits = []
                 if args.controller == "efe" and T > 0:
-                    ext_bits.append(f"delib {100.0 * ep_delib_cnt / T:2.0f}%(M1:{100.0 * ep_m1_cnt / T:2.0f}%)")
+                    if args.continuous:
+                        ext_bits.append(f"cem {100.0 * ep_delib_cnt / T:2.0f}%")
+                    else:
+                        ext_bits.append(f"delib {100.0 * ep_delib_cnt / T:2.0f}%(M1:{100.0 * ep_m1_cnt / T:2.0f}%)")
                 if ep_vig_list:
                     ext_bits.append(f"vig {np.mean(ep_vig_list):.2f}")
                 if last_info is not None:
@@ -1305,6 +1618,30 @@ def parse_args(argv: Optional[List[str]] = None) -> argparse.Namespace:
         description="CarRacing-v3 with pc-nox 3-Tier Temporal GraphModel + Continual Active Inference"
     )
     p.add_argument("--episodes", type=int, default=1000, help="Total training episodes (default: 1000)")
+    p.add_argument("--continuous", dest="continuous", action="store_true", default=True,
+                   help="Use native CarRacing-v3 continuous actions [steer, gas, brake] (default: True)")
+    p.add_argument("--discrete", dest="continuous", action="store_false",
+                   help="Fallback to legacy 5-action discrete CarRacing-v3 mode")
+    p.add_argument("--obs-size", type=int, default=42,
+                   help="Square observation resolution (default: 42 -> exact 2x2 pool of 84x84; legacy: 28)")
+    p.add_argument("--channels", type=int, nargs=3, default=[32, 32, 24],
+                   help="Top-to-bottom conv channel pyramid (default: 32 32 24; legacy: 16 16 16)")
+    p.add_argument("--rec-kernel-size", type=int, nargs="+", default=[3, 5, 5],
+                   help="Temporal recurrent conv kernel sizes (default: 3 5 5 for crisp 3-5 px/step optical flow)")
+    p.add_argument("--top-spatial", type=int, default=6,
+                   help="Top conv feature map spatial size before dense stack (default: 6 for 42x42; 4 for 28x28)")
+    p.add_argument("--skip-span", type=int, default=2,
+                   help="Synchronised spatial skip span across conv pyramid (default: 2 -> c0->c2; 0=off)")
+    p.add_argument("--future-horizons", type=int, nargs="*", default=[2, 4],
+                   help="Action-conditioned delayed multi-step rollout horizons trained online via HierarchyStateHistory (default: 2 4; pass 0 to disable)")
+    p.add_argument("--future-weight", type=float, default=0.25,
+                   help="Weight of action-conditioned multi-step rollout loss in Tier-1 WM update (default: 0.25)")
+    p.add_argument("--policy-hidden-dim", type=int, default=128,
+                   help="Residual MLP hidden width for continuous Squashed-Gaussian policy head (default: 128; 0=linear)")
+    p.add_argument("--cont-efe-blend", type=float, default=0.20,
+                   help="System-2 continuous plan_cem_efe action blend weight over System-1 habitual policy (default: 0.20)")
+    p.add_argument("--cont-entropy-coef", type=float, default=0.005,
+                   help="Differential Gaussian entropy bonus for continuous policy (default: 0.005)")
     p.add_argument("--eval-every", type=int, default=100, help="Evaluate & render/save video every N episodes (0=off)")
     p.add_argument("--eval-episodes", type=int, default=3, help="Fixed unseen tracks per evaluation")
     p.add_argument("--controller", choices=("efe", "policy", "bank"), default="efe",

@@ -387,15 +387,24 @@ class LoadedHierarchyCheckpoint(NamedTuple):
 
 
 class HierarchyStateHistory:
-    """Host-side ring buffer of unbatched settled states for delayed multi-horizon
-    forecasting inside `make_memory_hierarchy_step`."""
+    """Host-side ring buffer of unbatched settled states (and optional per-step
+    actions) for delayed multi-horizon open-loop rollout training inside
+    `make_memory_hierarchy_step`."""
 
     def __init__(self, model: GraphModel, horizons: Sequence[int]):
         self.horizons = tuple(sorted({int(h) for h in horizons}))
         if not self.horizons or self.horizons[0] < 1:
             raise ValueError(f"horizons must be positive ints, got {horizons}")
         self._zero = GraphModel.zero_activities(model.config)
+        self._ctrl_dim = int(model.config.input_size)
+        self._zero_ctrl = jnp.zeros((self._ctrl_dim,), dtype=jnp.float32) if self._ctrl_dim > 0 else None
         self._buf: deque = deque(maxlen=max(self.horizons))
+        self._ctrl_buf: deque = deque(maxlen=max(self.horizons))
+
+    def reset(self) -> None:
+        """Clear buffered anchors & actions at an episode boundary."""
+        self._buf.clear()
+        self._ctrl_buf.clear()
 
     def anchors(self) -> Tuple[Dict[int, States], Dict[int, Array]]:
         anchors: Dict[int, States] = {}
@@ -406,8 +415,30 @@ class HierarchyStateHistory:
             valid[h] = jnp.asarray(ok, dtype=jnp.bool_)
         return anchors, valid
 
-    def push(self, states_curr: States) -> None:
+    def anchors_with_controls(self) -> Tuple[Dict[int, States], Dict[int, Array], Optional[Dict[int, Array]]]:
+        """Return `(anchors, valid, control_seqs)` where `control_seqs[h]` has shape
+        `(h, input_size)` holding the exact action sequence `[u_{t-h}, ..., u_{t-1}]`."""
+        anchors, valid = self.anchors()
+        if self._ctrl_dim <= 0:
+            return anchors, valid, None
+        ctrl_seqs: Dict[int, Array] = {}
+        ctrl_list = list(self._ctrl_buf)
+        for h in self.horizons:
+            ok = len(ctrl_list) >= h
+            if ok:
+                ctrl_seqs[h] = jnp.stack(ctrl_list[-h:], axis=0)
+            else:
+                ctrl_seqs[h] = jnp.zeros((h, self._ctrl_dim), dtype=jnp.float32)
+        return anchors, valid, ctrl_seqs
+
+    def push(self, states_curr: States, control_input: Optional[Array] = None) -> None:
+        """Record settled `states_curr` and the action `control_input` taken from it."""
         self._buf.append(states_curr)
+        if self._ctrl_dim > 0:
+            if control_input is None:
+                self._ctrl_buf.append(self._zero_ctrl)
+            else:
+                self._ctrl_buf.append(jnp.reshape(jnp.asarray(control_input, dtype=jnp.float32), (self._ctrl_dim,)))
 
 
 def default_latent_nodes(model: GraphModel, *, max_nodes: int = 3) -> Tuple[str, ...]:
@@ -1876,6 +1907,7 @@ def make_memory_hierarchy_step(
         key: Optional[PRNGKeyArray] = None,
         anchors: Optional[Mapping[int, States]] = None,
         valid: Optional[Mapping[int, Array]] = None,
+        control_seqs: Optional[Mapping[int, Array]] = None,
         utility: Optional[Array] = None,
         outcome_probs: Optional[Array] = None,
         done: Optional[Array] = None,
@@ -2117,9 +2149,13 @@ def make_memory_hierarchy_step(
             if horizons:
                 if anchors is None or valid is None:
                     raise ValueError("`anchors` and `valid` must be supplied when `future_horizons` is non-empty.")
+                closed_g_f = {n: jnp.asarray(0.0, dtype=jnp.float32) for n in (mod_gates or {})} or None
 
                 def fut_loss_fn(m):
-                    return _future_loss_one(m, anchors, valid, observation, control_input, horizons, h_weights)
+                    return _future_loss_one(
+                        m, anchors, valid, observation, control_input, horizons, h_weights,
+                        control_seqs=control_seqs, modulator_gates=closed_g_f,
+                    )
 
                 (_, (forecasts, future_losses)), grads_f = eqx.filter_value_and_grad(fut_loss_fn, has_aux=True)(model)
                 grads = jax.tree_util.tree_map(lambda a, b: pc_weight * a + b, grads_pc, grads_f)
@@ -2133,8 +2169,10 @@ def make_memory_hierarchy_step(
             updates, param_opt_state = param_optim.update(grads, param_opt_state, model)
             model = eqx.apply_updates(model, updates).postprocess_params()
         elif horizons and anchors is not None and valid is not None:
+            closed_g_f = {n: jnp.asarray(0.0, dtype=jnp.float32) for n in (mod_gates or {})} or None
             _, (forecasts, future_losses) = _future_loss_one(
                 model, anchors, valid, observation, control_input, horizons, h_weights,
+                control_seqs=control_seqs, modulator_gates=closed_g_f,
             )
 
         # 7. Update Tier 2 (Titans/HOPE CMS) online with surprise signal (action-conditioned key)

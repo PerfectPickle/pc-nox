@@ -547,8 +547,17 @@ def decide_meta_control(
     voc_next = update_bayesian_linear_head(state.voc_head, meta_feat, net_voc_target, voc_cfg)
 
     omega = habit_divergence_transition_precision(conflict_kl, config)
+    gamma_delib_decayed = (
+        (1.0 - config.prospective_decay) * state.gamma_delib
+        + config.prospective_decay * config.gamma_init
+    )
+    gamma_delib_next = jnp.where(
+        use_m1,
+        jnp.minimum(gamma_p_next, config.gamma_max),
+        gamma_delib_decayed,
+    )
     next_st = MetaControlState(
-        gamma_delib=jnp.where(use_m1, jnp.minimum(gamma_p_next, config.gamma_max), state.gamma_delib),
+        gamma_delib=gamma_delib_next,
         gamma_prospective=gamma_p_next,
         voc_head=voc_next,
         last_mode=mode,

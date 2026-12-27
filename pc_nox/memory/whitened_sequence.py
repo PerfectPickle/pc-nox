@@ -497,23 +497,6 @@ def _whitened_similarities_dense(
         scale = jnp.mean(jnp.abs((query - mean) * w_sqrt)) + 1e-4
         return jnp.exp(-jnp.mean(diff, axis=-1) / scale)
 
-    if similarity == "l1":
-        diff = jnp.abs(keys - query[None, :])
-        scale = jnp.mean(jnp.abs(query)) + 1e-4
-        return jnp.exp(-jnp.mean(diff, axis=-1) / scale)
-    if similarity == "whitened_l1":
-        # Diagonal precision weight from Woodbury: diag(P) = D^-1 - sum_j (W C)_{ij} W_{ij}
-        inv_d = 1.0 / jnp.maximum(lr_diag, 1e-8)
-        W = inv_d[:, None] * lr_factors
-        r = lr_factors.shape[1]
-        core = jnp.eye(r, dtype=keys.dtype) + jnp.matmul(lr_factors.T, W, precision=_HI)
-        C = jnp.linalg.solve(0.5 * (core + core.T), jnp.eye(r, dtype=keys.dtype))
-        diag_p = jnp.maximum(inv_d - jnp.sum(jnp.matmul(W, C, precision=_HI) * W, axis=-1), 1e-6)
-        w_sqrt = jnp.sqrt(diag_p)
-        diff = jnp.abs((keys - query[None, :]) * w_sqrt[None, :])
-        scale = jnp.mean(jnp.abs((query - mean) * w_sqrt)) + 1e-4
-        return jnp.exp(-jnp.mean(diff, axis=-1) / scale)
-
     kc = keys - mean[None, :]
     qc = query - mean
     Pq = jnp.matmul(precision, qc, precision=_HI)
@@ -1002,7 +985,8 @@ def _decode_latent_to_obs(
                 val = node.predict(inp).predictions["td"]
         st_next[spec.name] = val
         known[spec.name] = val
-    _, y_hat = model.predict(states_prev, st_next, control_input, None)
+    eff_next = model.prospective_states(states_prev, st_next)
+    _, y_hat = model.predict(states_prev, eff_next, control_input, None)
     return st_next, (y_hat if return_all_y_hat else y_hat[obs_node])
 
 

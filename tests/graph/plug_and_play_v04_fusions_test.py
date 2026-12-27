@@ -207,3 +207,99 @@ def test_legacy_default_backwards_compatibility(tmp_path):
     assert loaded.hier_state.product_key is None
     assert loaded.hier_state.hybrid_rslds is None
     assert jnp.allclose(loaded.hier_state.prev_obs, hier1.prev_obs)
+
+
+def test_action_sequence_future_rollout_and_continuous_bayesian_policy():
+    """Verify action-conditioned `HierarchyStateHistory.anchors_with_controls` +
+    `future_horizons=(2, 3)` training and `BayesianContinuousHabitualPolicyState`
+    + per-dim bounded `plan_cem_efe`."""
+    from pc_nox.memory import HierarchyStateHistory
+    from pc_nox.models.graph import (
+        BayesianContinuousHabitualPolicyConfig,
+        act_bayesian_continuous_habitual_policy,
+        init_bayesian_continuous_habitual_policy,
+        plan_cem_efe,
+        update_bayesian_continuous_habitual_policy,
+    )
+
+    p_opt = optax.adam(1e-3)
+    sys = build_temporal_system(
+        obs_dim=6,
+        num_hidden=1,
+        min_width=12,
+        action_dim=3,
+        intero_dim=2,
+        param_optim=p_opt,
+        n_infer_steps=5,
+        future_horizons=(2, 3),
+        future_weight=0.5,
+        key=jr.PRNGKey(11),
+    )
+    model, hier = sys.model, sys.hier_state
+    opt_state = p_opt.init(eqx.filter(model, eqx.is_array))
+    hist = HierarchyStateHistory(model, horizons=(2, 3))
+
+    pol_cfg = BayesianContinuousHabitualPolicyConfig(
+        horizons=(2, 5),
+        hidden_dim=16,
+        action_low=(-1.0, 0.0, 0.0),
+        action_high=(1.0, 1.0, 1.0),
+        init_mean_bias=(0.0, 0.5, -1.5),
+    )
+    pol_state, pol_opt, resolved_cfg = init_bayesian_continuous_habitual_policy(
+        model, action_dim=3, feature_dim=8, config=pol_cfg, key=jr.PRNGKey(22),
+    )
+
+    ctrl = jnp.zeros((3,), dtype=jnp.float32)
+    for t in range(6):
+        obs = jnp.sin(jnp.linspace(0.0, 1.5, 6) + 0.2 * t)
+        intero = jnp.asarray([0.1 * t, 0.5], dtype=jnp.float32)
+        anc, val, cseqs = hist.anchors_with_controls()
+        assert cseqs[2].shape == (2, 3) and cseqs[3].shape == (3, 3)
+        model, opt_state, hier, info = sys.step_fn(
+            model, hier, {"obs": obs, "intero": intero},
+            param_opt_state=opt_state, control_input=ctrl,
+            anchors=anc, valid=val, control_seqs=cseqs, key=jr.PRNGKey(t),
+        )
+        assert jnp.isfinite(info["tier1_mse"])
+        if t >= 3:
+            assert float(info["future_losses"][2]) > 0.0
+            assert float(info["future_losses"][3]) > 0.0
+
+        feat = jnp.concatenate([obs, intero])
+        pol_state, phi, mean_a, raw_u, std, vals, act = act_bayesian_continuous_habitual_policy(
+            pol_state, features=feat, config=resolved_cfg, key=jr.PRNGKey(100 + t),
+        )
+        # Bounds respected strictly: steer in [-1,1], gas in [0,1], brake in [0,1]
+        assert -1.0 <= float(act[0]) <= 1.0
+        assert 0.0 <= float(act[1]) <= 1.0
+        assert 0.0 <= float(act[2]) <= 1.0
+        pol_state = update_bayesian_continuous_habitual_policy(
+            pol_state, pol_opt, phi, raw_u, jnp.asarray([0.5, 1.0]), config=resolved_cfg, value_preds_at_t=vals,
+        )
+        hist.push(hier.states, control_input=act)
+        ctrl = act
+
+    # Per-dim bounded continuous CEM planning
+    cem_res = plan_cem_efe(
+        model,
+        hier.states,
+        horizon=3,
+        action_dim=3,
+        key=jr.PRNGKey(99),
+        n_candidates=8,
+        n_elites=3,
+        n_iters=1,
+        n_particles=2,
+        action_low=jnp.asarray([-1.0, 0.0, 0.0]),
+        action_high=jnp.asarray([1.0, 1.0, 1.0]),
+        init_mean=jnp.tile(mean_a[None, :], (3, 1)),
+        init_std=0.25,
+        efe_kwargs={"preference_fn": lambda o, _s, _h: o["intero"][:, 0], "w_state_ig": 0.0, "w_param_ig": 0.0},
+    )
+    assert cem_res.best_actions.shape == (3, 3)
+    assert jnp.all(cem_res.best_actions[:, 1] >= 0.0) and jnp.all(cem_res.best_actions[:, 2] >= 0.0)
+    hist.reset()
+    _, val_after_reset, _ = hist.anchors_with_controls()
+    assert not bool(val_after_reset[2])
+

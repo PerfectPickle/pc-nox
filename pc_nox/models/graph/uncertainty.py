@@ -727,11 +727,12 @@ def plan_cem_efe(
     n_elites: int = 8,
     n_iters: int = 3,
     n_particles: int = 8,
-    action_low: float = -1.0,
-    action_high: float = 1.0,
+    action_low: Union[float, Array] = -1.0,
+    action_high: Union[float, Array] = 1.0,
     init_mean: Optional[Array] = None,
-    init_std: float = 0.5,
+    init_std: Union[float, Array] = 0.5,
     min_std: float = 0.05,
+    include_mean_candidate: bool = True,
     state_uncertainty: Optional[StateUncertainty] = None,
     latent_noise_scale: float = 0.0,
     bayesian_heads: Optional[
@@ -761,14 +762,20 @@ def plan_cem_efe(
         if init_mean is None
         else jnp.asarray(init_mean, dtype=jnp.float32)
     )
-    std0 = jnp.full((horizon, action_dim), float(init_std), dtype=jnp.float32)
+    std0 = jnp.broadcast_to(
+        jnp.asarray(init_std, dtype=jnp.float32), (horizon, action_dim),
+    ).copy()
+    a_lo = jnp.asarray(action_low, dtype=jnp.float32)
+    a_hi = jnp.asarray(action_high, dtype=jnp.float32)
     iter_keys = jr.split(key, n_iters)
 
     def _cem_iter(carry, k_iter):
         mean, std = carry
         k_samp, k_eval = jr.split(k_iter)
         eps = jr.normal(k_samp, (n_candidates, horizon, action_dim), dtype=mean.dtype)
-        seqs = jnp.clip(mean[None, :, :] + eps * std[None, :, :], action_low, action_high)
+        seqs = jnp.clip(mean[None, :, :] + eps * std[None, :, :], a_lo, a_hi)
+        if include_mean_candidate:
+            seqs = seqs.at[0].set(jnp.clip(mean, a_lo, a_hi))
         totals, breakdowns = evaluate_action_sequences(
             model,
             states_init,

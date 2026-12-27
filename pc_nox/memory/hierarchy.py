@@ -692,8 +692,11 @@ def make_recommended_temporal_model(
     )
     model = GraphModel(cfg, key=key)
     lr_scales: Dict[str, float] = {}
-    if any(s.kind == "dpc_modulator" for s in specs):
-        lr_scales["kind:dpc_modulator"] = modulator_lr_scale
+    if any(s.name == "dpc_mod" for s in specs):
+        lr_scales["name:dpc_mod"] = modulator_lr_scale
+    if any(s.name == "action_mod" for s in specs):
+        # Keep known-action efference copy tightly anchored during settling
+        lr_scales["name:action_mod"] = 0.05
     if enable_precision_modulator:
         lr_scales["name:prec_mod"] = modulator_lr_scale
     a_opt = grouped_optimiser(
@@ -1190,6 +1193,7 @@ def make_recommended_conv_temporal_model(
     mod_dim: Optional[int] = None,
     conv_mod_mode: Optional[str] = None,
     conv_num_bases: int = 5,
+    conv_mod_temperature: float = 1.0,
     dynamics_mode: str = "adaptive",
     action_dim: int = 0,
     intero_dim: int = 0,
@@ -1273,6 +1277,7 @@ def make_recommended_conv_temporal_model(
             dim=resolved_mod_dim,
             mod_mode=resolved_conv_mod_mode,
             num_bases=int(conv_num_bases),
+            mod_temperature=float(conv_mod_temperature),
             dynamics_mode=dynamics_mode,
         )
     use_action_mod = (action_dim > 0) if enable_action_modulator is None else bool(enable_action_modulator)
@@ -1284,6 +1289,8 @@ def make_recommended_conv_temporal_model(
     if use_action_mod and action_dim > 0:
         conv_targets = tuple(s.name for s in specs if s.kind == "tpch_conv")
         if conv_targets:
+            # Anchor `action_mod` strongly to known `control_input` so settling cannot bypass
+            # action efference copy to fit the current frame!
             specs = add_dpc_modulator(
                 specs,
                 targets=conv_targets,
@@ -1291,8 +1298,10 @@ def make_recommended_conv_temporal_model(
                 dim=resolved_mod_dim,
                 mod_mode=resolved_conv_mod_mode,
                 num_bases=int(conv_num_bases),
+                mod_temperature=float(conv_mod_temperature),
                 dynamics_mode="static",
                 use_control_input=True,
+                td_precision=20.0,
             )
     obs_flat_dim = prod(obs_shape)
     obs_spec = next(s for s in specs if s.name == "obs")
@@ -1360,8 +1369,11 @@ def make_recommended_conv_temporal_model(
     )
     model = GraphModel(cfg, key=key)
     lr_scales: Dict[str, float] = {}
-    if any(s.kind == "dpc_modulator" for s in specs):
-        lr_scales["kind:dpc_modulator"] = modulator_lr_scale
+    if any(s.name == "dpc_mod" for s in specs):
+        lr_scales["name:dpc_mod"] = modulator_lr_scale
+    if any(s.name == "action_mod" for s in specs):
+        # Keep known-action efference copy tightly anchored during settling
+        lr_scales["name:action_mod"] = 0.05
     if enable_precision_modulator:
         lr_scales["name:prec_mod"] = modulator_lr_scale
     a_opt = grouped_optimiser(
@@ -1464,6 +1476,7 @@ def build_conv_temporal_system(
     mod_dim: Optional[int] = None,
     conv_mod_mode: Optional[str] = None,
     conv_num_bases: int = 5,
+    conv_mod_temperature: float = 1.0,
     dynamics_mode: str = "adaptive",
     action_dim: int = 0,
     intero_dim: int = 0,
@@ -1527,6 +1540,7 @@ def build_conv_temporal_system(
         mod_dim=mod_dim,
         conv_mod_mode=conv_mod_mode,
         conv_num_bases=conv_num_bases,
+        conv_mod_temperature=conv_mod_temperature,
         dynamics_mode=dynamics_mode,
         action_dim=action_dim,
         intero_dim=intero_dim,

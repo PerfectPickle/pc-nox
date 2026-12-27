@@ -1726,20 +1726,26 @@ class BayesianContinuousHabitualPolicyConfig:
     """Plug-and-play configuration for `BayesianContinuousHabitualPolicyState`."""
     horizons: Tuple[int, ...] = (5, 20, 40)
     horizon_weights: Optional[Tuple[float, ...]] = None
-    hidden_dim: Optional[int] = 128
+    hidden_dim: Optional[int] = None
     action_low: Tuple[float, ...] = (-1.0, 0.0, 0.0)
     action_high: Tuple[float, ...] = (1.0, 1.0, 1.0)
     init_mean_bias: Optional[Tuple[float, ...]] = None
-    init_log_std: float = -0.75
-    log_std_min: float = -1.6
-    log_std_max: float = -0.15
+    init_log_std: float = -0.50
+    log_std_min: float = -1.4
+    log_std_max: float = 0.0
     policy_lr: float = 3.0e-4
     weight_decay: float = 1.0e-4
     grad_clip: float = 1.0
     grad_accum: int = 4
     ema_decay: float = 0.99
     kl_ema_coef: float = 0.10
+    kl_prior_coef: float = 0.025
+    prior_raw_u: Optional[Tuple[float, ...]] = None
+    prior_std: float = 1.0
     entropy_coef: float = 0.005
+    update_mode: str = "reinforce"
+    awr_temperature: float = 0.75
+    awr_max_weight: float = 8.0
     target_clip: Optional[Tuple[float, float]] = (-10.0, 15.0)
     adv_clip: float = 5.0
     adv_floor: float = 0.05
@@ -1870,7 +1876,13 @@ def init_bayesian_continuous_habitual_policy(
         grad_accum=config.grad_accum,
         ema_decay=config.ema_decay,
         kl_ema_coef=config.kl_ema_coef,
+        kl_prior_coef=config.kl_prior_coef,
+        prior_raw_u=config.prior_raw_u if config.prior_raw_u is not None else config.init_mean_bias,
+        prior_std=config.prior_std,
         entropy_coef=config.entropy_coef,
+        update_mode=config.update_mode,
+        awr_temperature=config.awr_temperature,
+        awr_max_weight=config.awr_max_weight,
         target_clip=config.target_clip,
         adv_clip=config.adv_clip,
         adv_floor=config.adv_floor,
@@ -1939,6 +1951,8 @@ def update_bayesian_continuous_habitual_policy(
     *,
     config: BayesianContinuousHabitualPolicyConfig,
     value_preds_at_t: Optional[Array] = None,
+    behavior_mu: Optional[Array] = None,
+    behavior_std: Optional[Array] = None,
     valid: Array = jnp.asarray(True),
 ) -> BayesianContinuousHabitualPolicyState:
     """Pure-JAX online update for the Pillar-2 Bayesian critic and KL-anchored
@@ -1974,19 +1988,55 @@ def update_bayesian_continuous_habitual_policy(
     adv_norm = adv_cent / (jnp.maximum(new_scale, floor) + 1e-8)
 
     # 3. Exact analytical Gaussian KL-anchored continuous Active Inference policy update
+    #    * `kl_ema_coef`: trust region KL(pi_ema || pi_theta)
+    #    * `kl_prior_coef`: Active Inference prior KL(pi_theta || N(prior_raw_u, prior_std^2))
+    #      (continuous analogue of discrete entropy pulling logits from dead corners!)
+    #    * Optional detached importance-sampling ratio `rho` when `behavior_mu` differs from `ref_mu`
     ref_mu, ref_std = jax.lax.stop_gradient(state.policy_ema.mean_and_std(phi))
     ent_c = float(config.entropy_coef)
     kl_c = float(config.kl_ema_coef)
+    kl_p_c = float(config.kl_prior_coef)
+    prior_mu = (
+        jnp.zeros((state.action_dim,), dtype=phi.dtype)
+        if config.prior_raw_u is None
+        else jnp.asarray(config.prior_raw_u, dtype=phi.dtype).reshape((state.action_dim,))
+    )
+    prior_sd = jnp.asarray(max(float(config.prior_std), 1e-3), dtype=phi.dtype)
+
+    if behavior_mu is not None:
+        b_mu = jnp.reshape(jnp.asarray(behavior_mu, dtype=phi.dtype), (state.action_dim,))
+        b_sd = (
+            ref_std
+            if behavior_std is None
+            else jnp.maximum(jnp.reshape(jnp.asarray(behavior_std, dtype=phi.dtype), (state.action_dim,)), 1e-4)
+        )
+        lp_ema = -0.5 * jnp.sum(((u_act - ref_mu) / ref_std) ** 2 + 2.0 * jnp.log(ref_std))
+        lp_beh = -0.5 * jnp.sum(((u_act - b_mu) / b_sd) ** 2 + 2.0 * jnp.log(b_sd))
+        is_ratio = jax.lax.stop_gradient(jnp.clip(jnp.exp(jnp.clip(lp_ema - lp_beh, -4.0, 2.0)), 0.2, 2.0))
+    else:
+        is_ratio = jnp.asarray(1.0, dtype=phi.dtype)
+
+    if config.update_mode == "awr":
+        pg_weight = jnp.clip(
+            jnp.exp(jnp.clip(adv_norm, -3.0, 3.0) / max(float(config.awr_temperature), 1e-4)),
+            0.0,
+            float(config.awr_max_weight),
+        )
+    else:
+        pg_weight = is_ratio * adv_norm
 
     def _pol_loss(pol_params, pol_static):
         pol = eqx.combine(pol_params, pol_static)
         lp, mu, std = pol.log_prob_raw(phi, u_act)
-        pg = -adv_norm * lp
+        pg = -pg_weight * lp
         ent = jnp.sum(jnp.log(std) + 0.5 * (1.0 + math.log(2.0 * math.pi)))
         kl_trust = jnp.sum(
             jnp.log(std / ref_std) + (ref_std ** 2 + (ref_mu - mu) ** 2) / (2.0 * std ** 2) - 0.5
         )
-        return pg - ent_c * ent + kl_c * kl_trust
+        kl_prior = jnp.sum(
+            jnp.log(prior_sd / std) + (std ** 2 + (mu - prior_mu) ** 2) / (2.0 * prior_sd ** 2) - 0.5
+        )
+        return pg - ent_c * ent + kl_c * kl_trust + kl_p_c * kl_prior
 
     pol_params, pol_static = eqx.partition(state.policy, eqx.is_array)
     grads = jax.grad(_pol_loss)(pol_params, pol_static)

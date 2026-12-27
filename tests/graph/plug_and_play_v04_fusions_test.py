@@ -303,3 +303,26 @@ def test_action_sequence_future_rollout_and_continuous_bayesian_policy():
     _, val_after_reset, _ = hist.anchors_with_controls()
     assert not bool(val_after_reset[2])
 
+    # Verify KL-prior + importance-sampling-guarded continuous policy resists negative-advantage collapse
+    prior_u = jnp.asarray([0.0, 0.7, -1.5], dtype=jnp.float32)
+    for k in range(25):
+        pol_state, phi_k, mean_k, raw_u_k, std_k, vals_k, _ = act_bayesian_continuous_habitual_policy(
+            pol_state,
+            features=feat,
+            config=resolved_cfg,
+            key=jr.PRNGKey(500 + k),
+            explore_eps=jnp.asarray(0.0),
+        )
+        # Feed repeated strongly negative returns (simulating prolonged off-track grass steps)
+        pol_state = update_bayesian_continuous_habitual_policy(
+            pol_state, pol_opt, phi_k, raw_u_k, jnp.asarray([-5.0, -8.0]),
+            config=resolved_cfg, value_preds_at_t=vals_k,
+            behavior_mu=prior_u, behavior_std=std_k,
+        )
+    _, _, mean_after_neg, _, _, _, _ = act_bayesian_continuous_habitual_policy(
+        pol_state, features=feat, config=resolved_cfg, key=jr.PRNGKey(999), update_norm=False, greedy=True,
+    )
+    # Must NOT collapse into zero gas / full brake under negative advantages!
+    assert float(mean_after_neg[1]) > 0.30, f"Gas collapsed: {mean_after_neg}"
+    assert float(mean_after_neg[2]) < 0.40, f"Brake spiked: {mean_after_neg}"
+

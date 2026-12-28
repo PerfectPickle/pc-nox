@@ -1,0 +1,197 @@
+# Predictive Brain Networks (PBN)
+
+`PredictiveBrainNetwork` (`pc_nox.models.pbn`) implements **Predictive Brain Networks** from **Gütlin, Auksztulewicz, & Doerig (2026)**, *"Local learning is all you need: brain-aligned predictive coding networks"* (`arXiv:2610.37327`), extended with **Online Sketched Isotropic Gaussian Regularisation (Online SIGReg)** inspired by **LeJEPA** and **LeWorldModel** so PBN works natively in true **$B=1, T=1$ online continual-learning** regimes without minibatches, negative pairs, or data augmentations.
+
+PBNs are implemented as a standalone `ModelBase` subclass (`model_type="pbn"`) rather than inside `GraphModel` because they operate as **single-pass hierarchical recurrent autoregressive autoencoders** with local predictive losses, fine-grained **stop-gradient** boundaries, and **Monte Carlo dropout** uncertainty—without iterative Variational Free Energy settling (`settle_scan` / `settle_diffrax`).
+
+---
+
+## Architecture & Mathematics
+
+A PBN stacks $L$ repeating autoencoder levels $l = 0, \dots, L - 1$ mapping sensory inputs $z_0^{(t)} = x_t$ through increasingly abstract latent representations $z_1^{(t)}, \dots, z_L^{(t)}$.
+
+At each time step $t$:
+
+1. **Bottom-up pass ($l = 0 \to L - 1$):**
+   Given incoming bottom-up signal $b_l^{(t)}$ ($b_0^{(t)} = x_t$, $b_l^{(t)} = e_{l-1}^{(t)}$ for $l > 0$) and previous top-down prediction (prior) $p_l^{(t)} = \hat{z}_l^{(t-1)}$:
+   $$m_l^{(t)} = \text{PriorMerge}_l\!\left(\text{sg}_{\text{bu}}(b_l^{(t)}),\; \text{sg}_{\text{prior}}(p_l^{(t)})\right), \qquad e_l^{(t)} = \text{Encoder}_l(m_l^{(t)})$$
+2. **Top-down pass ($l = L - 1 \to 0$):**
+   Each level updates its optional posterior-pathway memory cell (Continuous Gated Cell by default), merges with the top-down prediction from level $l + 1$, and decodes a prediction for $z_l^{(t+1)}$:
+   $$(c_l^{(t)}, h_l^{(t)}) = \text{Memory}_l\!\left(e_l^{(t)},\; \text{sg}_{\text{mem}}(h_l^{(t-1)})\right)$$
+   $$q_l^{(t)} = \text{PosteriorMerge}_l\!\left(\text{sg}_{\text{skip}}(c_l^{(t)}),\; \text{sg}_{\text{td}}(d_l^{(t)})\right), \qquad \hat{z}_l^{(t)} = \text{Decoder}_l(q_l^{(t)})$$
+   where $d_l^{(t)} = \hat{z}_{l+1}^{(t)}$ for $l < L - 1$, and $d_{L-1}^{(t)} = e_{L-1}^{(t)}$ (when `top_td_source="encoder"`, matching Figures 1 & 6) or $0$ (`"zeros"`).
+
+### Local Predictive Objective + Online SIGReg (Default Online Mode)
+
+In the **online-first default** (`variant="online_local"`), each level $l$ minimises a purely local, negative-free, augmentation-free objective combining next-step prediction MSE with an isotropic Gaussian regulariser on its unconstrained linear encoder output $e_l^{(t)}$ (matching `LeWorldModel` Eq. 1–3, without terminal `LayerNorm`/`RMSNorm` hypersphere projection):
+$$\mathcal{L}_l = \underbrace{\|\hat{z}_l^{(t-1)} - \text{sg}(z_l^{(t)})\|_2^2}_{\text{prior\_loss="mse"}} + \lambda \, \underbrace{\text{SIGReg}(e_l^{(t)})}_{\text{encoder\_reg}}$$
+
+SIGReg projects embeddings $z \in \mathbb{R}^C$ onto $M$ unit directions $\mathbf{a}_m \in \mathbb{S}^{C-1}$ ($h_m = \mathbf{a}_m^\top z$) and minimises the Gaussian-weighted Epps–Pulley distance between the Empirical Characteristic Function $\hat{\phi}_m(s) = \mathbb{E}[e^{i s h_m}]$ and $\phi(s) = e^{-s^2/2}$:
+$$J(P_\theta) = \frac{1}{M}\sum_{m=1}^{M}\int_{-t_{\max}}^{t_{\max}} \left|\hat{\phi}_m(s) - e^{-s^2/2}\right|^2 e^{-s^2/2}\,ds$$
+
+Because the Epps–Pulley gradient decays as $h e^{-h^2/2} \to 0$ for $|h| \gg 3$, all online formulations add a zero-bias smooth tail barrier $\frac{1}{2}\mathbb{E}[\mathrm{relu}(|h| - 3.5)^2]$ (identically zero across 99.95% of $\mathcal{N}(0, 1)$) and use a straight-through unbiased stochastic gradient whose scale is independent of EMA rate $\eta$ or buffer size $K$.
+
+Four SIGReg formulations are provided in [sigreg.py](file:///var/home/wilfred/Repos/ai/pc-nox/pc_nox/models/pbn/sigreg.py):
+
+| Mode (`sigreg_mode` / `encoder_reg`) | State Cost | Strengths & Recommended Use |
+| :--- | :--- | :--- |
+| `"ema"` (`"online_sigreg_ema"`) *(default)* | $O(M \cdot Q)$ | Novelty-gated EMA of the complex ECF along fixed slices. Fastest (~2.7 ms/tick), smallest memory footprint (independent of dim $C$), strongest Gaussianity & stationary-plateau resilience across 1-D vectors, 3-D convs, and tiny agentic units. |
+| `"reservoir"` (`"online_sigreg_reservoir"`) | $O(K \cdot C)$ | Novelty-gated reservoir/FIFO buffer of detached tokens with freshly resampled slices every tick. Strongest downstream linear-probe readout and lowest vector MSE; ~2× tick cost vs EMA. |
+| `"hybrid"` (`"online_sigreg_hybrid"`) | $O(M \cdot Q)$ | Blends instantaneous within-frame spatial/population Epps–Pulley (resampled slices across $H \times W$ tokens from tick 0) with temporal EMA-ECF. Best Gaussianity & rank on spatial 3-D conv streams; reduces to EMA on 1-D. |
+| `"batched"` (`"sigreg"`) | Stateless | Exact `LeJEPA` Algorithm 1 over all $(B, T, \dots)$ tokens. Optional offline/batched mode. |
+
+### Stop-Gradients & Continuous Gated Cell (CGC)
+
+Six independent boolean stop-gradient switches (`PbnConfig` defaults, overridable per `PbnLevelSpec`) control gradient locality:
+- `stop_grad_bu_in`, `stop_grad_td_in`, `stop_grad_loss_target`: cross-level spatial locality (all `True` by default).
+- `stop_grad_prior_time`, `stop_grad_memory_time`: 1-tick temporal locality (`True` by default in `online_local`; `False` in offline batched presets).
+- `stop_grad_posterior_skip`: optionally decouples decoder gradients from the forward U-Net skip inside a level.
+
+The default `"cgc"` memory cell updates a $M$-dim memory state via a learned sigmoid gate and adds the projection residually:
+$$u_l^{(t)} = W_{\text{in}} e_l^{(t)} + b_{\text{in}}, \quad g_l^{(t)} = \sigma(W_{gh} h_l^{(t-1)} + W_{gx} u_l^{(t)} + b_g), \quad h_l^{(t)} = (1 - g_l^{(t)}) \odot h_l^{(t-1)} + g_l^{(t)} \odot u_l^{(t)}$$
+
+---
+
+## Variants (`PBN_VARIANTS`)
+
+| Variant | Mode | Losses (level 0 / higher) | `encoder_reg` | Local Spatial / Temporal Grads | `norm` |
+| :--- | :--- | :--- | :--- | :---: | :--- |
+| `"online_local"` *(default)* | Online $B=1$ | `mse` / `mse` | `online_sigreg_ema` (configurable) | Yes / Yes | `rms` |
+| `"batched_sigreg"` | Batched | `mse` / `mse` | `sigreg` | Yes / No | `rms` |
+| `"local_gradients"` | Paper batched | `mse` / `cpc` | `none` | Yes / No | `batch` |
+| `"local_gradients_subtract"` | Paper batched | `mse` / `cpc` (`subtract`) | `none` | Yes / No | `batch` |
+| `"classic_pc"` | Paper batched | `mse` / `mse` (`subtract`, no memory) | `none` | Yes / No | `batch` |
+| `"backprop_local_loss"` | Paper batched | `mse` / `cpc` | `none` | No / No | `batch` |
+| `"backprop"` | Paper batched | `mse` / `none` (top: `cpc`) | `none` | No / No | `batch` |
+| `"untrained"` | Baseline | `none` / `none` | `none` | — | `batch` |
+
+---
+
+## Quick Start
+
+### 1. Default Online $B=1, T=1$ Continual Learning (`make_online_tick`)
+
+```python
+import equinox as eqx
+import jax.random as jr
+import optax
+from pc_nox.models.pbn import (
+    PredictiveBrainNetwork,
+    init_online_tick_state,
+    make_online_tick,
+)
+from pc_nox.utils.pbn_specs import make_mlp_pbn_config
+
+# Online-first defaults: local MSE + novelty-gated online_sigreg_ema + RMSNorm
+cfg = make_mlp_pbn_config([16, 12, 8, 6])  # swap via sigreg_mode="reservoir" or "hybrid"
+model = PredictiveBrainNetwork(cfg, key=jr.PRNGKey(0))
+
+optim = optax.adamw(learning_rate=3e-3, weight_decay=1e-4)
+opt_state = optim.init(eqx.filter(model, eqx.is_array))
+tick = make_online_tick(optim)
+tick_state = init_online_tick_state(model)
+
+for t in range(100):
+    x_t = jr.normal(jr.PRNGKey(t), (16,))  # single unbatched observation (B=1, T=1)
+    model, opt_state, tick_state, metrics, _ = tick(
+        model, opt_state, x_t, tick_state, key=jr.PRNGKey(1000 + t)
+    )
+```
+
+### 2. Optional Batched Training & Paper Vision PBN Replication
+
+```python
+from pc_nox.models.pbn import (
+    PredictiveBrainNetwork,
+    make_pbn_paper_optimiser,
+    make_train_step,
+)
+from pc_nox.utils.pbn_specs import make_batched_mlp_pbn_config, make_vision_pbn_config
+
+# Optional LeWorldModel-style batched SIGReg
+cfg_bsig = make_batched_mlp_pbn_config([16, 12, 8, 6])
+
+# Optional offline Vision PBN paper setup (BatchNorm + CPC; scale="paper"|"small"|"tiny")
+cfg_paper = make_vision_pbn_config(scale="small", mode="paper_batched")
+model = PredictiveBrainNetwork(cfg_paper, key=jr.PRNGKey(0))
+optim = make_pbn_paper_optimiser(learning_rate=0.075, decay_steps=100_000)
+opt_state = optim.init(eqx.filter(model, eqx.is_array))
+train_step = make_train_step(optim)
+```
+
+### 3. Monte Carlo Dropout Uncertainty & Checkpointing
+
+```python
+# Predictive mean & spatial/latent uncertainty (Gal & Ghahramani, 2016)
+mc = model.mc_predict(x_seq, key=jr.PRNGKey(3), n_samples=20, mc_dropout=True)
+pred_mean, pred_var = mc.mean_predictions[0], mc.var_predictions[0]
+
+# Checkpointing preserves weights, config, opt_state, priors, memories, AND SigRegState
+ckpt = model.save_checkpoint(
+    path="checkpoints/pbn_online",
+    opt_state=opt_state,
+    activities=tick_state.pbn_state,
+)
+loaded = PredictiveBrainNetwork.load_checkpoint(ckpt, optim=optim)
+```
+
+### 4. Agentic & 3-Tier Memory PBN (`build_pbn_system`, Multi-Horizon, Active Inference EFE)
+
+For full online continual-learning, 1-shot episodic recall, multi-horizon forecasting, and Active Inference control (see [pbn_agentic_fusions.md](experimental_fusions/pbn_agentic_fusions.md) for equations and benchmarks):
+
+```python
+import jax
+import jax.numpy as jnp
+import jax.random as jr
+from pc_nox.models.pbn import (
+    build_pbn_system,
+    init_pbn_multihorizon,
+    plan_pbn_discrete_efe,
+    predict_pbn_multihorizon,
+    update_pbn_multihorizon,
+)
+
+# One-call analytically calibrated 3-tier PBN (dpc_cgc + e-prop + Titans/HOPE + W-MCAHN + DP-PAM)
+sys = build_pbn_system(
+    8,
+    action_dim=4,
+    intero_dim=2,
+    enable_precision=True,
+    enable_eligibility_traces=True,
+    enable_product_key=False,         # opt-in Tier-2.5 sparse semantic memory
+    enable_stratified_novelty=False,  # opt-in bottom-vs-top ART vigilance
+    key=jr.PRNGKey(0),
+)
+model, opt_state, hier_state = sys.model, sys.opt_state, sys.hier_state
+for t in range(20):
+    x_t = jr.normal(jr.PRNGKey(t), (8,))
+    u_t = jax.nn.one_hot(t % 4, 4)
+    model, opt_state, hier_state, metrics, _ = sys.step_fn(
+        model, opt_state, hier_state, x_t, control_input=u_t,
+        intero_target=jnp.array([0.5, 0.0]), key=jr.PRNGKey(100 + t),
+    )
+
+# Active Inference EFE planning over MC-dropout imagination rollouts
+plan = plan_pbn_discrete_efe(
+    model, hier_state.tick_state.pbn_state, num_actions=4, horizon=3,
+    x_init=x_t, obs_preference=jnp.ones((8,)), key=jr.PRNGKey(999),
+)
+```
+
+For an end-to-end online $B=1, T=1$ GPU continuous Active Inference benchmark (apples-to-apples counterpart to `examples/graph/carracing_tpch_active_inference.py`), run:
+
+```bash
+python examples/pbn/carracing_pbn_active_inference.py --episodes 100 --eval-every 50
+```
+
+---
+
+## Modularity & Extensibility
+
+Every component is backed by a decorator registry:
+- `@register_merge("name")` (`MERGE_REGISTRY`): `"pass_through"`, `"identity"`, `"subtract"`, `"add"`, `"weighted_add"`, `"gated"`, `"precision_weighted"`, `"concat_proj"`.
+- `@register_memory("name", state_shape=...)` (`MEMORY_REGISTRY`): `"cgc"`, `"dpc_cgc"`, `"gru"`, `"tpch_memory"` (embedded temporal `GraphModel`), `"titans_slot"` (in-slot Titans/HOPE CMS), `"none"`, `"identity"`.
+- `@register_encoder("name")` / `@register_decoder("name")`: `"linear"`, `"mlp"`, `"fc"`, `"conv_res"`, `"conv_simple"`, `"conv_transpose"`, `"conv_upsample"`.
+- `@register_loss("name")` (`LOSS_REGISTRY`): `"mse"`, `"heteroscedastic_mse"`, `"cpc"`, `"mae"`, `"huber"`, `"cosine"`, `"none"`.
+- `@register_encoder_reg("name")` (`ENC_REG_REGISTRY`): `"online_sigreg_ema"`, `"online_sigreg_reservoir"`, `"online_sigreg_hybrid"`, `"sigreg"`, `"l1"`, `"l2"`, `"covariance"`, `"variance"`, `"none"`.
+- `@register_norm("name")` (`NORM_REGISTRY`): `"rms"`, `"layer"`, `"group"`, `"batch"`, `"none"`.

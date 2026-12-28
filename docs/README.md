@@ -7,6 +7,7 @@
 ### Core Guides
 - [Architecture Selection Guide (Recommended Defaults)](architecture_selection_guide.md) — Task-to-architecture decision matrix, the recommended Complementary Learning Systems stack (`Orthogonal DPC tPC-H` + `W-MCAHN`), and an honest guide to what to use vs. skip.
 - [GraphModel Architecture & API](graph_model.md) — `NodeSpec`, `GraphModelConfig`, node kinds, spec builders (`utils/node_specs.py`), runners, grouped optimisers, and checkpointing.
+- [Predictive Brain Networks (PBN)](pbn.md) — Modular hierarchical recurrent autoencoders with local CPC/MSE losses, configurable stop-gradient boundaries, Continuous Gated Cells, and Monte Carlo dropout uncertainty (Gütlin, Auksztulewicz, & Doerig, 2026).
 - [Bidirectional Predictive Coding (bPC)](bidirectional_pc.md) — Top-down and bottom-up pathways, per-path precisions, `release`d modalities, and dual initialisation sweeps (Oliviers et al., ICLR 2026).
 - [Depth Scaling: HEP, RMSNorm & Auxiliary Skip Neurons](depth_scaling.md) — Highway Error Propagation (Mohammadi & Ororbia, 2026), RMS activity normalisation, and synchronised residual skip connections (Qi et al., 2025).
 - [Meta-PCN & Variance Weight Normalisation](meta_pcn.md) — Meta-prediction-error inference (`"meta"`, `"meta_ce"`) and variance-based spectral control (Ha et al., ICLR 2026).
@@ -28,3 +29,4 @@
   - [Explicit Multi-Horizon Prediction, Discrete Action / EFE Control & 3-Tier Memory Calibration](experimental_fusions/action_and_multihorizon.md)
   - [Orthogonal Nonparametric Discrete AIF, Active Reasoning (BMR), DP-PAM Memory & Object Slots](experimental_fusions/discrete_aif_and_dp_pam.md)
   - [v0.4 Fusions: Settling Sparsity, Cognitive Control, Tier-2.5 Product-Key Memory, Hybrid rSLDS & Allocentric Object Identity](experimental_fusions/settling_cognitive_control_and_tier25_fusions.md)
+  - [Agentic & 3-Tier Memory Fusions for Predictive Brain Networks (PBN)](experimental_fusions/pbn_agentic_fusions.md)

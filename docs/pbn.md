@@ -135,14 +135,57 @@ ckpt = model.save_checkpoint(
 loaded = PredictiveBrainNetwork.load_checkpoint(ckpt, optim=optim)
 ```
 
+### 4. Agentic & 3-Tier Memory PBN (`build_pbn_system`, Multi-Horizon, Active Inference EFE)
+
+For full online continual-learning, 1-shot episodic recall, multi-horizon forecasting, and Active Inference control (see [pbn_agentic_fusions.md](experimental_fusions/pbn_agentic_fusions.md) for equations and benchmarks):
+
+```python
+import jax
+import jax.numpy as jnp
+import jax.random as jr
+from pc_nox.models.pbn import (
+    build_pbn_system,
+    init_pbn_multihorizon,
+    plan_pbn_discrete_efe,
+    predict_pbn_multihorizon,
+    update_pbn_multihorizon,
+)
+
+# One-call analytically calibrated 3-tier PBN (dpc_cgc + e-prop + Titans/HOPE + W-MCAHN + DP-PAM)
+sys = build_pbn_system(
+    8,
+    action_dim=4,
+    intero_dim=2,
+    enable_precision=True,
+    enable_eligibility_traces=True,
+    enable_product_key=False,         # opt-in Tier-2.5 sparse semantic memory
+    enable_stratified_novelty=False,  # opt-in bottom-vs-top ART vigilance
+    key=jr.PRNGKey(0),
+)
+model, opt_state, hier_state = sys.model, sys.opt_state, sys.hier_state
+for t in range(20):
+    x_t = jr.normal(jr.PRNGKey(t), (8,))
+    u_t = jax.nn.one_hot(t % 4, 4)
+    model, opt_state, hier_state, metrics, _ = sys.step_fn(
+        model, opt_state, hier_state, x_t, control_input=u_t,
+        intero_target=jnp.array([0.5, 0.0]), key=jr.PRNGKey(100 + t),
+    )
+
+# Active Inference EFE planning over MC-dropout imagination rollouts
+plan = plan_pbn_discrete_efe(
+    model, hier_state.tick_state.pbn_state, num_actions=4, horizon=3,
+    x_init=x_t, obs_preference=jnp.ones((8,)), key=jr.PRNGKey(999),
+)
+```
+
 ---
 
 ## Modularity & Extensibility
 
 Every component is backed by a decorator registry:
 - `@register_merge("name")` (`MERGE_REGISTRY`): `"pass_through"`, `"identity"`, `"subtract"`, `"add"`, `"weighted_add"`, `"gated"`, `"precision_weighted"`, `"concat_proj"`.
-- `@register_memory("name", state_shape=...)` (`MEMORY_REGISTRY`): `"cgc"`, `"gru"`, `"none"`, `"identity"`.
+- `@register_memory("name", state_shape=...)` (`MEMORY_REGISTRY`): `"cgc"`, `"dpc_cgc"`, `"gru"`, `"tpch_memory"` (embedded temporal `GraphModel`), `"titans_slot"` (in-slot Titans/HOPE CMS), `"none"`, `"identity"`.
 - `@register_encoder("name")` / `@register_decoder("name")`: `"linear"`, `"mlp"`, `"fc"`, `"conv_res"`, `"conv_simple"`, `"conv_transpose"`, `"conv_upsample"`.
-- `@register_loss("name")` (`LOSS_REGISTRY`): `"mse"`, `"cpc"`, `"mae"`, `"huber"`, `"cosine"`, `"none"`.
+- `@register_loss("name")` (`LOSS_REGISTRY`): `"mse"`, `"heteroscedastic_mse"`, `"cpc"`, `"mae"`, `"huber"`, `"cosine"`, `"none"`.
 - `@register_encoder_reg("name")` (`ENC_REG_REGISTRY`): `"online_sigreg_ema"`, `"online_sigreg_reservoir"`, `"online_sigreg_hybrid"`, `"sigreg"`, `"l1"`, `"l2"`, `"covariance"`, `"variance"`, `"none"`.
 - `@register_norm("name")` (`NORM_REGISTRY`): `"rms"`, `"layer"`, `"group"`, `"batch"`, `"none"`.

@@ -515,9 +515,6 @@ class ChannelGRUCell(MemoryCellBase):
         n = jnp.tanh(_channel_linear(self.w_n_x, None, u) + _channel_linear(self.w_n_h, self.b_n, r * h_prev))
         h_next = (1.0 - z) * h_prev + z * n
         delta = _channel_linear(self.w_out, self.b_out, h_next)
-        if self.ctrl_out is not None and control_input is not None:
-            efference = self.ctrl_out(jnp.reshape(control_input, (self.action_dim,)))
-            delta = delta + _broadcast_channel(efference, delta.ndim)
         out = (x + delta) if self.residual else delta
         return out, h_next
 

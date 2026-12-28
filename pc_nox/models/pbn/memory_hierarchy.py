@@ -831,6 +831,15 @@ def make_pbn_hierarchy_step(
         )
         t3_warmup = hier_state.tier3_hit_count < jnp.asarray(2, dtype=jnp.int32)
         t3_high_conf = t3_res.confidence >= jnp.asarray(config.tier3_override_similarity, dtype=jnp.float32)
+        t3_trust_ratio = jnp.where(
+            t3_warmup,
+            jnp.asarray(1.0, dtype=jnp.float32),
+            jnp.clip(
+                (hier_state.tier1_on_t3_err_ewma + 1e-6) / (hier_state.tier3_hit_err_ewma + 1e-6),
+                0.0,
+                1.0,
+            ),
+        )
         t3_trusted = (
             t3_warmup
             | (hier_state.tier3_hit_err_ewma <= hier_state.tier1_on_t3_err_ewma * 1.05)
@@ -1112,6 +1121,7 @@ def make_pbn_hierarchy_step(
             "active_tier": active_tier,
             "tier3_hit": t3_hit.astype(jnp.float32),
             "tier3_confidence": t3_res.confidence,
+            "tier3_trust": t3_trust_ratio,
             "tier3_valid_slots": jnp.sum(wm_state.valid.astype(jnp.float32)),
             "tier2_lat_mse": t2_lat_mse,
             "tier25_lat_mse": t25_lat_mse,
@@ -1120,7 +1130,10 @@ def make_pbn_hierarchy_step(
             "dp_allocated": dp_allocated.astype(jnp.float32),
             "pam_replay_loss": pam_replay_loss,
             "y_hat_combined": y_hat_combined,
+            "y_hat_after": jax.lax.stop_gradient(out_curr.decoder_outputs[0]),
         }
+        if next_dp_pam is not None:
+            metrics["dp_active_budget"] = next_dp_pam.dp_budget.current_budget
         return (
             model_next,
             opt_state_next,
@@ -1168,16 +1181,23 @@ def build_pbn_system(
     in_dim_or_shape: Union[int, Tuple[int, ...]],
     *,
     widths: Optional[Sequence[int]] = None,
+    stage_shapes: Optional[Sequence[Union[int, Tuple[int, ...]]]] = None,
     n_levels: int = 3,
     variant: str = "online_local",
+    sigreg_mode: str = "ema",
+    sigreg_weight: float = 0.1,
     memory_kind: str = "dpc_cgc",
     mem_dim: Optional[int] = None,
+    memory_options: Optional[Mapping[str, Any]] = None,
     action_dim: int = 0,
     intero_dim: int = 0,
     enable_precision: bool = False,
+    precision_granularity: str = "auto",
+    conv_decoder_kind: str = "conv_upsample",
     enable_eligibility_traces: bool = True,
     highway_alpha: Optional[float] = None,
     max_horizon: float = 32.0,
+    dropout_rate: float = 0.05,
     learning_rate: float = 3e-3,
     param_optim: Optional[optax.GradientTransformation] = None,
     enable_titans_hope: bool = True,
@@ -1203,16 +1223,23 @@ def build_pbn_system(
     cfg = make_agentic_pbn_config(
         in_dim_or_shape,
         widths=widths,
+        stage_shapes=stage_shapes,
         n_levels=n_levels,
         variant=variant,
+        sigreg_mode=sigreg_mode,
+        sigreg_weight=sigreg_weight,
         memory_kind=memory_kind,
         mem_dim=mem_dim,
+        memory_options=memory_options,
         action_dim=action_dim,
         intero_dim=intero_dim,
         enable_precision=enable_precision,
+        precision_granularity=precision_granularity,
+        conv_decoder_kind=conv_decoder_kind,
         enable_eligibility_traces=enable_eligibility_traces,
         highway_alpha=highway_alpha,
         max_horizon=max_horizon,
+        dropout_rate=dropout_rate,
         config_kwargs=config_kwargs,
     )
     model = PredictiveBrainNetwork(cfg, key=k_model)

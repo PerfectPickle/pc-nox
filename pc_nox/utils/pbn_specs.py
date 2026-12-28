@@ -601,7 +601,8 @@ def make_agentic_pbn_config(
     intero_dim: int = 0,
     intero_precision: Optional[float] = None,
     enable_precision: bool = False,
-    precision_granularity: str = "unit",
+    precision_granularity: str = "auto",
+    conv_decoder_kind: str = "conv_upsample",
     enable_eligibility_traces: bool = True,
     highway_alpha: Optional[float] = None,
     max_horizon: float = 32.0,
@@ -677,7 +678,7 @@ def make_agentic_pbn_config(
         is_conv_in = len(s_in) == 3
         if is_conv_in:
             enc_kind = "conv_res"
-            dec_kind = "conv_transpose"
+            dec_kind = str(conv_decoder_kind)
             enc_opts: Dict[str, Any] = {"num_blocks": 1}
             dec_opts: Dict[str, Any] = {}
         else:
@@ -711,6 +712,11 @@ def make_agentic_pbn_config(
         else float(1.0 if intero_precision is None else intero_precision)
     )
 
+    eff_prec_gran = (
+        ("channel" if is_spatial else "unit")
+        if str(precision_granularity) == "auto"
+        else str(precision_granularity)
+    )
     eff_highway_alpha = (
         (0.1 if len(specs) >= 4 else 0.0) if highway_alpha is None else float(highway_alpha)
     )
@@ -720,7 +726,7 @@ def make_agentic_pbn_config(
         intero_dim=int(intero_dim),
         intero_precision=float(res_intero_prec),
         enable_precision=bool(enable_precision),
-        precision_granularity=str(precision_granularity),
+        precision_granularity=eff_prec_gran,
         highway_alpha=eff_highway_alpha,
         enable_eligibility_traces=bool(enable_eligibility_traces),
     )

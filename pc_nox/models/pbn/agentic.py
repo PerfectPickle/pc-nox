@@ -393,36 +393,26 @@ def rollout_pbn_imagination(
 
     use_hier = (hier_state is not None) and (hier_config is not None) and (latent_levels is not None)
     levels = tuple(int(i) for i in latent_levels) if latent_levels is not None else ()
+    z_init = hier_state.prev_z if use_hier else jnp.zeros((0,), dtype=x0.dtype)
 
     def single_particle(p_key: PRNGKeyArray):
         step_keys = jr.split(p_key, h_int)
 
         def scan_body(carry, inp):
-            st, x_in = carry
+            st, x_in, z_prev = carry
             k_step, u_step = inp
             mem_priors = None
             if use_hier:
-                # Query Tier-2 / Tier-3 on current latent state if available
-                z_approx = jnp.concatenate(
-                    [
-                        jnp.mean(st.priors[i], axis=tuple(range(1, st.priors[i].ndim)))
-                        if st.priors[i].ndim > 1
-                        else jnp.reshape(st.priors[i], (-1,))
-                        for i in levels
-                    ],
-                    axis=0,
-                )
-                if z_approx.shape[0] == hier_state.prev_z.shape[0]:
-                    h_approx = pack_pbn_memory_state(st, levels, hier_config)
-                    mkey = build_pbn_memory_key(z_approx, u_step, model, hier_config, h_vec=h_approx)
-                    t3 = query_whitened_sequence_memory(hier_state.wmcahn, mkey, hier_config.wmcahn_config)
-                    t2 = query_titans_hope_memory(hier_state.titans, mkey, hier_config.titans_config)
-                    blend_max = float(hier_config.memory_blend or 0.4)
-                    use_t3 = jnp.asarray(hier_config.enable_wmcahn) & t3.hit
-                    use_t2 = (~use_t3) & jnp.asarray(hier_config.enable_titans_hope) & t2.ready
-                    z_rec = jnp.where(use_t3, t3.value, t2.value)
-                    b_val = jnp.where(use_t3, blend_max, jnp.where(use_t2, 0.5 * blend_max, 0.0))
-                    mem_priors = unpack_pbn_context(z_rec, model, levels, b_val, hier_config)
+                h_approx = pack_pbn_memory_state(st, levels, hier_config)
+                mkey = build_pbn_memory_key(z_prev, u_step, model, hier_config, h_vec=h_approx)
+                t3 = query_whitened_sequence_memory(hier_state.wmcahn, mkey, hier_config.wmcahn_config)
+                t2 = query_titans_hope_memory(hier_state.titans, mkey, hier_config.titans_config)
+                blend_max = float(hier_config.memory_blend or 0.4)
+                use_t3 = jnp.asarray(hier_config.enable_wmcahn) & t3.hit
+                use_t2 = (~use_t3) & jnp.asarray(hier_config.enable_titans_hope) & t2.ready
+                z_rec = jnp.where(use_t3, t3.value, t2.value)
+                b_val = jnp.where(use_t3, blend_max, jnp.where(use_t2, 0.5 * blend_max, 0.0))
+                mem_priors = unpack_pbn_context(z_rec, model, levels, b_val, hier_config)
 
             st_next, out = model.step(
                 x_in,
@@ -443,7 +433,8 @@ def rollout_pbn_imagination(
                 if out.intero_pred is not None
                 else jnp.zeros((0,), dtype=obs_pred.dtype)
             )
-            return (st_next, obs_pred), (obs_pred, alea_var, top_post, intero_p)
+            z_next = pack_pbn_context(out, model, levels, hier_config) if use_hier else z_prev
+            return (st_next, obs_pred, z_next), (obs_pred, alea_var, top_post, intero_p)
 
         u_scan = ctrl_arr if ctrl_arr is not None else jnp.zeros((h_int, 0), dtype=x0.dtype)
         if ctrl_arr is None:
@@ -451,9 +442,9 @@ def rollout_pbn_imagination(
             def scan_body_no_ctrl(carry, k_step):
                 return scan_body(carry, (k_step, None))
 
-            (st_end, _), traj = jax.lax.scan(scan_body_no_ctrl, (state_init, x0), step_keys)
+            (st_end, _, _), traj = jax.lax.scan(scan_body_no_ctrl, (state_init, x0, z_init), step_keys)
         else:
-            (st_end, _), traj = jax.lax.scan(scan_body, (state_init, x0), (step_keys, u_scan))
+            (st_end, _, _), traj = jax.lax.scan(scan_body, (state_init, x0, z_init), (step_keys, u_scan))
         return st_end, traj
 
     p_keys = jr.split(key, k_int)
@@ -608,6 +599,7 @@ class PbnDiscretePlanResult(NamedTuple):
     best_sequence: Array           # (H,) int32 lowest-EFE action sequence
     best_efe: PbnEFEBreakdown      # EFE breakdown of the best sequence
     cem_state: Optional[DiscreteCEMState] = None
+    action_efe: Optional[Array] = None  # (A,) per-first-action expected EFE
 
 
 def plan_pbn_discrete_efe(
@@ -620,6 +612,7 @@ def plan_pbn_discrete_efe(
     n_particles: int = 6,
     mc_dropout: bool = True,
     action_repeat: int = 1,
+    extra_control: Optional[Array] = None,
     beta: float = 4.0,
     max_exact_policies: int = 64,
     n_cem_samples: int = 32,
@@ -651,7 +644,9 @@ def plan_pbn_discrete_efe(
     ar = max(1, int(action_repeat))
 
     def eval_sequences(action_seqs: Array, eval_key: PRNGKeyArray) -> PbnEFEBreakdown:
-        ctrl_seqs = sequences_to_control(action_seqs, n_act, action_repeat=ar)
+        ctrl_seqs = sequences_to_control(
+            action_seqs, n_act, action_repeat=ar, extra_control=extra_control
+        )
         n_pol = ctrl_seqs.shape[0]
         p_keys = jr.split(eval_key, n_pol)
 
@@ -733,6 +728,12 @@ def plan_pbn_discrete_efe(
     q_a0 = jnp.matmul(q_pi, first_oh, precision=_HI)
     q_a0 = q_a0 / jnp.maximum(jnp.sum(q_a0), 1e-8)
 
+    # Per-first-action EFE (weighted mean across sequences starting with action a, fallback to mean EFE)
+    mean_efe = jnp.mean(efes.total_efe)
+    act_counts = jnp.sum(first_oh, axis=0)
+    act_sums = jnp.matmul(efes.total_efe, first_oh, precision=_HI)
+    action_efe = jnp.where(act_counts > 0.0, act_sums / jnp.maximum(act_counts, 1.0), mean_efe)
+
     best_idx = jnp.argmin(efes.total_efe)
     best_seq = seqs[best_idx]
     best_efe = jax.tree_util.tree_map(lambda a: a[best_idx], efes)
@@ -747,6 +748,7 @@ def plan_pbn_discrete_efe(
         best_sequence=best_seq,
         best_efe=best_efe,
         cem_state=next_cem,
+        action_efe=action_efe,
     )
 
 
@@ -774,7 +776,7 @@ def plan_pbn_continuous_efe(
     n_elites: int = 8,
     n_iters: int = 3,
     init_mean: Optional[Array] = None,
-    init_std: float = 0.5,
+    init_std: Any = 0.5,
     obs_preference: Optional[Array] = None,
     obs_pref_precision: float = 1.0,
     intero_preference: Optional[Array] = None,
@@ -799,9 +801,9 @@ def plan_pbn_continuous_efe(
     mean = (
         jnp.zeros((h_int, act_dim), dtype=jnp.float32)
         if init_mean is None
-        else jnp.asarray(init_mean, dtype=jnp.float32)
+        else jnp.broadcast_to(jnp.asarray(init_mean, dtype=jnp.float32), (h_int, act_dim))
     )
-    std = jnp.full((h_int, act_dim), float(init_std), dtype=jnp.float32)
+    std = jnp.broadcast_to(jnp.asarray(init_std, dtype=jnp.float32), (h_int, act_dim))
 
     def eval_batch(c_seqs: Array, eval_key: PRNGKeyArray) -> PbnEFEBreakdown:
         p_keys = jr.split(eval_key, c_seqs.shape[0])

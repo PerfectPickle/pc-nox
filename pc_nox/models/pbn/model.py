@@ -498,6 +498,25 @@ class PredictiveBrainNetwork(eqx.Module, ModelBase):
                 )
                 return outs.decoder_outputs, outs.encoder_outputs
 
+        if not mc_dropout:
+            dec_0, enc_0 = one_sample(sample_keys[0])
+            mean_preds = dec_0
+            var_preds = tuple(jnp.zeros_like(a) for a in dec_0)
+            mean_encs = enc_0
+            var_encs = tuple(jnp.zeros_like(a) for a in enc_0)
+            samples = (
+                tuple(jnp.broadcast_to(a[None, ...], (int(n_samples), *a.shape)) for a in dec_0)
+                if return_samples
+                else None
+            )
+            return McDropoutPrediction(
+                mean_predictions=mean_preds,
+                var_predictions=var_preds,
+                mean_encoder_outputs=mean_encs,
+                var_encoder_outputs=var_encs,
+                samples=samples,
+            )
+
         dec_samples, enc_samples = jax.vmap(one_sample)(sample_keys)
 
         mean_preds = tuple(jnp.mean(s, axis=0) for s in dec_samples)

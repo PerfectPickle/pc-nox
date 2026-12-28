@@ -1,0 +1,1062 @@
+r"""pbn/agentic.py
+
+Multi-Horizon Continual Forecasting, Action-Conditioned MC-Dropout Imagination,
+Active Inference Expected Free Energy (EFE), and Continual Bayesian Control
+for `PredictiveBrainNetwork` (PBN).
+
+Composes directly with PBN's Online SIGReg isotropic latents, `dpc_cgc`
+action-modulated memory, learned `PrecisionHead` heteroscedastic variance,
+interoceptive readout, Gal & Ghahramani MC dropout, and `pc_nox`'s 3-tier
+memory hierarchy (`PbnMemoryHierarchyState`):
+
+1. **Zero-Leakage Multi-Horizon Continual Forecasting (`PbnMultiHorizonState`):**
+   Pure-JAX ring buffer + conjugate Normal–Gamma Bayesian Random-Feature heads
+   (`BayesianLinearHeadState` + `log_dt_embedding`) operating on PBN's isotropic
+   SIGReg latents. Delivers calibrated multi-horizon forecasts + exact aleatoric/
+   epistemic uncertainty with exact online RLS updates and zero forgetting.
+2. **Action-Conditioned MC-Dropout Imagination (`rollout_pbn_imagination`):**
+   Parallel $K$-particle open-loop rollouts (`jax.vmap`) feeding PBN's own
+   sensory predictions and candidate action sequences forward (with optional
+   Tier-2/Tier-3 memory assist), capturing both MC-dropout epistemic variance
+   and learned heteroscedastic aleatoric precision.
+3. **Expected Free Energy (`compute_pbn_efe`) & Active Inference Planners:**
+   Exact decomposition:
+   $$G(\pi) = \sum_{h=0}^{H-1} \gamma^h \Big[
+     w_{\text{risk}} \operatorname{Risk}_h(\pi)
+     + w_{\text{amb}} \operatorname{Ambiguity}_h(\pi)
+     - w_{\text{mc}} \operatorname{IG}_{\text{MC}, h}(\pi)
+     - w_{\text{param}} \operatorname{IG}_{\text{param}, h}(\pi)
+   \Big] + G_{\text{term}}(z_H)$$
+   powering both `plan_pbn_discrete_efe` (exact enumeration + warm-started
+   `DiscreteCEMState`) and `plan_pbn_continuous_efe` (bounded pure-JAX CEM).
+4. **Zero-Rollout Online Bayesian Action Controller (`PbnBayesianActionController`):**
+   Action-conditioned multi-horizon conjugate Bayesian head bank directly on
+   PBN's isotropic latents for ultra-fast $\mathcal{O}(A \cdot |\mathcal{H}|)$
+   Active Inference control that resists catastrophic forgetting and seeks
+   epistemic novelty (escaping the Dark Room).
+"""
+
+from __future__ import annotations
+
+import math
+from dataclasses import dataclass
+from typing import Any, Callable, Dict, Mapping, NamedTuple, Optional, Sequence, Tuple
+
+import equinox as eqx
+import jax
+import jax.numpy as jnp
+import jax.random as jr
+from jaxtyping import Array, PRNGKeyArray
+
+from pc_nox.memory.titans_hope import query_titans_hope_memory
+from pc_nox.memory.whitened_sequence import query_whitened_sequence_memory
+from pc_nox.models.graph.bayesian_heads import (
+    BayesianHeadConfig,
+    BayesianLinearHeadState,
+    BayesianPrediction,
+    init_bayesian_linear_head,
+    predict_bayesian_linear_head,
+    update_bayesian_linear_head,
+)
+from pc_nox.models.graph.multihorizon import (
+    auto_bayesian_head_config,
+    auto_rf_dim,
+    log_dt_embed_dim,
+    log_dt_embedding,
+    log_spaced_horizons,
+)
+from pc_nox.models.graph.policy import (
+    DiscreteCEMState,
+    enumerate_discrete_sequences,
+    init_discrete_cem_state,
+    sequences_to_control,
+    shift_discrete_cem_state,
+)
+
+from .memory_hierarchy import (
+    PbnMemoryHierarchyConfig,
+    PbnMemoryHierarchyState,
+    build_pbn_memory_key,
+    default_pbn_latent_levels,
+    pack_pbn_context,
+    pbn_context_dim,
+    unpack_pbn_context,
+)
+from .model import PredictiveBrainNetwork
+from .state import PbnState, PbnStepOutputs
+
+_HI = jax.lax.Precision.HIGHEST
+_TWO_PI_E = 2.0 * math.pi * math.e
+
+
+# --------------------------------------------------------------------------- #
+# 1. Zero-Leakage Multi-Horizon Continual Forecasting
+# --------------------------------------------------------------------------- #
+
+class PbnHorizonBuffer(eqx.Module):
+    """Pure-JAX fixed-capacity circular buffer of PBN latent vectors, actions, and episode IDs."""
+
+    latents: Array      # (cap, z_dim)
+    controls: Array     # (cap, max(action_dim, 1))
+    episode_ids: Array  # (cap,) int32
+    write_idx: Array    # () int32
+    count: Array        # () int32
+    capacity: int = eqx.field(static=True)
+    max_horizon: int = eqx.field(static=True)
+    action_dim: int = eqx.field(static=True)
+
+
+class PbnMultiHorizonState(eqx.Module):
+    """Continual Bayesian Random-Feature multi-horizon forecaster for PBN."""
+
+    buffer: PbnHorizonBuffer
+    rf_weight: Array                        # (rf_dim, in_dim) frozen random projection
+    rf_bias: Array                          # (rf_dim,) frozen random phase/bias
+    bayes_heads: Tuple[BayesianLinearHeadState, ...]
+    horizons: Tuple[int, ...] = eqx.field(static=True)
+    latent_levels: Tuple[int, ...] = eqx.field(static=True)
+    target_shape: Tuple[int, ...] = eqx.field(static=True)
+    max_horizon: int = eqx.field(static=True)
+    action_dim: int = eqx.field(static=True)
+    n_freqs: int = eqx.field(static=True)
+    rf_dim: int = eqx.field(static=True)
+    head_config: BayesianHeadConfig = eqx.field(static=True)
+    hier_config: PbnMemoryHierarchyConfig = eqx.field(static=True)
+
+
+class PbnHorizonForecast(NamedTuple):
+    """Calibrated prediction returned for a single horizon $h$."""
+
+    mean: Array                # (*target_shape)
+    aleatoric_var: Array       # (*target_shape)
+    epistemic_var: Array       # (*target_shape)
+    total_var: Array           # (*target_shape)
+    param_ig: Array            # () scalar Bayesian parameter info gain
+    expected_ambiguity: Array  # () scalar Gaussian expected ambiguity
+
+
+def init_pbn_multihorizon(
+    model: PredictiveBrainNetwork,
+    *,
+    horizons: Optional[Sequence[int]] = None,
+    max_horizon: int = 16,
+    n_horizons: int = 4,
+    target_shape: Optional[Tuple[int, ...]] = None,
+    latent_levels: Optional[Sequence[int]] = None,
+    rf_dim: Optional[int] = None,
+    n_freqs: int = 4,
+    forgetting: float = 1.0,
+    head_config: Optional[BayesianHeadConfig] = None,
+    hier_config: PbnMemoryHierarchyConfig = PbnMemoryHierarchyConfig(),
+    key: PRNGKeyArray = jr.PRNGKey(0),
+    dtype=jnp.float32,
+) -> PbnMultiHorizonState:
+    """Initialise a continual Bayesian multi-horizon forecaster on PBN latents.
+
+    Analytically derives `horizons` (`log_spaced_horizons`), `rf_dim` (`auto_rf_dim`),
+    and conjugate covariance mode (`auto_bayesian_head_config`) when omitted.
+    """
+    hs = (
+        tuple(int(h) for h in log_spaced_horizons(int(max_horizon), int(n_horizons)))
+        if horizons is None
+        else tuple(sorted({int(h) for h in horizons}))
+    )
+    if not hs or hs[0] < 1:
+        raise ValueError(f"horizons must be positive ints, got {hs}")
+    h_max = max(int(max_horizon), hs[-1])
+    levels = default_pbn_latent_levels(model) if latent_levels is None else tuple(int(i) for i in latent_levels)
+    z_dim = pbn_context_dim(model, levels, hier_config)
+    act_dim = int(model.config.action_dim)
+    t_shape = model.config.input_shape if target_shape is None else (
+        (target_shape,) if isinstance(target_shape, int) else tuple(int(d) for d in target_shape)
+    )
+    out_dim = int(math.prod(t_shape))
+
+    in_dim = z_dim + log_dt_embed_dim(n_freqs) + act_dim
+    eff_rf = auto_rf_dim(in_dim) if rf_dim is None else int(rf_dim)
+    if head_config is None:
+        base_hcfg = auto_bayesian_head_config(eff_rf)
+        eff_hcfg = BayesianHeadConfig(
+            cov_mode=base_hcfg.cov_mode,
+            rank=base_hcfg.rank,
+            prior_precision=base_hcfg.prior_precision,
+            bias_prior_precision=base_hcfg.bias_prior_precision,
+            alpha0=base_hcfg.alpha0,
+            beta0=base_hcfg.beta0,
+            forgetting=float(forgetting),
+            use_bias=base_hcfg.use_bias,
+        )
+    else:
+        eff_hcfg = head_config
+
+    kw, kb = jr.split(key)
+    w_rf = jr.normal(kw, (eff_rf, in_dim), dtype=dtype) / math.sqrt(max(in_dim, 1))
+    b_rf = jr.uniform(kb, (eff_rf,), minval=-0.5, maxval=0.5, dtype=dtype)
+
+    heads = []
+    resolved_cfg = eff_hcfg
+    for _ in hs:
+        b_state, resolved_cfg = init_bayesian_linear_head(eff_rf, out_dim, eff_hcfg, dtype=dtype)
+        heads.append(b_state)
+
+    cap = h_max + 1
+    buf = PbnHorizonBuffer(
+        latents=jnp.zeros((cap, z_dim), dtype=dtype),
+        controls=jnp.zeros((cap, max(act_dim, 1)), dtype=dtype),
+        episode_ids=jnp.full((cap,), -1, dtype=jnp.int32),
+        write_idx=jnp.asarray(0, dtype=jnp.int32),
+        count=jnp.asarray(0, dtype=jnp.int32),
+        capacity=cap,
+        max_horizon=h_max,
+        action_dim=act_dim,
+    )
+    return PbnMultiHorizonState(
+        buffer=buf,
+        rf_weight=w_rf,
+        rf_bias=b_rf,
+        bayes_heads=tuple(heads),
+        horizons=hs,
+        latent_levels=levels,
+        target_shape=t_shape,
+        max_horizon=h_max,
+        action_dim=act_dim,
+        n_freqs=int(n_freqs),
+        rf_dim=eff_rf,
+        head_config=resolved_cfg,
+        hier_config=hier_config,
+    )
+
+
+def _pbn_mh_feature(
+    mh: PbnMultiHorizonState,
+    z_vec: Array,
+    dt: int,
+    action_summary: Optional[Array] = None,
+) -> Array:
+    emb = log_dt_embedding(jnp.asarray(dt, dtype=z_vec.dtype), mh.max_horizon, mh.n_freqs, dtype=z_vec.dtype)
+    if mh.action_dim > 0:
+        u = (
+            jnp.zeros((mh.action_dim,), dtype=z_vec.dtype)
+            if action_summary is None
+            else jnp.reshape(jnp.asarray(action_summary, dtype=z_vec.dtype), (mh.action_dim,))
+        )
+        x = jnp.concatenate([z_vec, emb, u], axis=0)
+    else:
+        x = jnp.concatenate([z_vec, emb], axis=0)
+    return jnp.tanh(jnp.matmul(mh.rf_weight, x, precision=_HI) + mh.rf_bias)
+
+
+def predict_pbn_multihorizon(
+    mh: PbnMultiHorizonState,
+    z_curr: Array,
+    *,
+    action_summaries: Optional[Mapping[int, Array]] = None,
+) -> Dict[int, PbnHorizonForecast]:
+    """Predict calibrated multi-horizon forecasts for every horizon $h \\in \\mathcal{H}$."""
+    out: Dict[int, PbnHorizonForecast] = {}
+    for idx, h in enumerate(mh.horizons):
+        u_h = None if action_summaries is None else action_summaries.get(h, None)
+        phi = _pbn_mh_feature(mh, z_curr, h, u_h)
+        bp = predict_bayesian_linear_head(mh.bayes_heads[idx], phi, mh.head_config)
+        out[h] = PbnHorizonForecast(
+            mean=jnp.reshape(bp.mean, mh.target_shape),
+            aleatoric_var=jnp.reshape(bp.aleatoric_var, mh.target_shape),
+            epistemic_var=jnp.reshape(bp.epistemic_var, mh.target_shape),
+            total_var=jnp.reshape(bp.total_var, mh.target_shape),
+            param_ig=bp.param_ig,
+            expected_ambiguity=bp.expected_ambiguity,
+        )
+    return out
+
+
+def update_pbn_multihorizon(
+    mh: PbnMultiHorizonState,
+    z_curr: Array,
+    target_curr: Array,
+    *,
+    control_input: Optional[Array] = None,
+    episode_id: Array = jnp.asarray(0, dtype=jnp.int32),
+) -> PbnMultiHorizonState:
+    """Zero-leakage online delayed update: updates each horizon $h$ head on its
+    buffered lag-$h$ anchor (only if from the same `episode_id`), then pushes `z_curr`."""
+    buf = mh.buffer
+    cap = buf.capacity
+    ep = jnp.asarray(episode_id, dtype=jnp.int32)
+    y_flat = jnp.reshape(jnp.asarray(target_curr, dtype=z_curr.dtype), (-1,))
+
+    new_heads = []
+    for idx, h in enumerate(mh.horizons):
+        # Anchor stored h steps ago sits at (write_idx - h) % cap
+        anc_slot = (buf.write_idx - h) % cap
+        has_enough = buf.count >= h
+        same_ep = buf.episode_ids[anc_slot] == ep
+        valid = has_enough & same_ep
+        z_anc = buf.latents[anc_slot]
+
+        u_avg = None
+        if mh.action_dim > 0:
+            # Average control occupancy over [t-h, ..., t-1]
+            offsets = (buf.write_idx - h + jnp.arange(h)) % cap
+            u_seq = buf.controls[offsets, : mh.action_dim]
+            u_avg = jnp.mean(u_seq, axis=0)
+
+        phi = _pbn_mh_feature(mh, z_anc, h, u_avg)
+        upd = update_bayesian_linear_head(mh.bayes_heads[idx], phi, y_flat, mh.head_config)
+        gated = jax.tree_util.tree_map(lambda u, c: jnp.where(valid, u, c), upd, mh.bayes_heads[idx])
+        new_heads.append(gated)
+
+    # Push current latent & control into circular buffer
+    w_idx = buf.write_idx
+    ctrl_pad = jnp.zeros((max(mh.action_dim, 1),), dtype=z_curr.dtype)
+    if mh.action_dim > 0 and control_input is not None:
+        ctrl_pad = jnp.reshape(jnp.asarray(control_input, dtype=z_curr.dtype), (mh.action_dim,))
+    buf_next = PbnHorizonBuffer(
+        latents=buf.latents.at[w_idx].set(jax.lax.stop_gradient(z_curr)),
+        controls=buf.controls.at[w_idx].set(jax.lax.stop_gradient(ctrl_pad)),
+        episode_ids=buf.episode_ids.at[w_idx].set(ep),
+        write_idx=(w_idx + jnp.asarray(1, dtype=jnp.int32)) % cap,
+        count=jnp.minimum(buf.count + jnp.asarray(1, dtype=jnp.int32), jnp.asarray(cap, dtype=jnp.int32)),
+        capacity=cap,
+        max_horizon=buf.max_horizon,
+        action_dim=buf.action_dim,
+    )
+    return eqx.tree_at(lambda m: (m.buffer, m.bayes_heads), mh, (buf_next, tuple(new_heads)))
+
+
+# --------------------------------------------------------------------------- #
+# 2. Action-Conditioned MC-Dropout Imagination Rollouts
+# --------------------------------------------------------------------------- #
+
+class PbnImaginationRollout(NamedTuple):
+    """Multi-particle open-loop imagination trajectory for one candidate policy."""
+
+    obs_particles: Array           # (K, H, *in_shape) predicted sensory trajectories
+    obs_mean: Array                # (H, *in_shape) mean predicted observations
+    obs_mc_var: Array              # (H, *in_shape) MC-dropout epistemic variance
+    aleatoric_var: Array           # (H, *in_shape) mean aleatoric variance exp(-log_prec)
+    top_latent_particles: Array    # (K, H, *top_out_shape) top-level posterior trajectories
+    top_latent_mean: Array         # (H, *top_out_shape)
+    intero_particles: Optional[Array] = None  # (K, H, intero_dim) if intero_dim > 0
+    intero_mean: Optional[Array] = None       # (H, intero_dim)
+    intero_mc_var: Optional[Array] = None     # (H, intero_dim)
+    terminal_states: Optional[PbnState] = None  # batched (K, ...) terminal PbnState
+
+
+def rollout_pbn_imagination(
+    model: PredictiveBrainNetwork,
+    state_init: PbnState,
+    *,
+    horizon: int,
+    control_seq: Optional[Array] = None,
+    x_init: Optional[Array] = None,
+    n_particles: int = 8,
+    mc_dropout: bool = True,
+    aleatoric_var_floor: float = 0.05,
+    hier_state: Optional[PbnMemoryHierarchyState] = None,
+    hier_config: Optional[PbnMemoryHierarchyConfig] = None,
+    latent_levels: Optional[Sequence[int]] = None,
+    key: PRNGKeyArray = jr.PRNGKey(0),
+) -> PbnImaginationRollout:
+    """Open-loop multi-particle MC-dropout imagination rollout from `state_init`.
+
+    Args:
+        model: `PredictiveBrainNetwork`.
+        state_init: Starting unbatched `PbnState` (after observing current $x_t$).
+        horizon: Number of imagined steps $H \\ge 1$.
+        control_seq: Optional `(H, action_dim)` candidate control sequence.
+        x_init: Initial sensory input fed at imagination step 0. Defaults to
+            `state_init.priors[0]` (the model's 1-step-ahead prediction from $x_t$).
+        n_particles: Number of MC-dropout particles $K \\ge 1$.
+        mc_dropout: If True, keep dropout stochastic during rollout to quantify
+            epistemic uncertainty (Gal & Ghahramani, 2016).
+        aleatoric_var_floor: Fallback sensory aleatoric variance when
+            `enable_precision=False`.
+        hier_state / hier_config / latent_levels: Optional 3-tier memory hierarchy
+            whose Tier-2/Tier-3 recalls inject soft `memory_priors` during rollout.
+        key: JAX PRNGKey.
+    """
+    h_int = int(horizon)
+    if h_int < 1:
+        raise ValueError(f"horizon must be >= 1, got {horizon}")
+    k_int = max(1, int(n_particles))
+    x0 = state_init.priors[0] if x_init is None else jnp.asarray(x_init, dtype=state_init.priors[0].dtype)
+
+    if control_seq is None:
+        ctrl_arr = (
+            jnp.zeros((h_int, model.config.action_dim), dtype=x0.dtype)
+            if model.config.action_dim > 0
+            else None
+        )
+    else:
+        ctrl_arr = jnp.asarray(control_seq, dtype=x0.dtype)
+
+    use_hier = (hier_state is not None) and (hier_config is not None) and (latent_levels is not None)
+    levels = tuple(int(i) for i in latent_levels) if latent_levels is not None else ()
+
+    def single_particle(p_key: PRNGKeyArray):
+        step_keys = jr.split(p_key, h_int)
+
+        def scan_body(carry, inp):
+            st, x_in = carry
+            k_step, u_step = inp
+            mem_priors = None
+            if use_hier:
+                # Query Tier-2 / Tier-3 on current latent state if available
+                z_approx = jnp.concatenate(
+                    [
+                        jnp.mean(st.priors[i], axis=tuple(range(1, st.priors[i].ndim)))
+                        if st.priors[i].ndim > 1
+                        else jnp.reshape(st.priors[i], (-1,))
+                        for i in levels
+                    ],
+                    axis=0,
+                )
+                if z_approx.shape[0] == hier_state.prev_z.shape[0]:
+                    mkey = build_pbn_memory_key(z_approx, u_step, model, hier_config)
+                    t3 = query_whitened_sequence_memory(hier_state.wmcahn, mkey, hier_config.wmcahn_config)
+                    t2 = query_titans_hope_memory(hier_state.titans, mkey, hier_config.titans_config)
+                    blend_max = float(hier_config.memory_blend or 0.4)
+                    use_t3 = jnp.asarray(hier_config.enable_wmcahn) & t3.hit
+                    use_t2 = (~use_t3) & jnp.asarray(hier_config.enable_titans_hope) & t2.ready
+                    z_rec = jnp.where(use_t3, t3.value, t2.value)
+                    b_val = jnp.where(use_t3, blend_max, jnp.where(use_t2, 0.5 * blend_max, 0.0))
+                    mem_priors = unpack_pbn_context(z_rec, model, levels, b_val, hier_config)
+
+            st_next, out = model.step(
+                x_in,
+                st,
+                control_input=u_step,
+                memory_priors=mem_priors,
+                key=k_step,
+                inference=not mc_dropout,
+            )
+            obs_pred = out.decoder_outputs[0]
+            if model.config.enable_precision:
+                alea_var = jnp.exp(-out.log_precisions[0])
+            else:
+                alea_var = jnp.full_like(obs_pred, float(aleatoric_var_floor))
+            top_post = out.posteriors[-1]
+            intero_p = (
+                out.intero_pred
+                if out.intero_pred is not None
+                else jnp.zeros((0,), dtype=obs_pred.dtype)
+            )
+            return (st_next, obs_pred), (obs_pred, alea_var, top_post, intero_p)
+
+        u_scan = ctrl_arr if ctrl_arr is not None else jnp.zeros((h_int, 0), dtype=x0.dtype)
+        if ctrl_arr is None:
+            # Pass None as control_input inside scan_body
+            def scan_body_no_ctrl(carry, k_step):
+                return scan_body(carry, (k_step, None))
+
+            (st_end, _), traj = jax.lax.scan(scan_body_no_ctrl, (state_init, x0), step_keys)
+        else:
+            (st_end, _), traj = jax.lax.scan(scan_body, (state_init, x0), (step_keys, u_scan))
+        return st_end, traj
+
+    p_keys = jr.split(key, k_int)
+    term_states, (obs_p, alea_p, top_p, intero_p) = jax.vmap(single_particle)(p_keys)
+
+    obs_mean = jnp.mean(obs_p, axis=0)
+    obs_mc_var = jnp.var(obs_p, axis=0) if (mc_dropout and k_int > 1) else jnp.zeros_like(obs_mean)
+    alea_mean = jnp.mean(alea_p, axis=0)
+    top_mean = jnp.mean(top_p, axis=0)
+
+    has_intero = model.config.intero_dim > 0
+    intero_particles = intero_p if has_intero else None
+    intero_mean = jnp.mean(intero_p, axis=0) if has_intero else None
+    intero_mc_var = (
+        (jnp.var(intero_p, axis=0) if (mc_dropout and k_int > 1) else jnp.zeros_like(intero_mean))
+        if has_intero
+        else None
+    )
+    return PbnImaginationRollout(
+        obs_particles=obs_p,
+        obs_mean=obs_mean,
+        obs_mc_var=obs_mc_var,
+        aleatoric_var=alea_mean,
+        top_latent_particles=top_p,
+        top_latent_mean=top_mean,
+        intero_particles=intero_particles,
+        intero_mean=intero_mean,
+        intero_mc_var=intero_mc_var,
+        terminal_states=term_states,
+    )
+
+
+# --------------------------------------------------------------------------- #
+# 3. Expected Free Energy (EFE) & Discrete / Continuous Planners
+# --------------------------------------------------------------------------- #
+
+@dataclass(frozen=True)
+class PbnEFEWeights:
+    """Weights and discounting for Active Inference EFE decomposition."""
+
+    risk: float = 1.0
+    ambiguity: float = 0.25
+    mc_epistemic_ig: float = 1.0
+    param_ig: float = 1.0
+    discount: float = 0.95
+    aleatoric_eps: float = 1e-4
+
+
+class PbnEFEBreakdown(NamedTuple):
+    """Interpretable Active Inference Expected Free Energy decomposition."""
+
+    total_efe: Array         # () scalar G(pi) (lower is better)
+    risk: Array              # () pragmatic divergence from preferences
+    ambiguity: Array         # () expected sensory entropy / ambiguity
+    mc_epistemic_ig: Array   # () BALD MC-dropout epistemic info gain (>= 0)
+    param_ig: Array          # () conjugate Bayesian parameter info gain (>= 0)
+    terminal_cost: Array     # () optional terminal bootstrap critic cost
+
+
+def compute_pbn_efe(
+    rollout: PbnImaginationRollout,
+    *,
+    obs_preference: Optional[Array] = None,
+    obs_pref_precision: float = 1.0,
+    intero_preference: Optional[Array] = None,
+    intero_pref_precision: float = 1.0,
+    bayesian_reward_head: Optional[Tuple[BayesianLinearHeadState, BayesianHeadConfig]] = None,
+    risk_fn: Optional[Callable[[PbnImaginationRollout], Array]] = None,
+    terminal_value_fn: Optional[Callable[[PbnImaginationRollout], Array]] = None,
+    weights: PbnEFEWeights = PbnEFEWeights(),
+) -> PbnEFEBreakdown:
+    r"""Compute decomposed Active Inference Expected Free Energy $G(\pi)$ from a
+    `PbnImaginationRollout` (lower $G$ = better policy).
+
+    Decomposes into:
+      * **Pragmatic Risk**: quadratic preference mismatch on sensory predictions
+        (`obs_preference`), homeostatic interoceptive predictions
+        (`intero_preference`), negative expected utility from an optional
+        `bayesian_reward_head`, and/or custom `risk_fn(rollout) -> (H,)`.
+      * **Expected Ambiguity**: $\frac{1}{2}\sum_i \log(2\pi e \hat{\sigma}_{\text{alea}, i}^2)$.
+      * **MC-Dropout Epistemic IG (BALD)**:
+        $\frac{1}{2}\sum_i \log\!\left(1 + \frac{\operatorname{Var}_{\text{MC}}[\hat{x}_i]}{\hat{\sigma}_{\text{alea}, i}^2 + \epsilon}\right)$.
+      * **Bayesian Parameter IG**: closed-form $\frac{d}{2}\log(1 + \phi^\top V \phi)$
+        when `bayesian_reward_head` is supplied.
+    """
+    h_int = int(rollout.obs_mean.shape[0])
+    dtype = rollout.obs_mean.dtype
+    gammas = jnp.asarray([float(weights.discount) ** h for h in range(h_int)], dtype=dtype)
+    feat_axes = tuple(range(1, rollout.obs_mean.ndim))
+
+    # 1. Pragmatic Risk (per step shape (H,))
+    risk_steps = jnp.zeros((h_int,), dtype=dtype)
+    if obs_preference is not None:
+        pref = jnp.asarray(obs_preference, dtype=dtype)
+        sq = (rollout.obs_mean - pref[None, ...]) ** 2 + rollout.obs_mc_var
+        risk_steps = risk_steps + 0.5 * float(obs_pref_precision) * jnp.mean(sq, axis=feat_axes)
+    if intero_preference is not None and rollout.intero_mean is not None:
+        ipref = jnp.asarray(intero_preference, dtype=dtype)
+        isq = (rollout.intero_mean - ipref[None, ...]) ** 2 + rollout.intero_mc_var
+        risk_steps = risk_steps + 0.5 * float(intero_pref_precision) * jnp.mean(isq, axis=-1)
+    if risk_fn is not None:
+        risk_steps = risk_steps + jnp.asarray(risk_fn(rollout), dtype=dtype)
+
+    # 2. Expected Ambiguity (normalised per sensory dimension so scale matches risk)
+    alea_safe = jnp.maximum(rollout.aleatoric_var, jnp.asarray(weights.aleatoric_eps, dtype=dtype))
+    amb_steps = 0.5 * jnp.mean(jnp.log(_TWO_PI_E * alea_safe), axis=feat_axes)
+
+    # 3. MC-Dropout Epistemic Information Gain (BALD)
+    mc_ig_steps = 0.5 * jnp.mean(jnp.log1p(rollout.obs_mc_var / alea_safe), axis=feat_axes)
+
+    # 4. Optional Bayesian Reward / Utility Head (Risk -= utility, Param IG += head.param_ig)
+    param_ig_steps = jnp.zeros((h_int,), dtype=dtype)
+    if bayesian_reward_head is not None:
+        b_state, b_cfg = bayesian_reward_head
+        flat_lat = jnp.reshape(rollout.top_latent_mean, (h_int, -1))
+        preds = jax.vmap(lambda z: predict_bayesian_linear_head(b_state, z, b_cfg))(flat_lat)
+        risk_steps = risk_steps - jnp.mean(preds.mean, axis=-1)
+        param_ig_steps = param_ig_steps + preds.param_ig
+
+    risk_tot = jnp.sum(gammas * risk_steps)
+    amb_tot = jnp.sum(gammas * amb_steps)
+    mc_ig_tot = jnp.sum(gammas * mc_ig_steps)
+    param_ig_tot = jnp.sum(gammas * param_ig_steps)
+
+    term_cost = (
+        jnp.asarray(0.0, dtype=dtype)
+        if terminal_value_fn is None
+        else (float(weights.discount) ** h_int) * jnp.asarray(terminal_value_fn(rollout), dtype=dtype)
+    )
+    total = (
+        float(weights.risk) * risk_tot
+        + float(weights.ambiguity) * amb_tot
+        - float(weights.mc_epistemic_ig) * mc_ig_tot
+        - float(weights.param_ig) * param_ig_tot
+        + term_cost
+    )
+    return PbnEFEBreakdown(
+        total_efe=total,
+        risk=risk_tot,
+        ambiguity=amb_tot,
+        mc_epistemic_ig=mc_ig_tot,
+        param_ig=param_ig_tot,
+        terminal_cost=term_cost,
+    )
+
+
+class PbnDiscretePlanResult(NamedTuple):
+    """Output of `plan_pbn_discrete_efe`."""
+
+    action: Array                  # () int32 chosen first action
+    action_probs: Array            # (A,) marginal Active Inference posterior q(a_0)
+    best_sequence: Array           # (H,) int32 lowest-EFE action sequence
+    best_efe: PbnEFEBreakdown      # EFE breakdown of the best sequence
+    cem_state: Optional[DiscreteCEMState] = None
+
+
+def plan_pbn_discrete_efe(
+    model: PredictiveBrainNetwork,
+    state_init: PbnState,
+    *,
+    num_actions: int,
+    horizon: int = 3,
+    x_init: Optional[Array] = None,
+    n_particles: int = 6,
+    mc_dropout: bool = True,
+    action_repeat: int = 1,
+    beta: float = 4.0,
+    max_exact_policies: int = 64,
+    n_cem_samples: int = 32,
+    n_cem_elites: int = 8,
+    n_cem_iters: int = 2,
+    cem_state: Optional[DiscreteCEMState] = None,
+    deterministic: bool = True,
+    habit_logits: Optional[Array] = None,
+    obs_preference: Optional[Array] = None,
+    obs_pref_precision: float = 1.0,
+    intero_preference: Optional[Array] = None,
+    intero_pref_precision: float = 1.0,
+    bayesian_reward_head: Optional[Tuple[BayesianLinearHeadState, BayesianHeadConfig]] = None,
+    risk_fn: Optional[Callable[[PbnImaginationRollout], Array]] = None,
+    terminal_value_fn: Optional[Callable[[PbnImaginationRollout], Array]] = None,
+    weights: PbnEFEWeights = PbnEFEWeights(),
+    hier_state: Optional[PbnMemoryHierarchyState] = None,
+    hier_config: Optional[PbnMemoryHierarchyConfig] = None,
+    latent_levels: Optional[Sequence[int]] = None,
+    key: PRNGKeyArray = jr.PRNGKey(0),
+) -> PbnDiscretePlanResult:
+    """Discrete-action Active Inference EFE planner over PBN imagination rollouts.
+
+    Uses exact policy enumeration when $A^H \\le$ `max_exact_policies`, and
+    warm-started Categorical CEM (`DiscreteCEMState`) for larger horizons/actions.
+    """
+    n_act = int(num_actions)
+    h_int = int(horizon)
+    ar = max(1, int(action_repeat))
+
+    def eval_sequences(action_seqs: Array, eval_key: PRNGKeyArray) -> PbnEFEBreakdown:
+        ctrl_seqs = sequences_to_control(action_seqs, n_act, action_repeat=ar)
+        n_pol = ctrl_seqs.shape[0]
+        p_keys = jr.split(eval_key, n_pol)
+
+        def eval_one(c_seq, k_pol):
+            ro = rollout_pbn_imagination(
+                model,
+                state_init,
+                horizon=h_int * ar,
+                control_seq=c_seq,
+                x_init=x_init,
+                n_particles=n_particles,
+                mc_dropout=mc_dropout,
+                hier_state=hier_state,
+                hier_config=hier_config,
+                latent_levels=latent_levels,
+                key=k_pol,
+            )
+            return compute_pbn_efe(
+                ro,
+                obs_preference=obs_preference,
+                obs_pref_precision=obs_pref_precision,
+                intero_preference=intero_preference,
+                intero_pref_precision=intero_pref_precision,
+                bayesian_reward_head=bayesian_reward_head,
+                risk_fn=risk_fn,
+                terminal_value_fn=terminal_value_fn,
+                weights=weights,
+            )
+
+        return jax.vmap(eval_one)(ctrl_seqs, p_keys)
+
+    use_exact = (n_act ** h_int) <= int(max_exact_policies)
+    k_plan, k_act = jr.split(key)
+
+    if use_exact:
+        seqs = enumerate_discrete_sequences(n_act, h_int)
+        efes = eval_sequences(seqs, k_plan)
+        next_cem = cem_state
+    else:
+        st_cem = (
+            shift_discrete_cem_state(cem_state)
+            if cem_state is not None
+            else init_discrete_cem_state(n_act, h_int)
+        )
+        probs = st_cem.proposal_probs  # (H, A)
+        iter_keys = jr.split(k_plan, max(1, int(n_cem_iters)))
+        seqs = jnp.zeros((int(n_cem_samples), h_int), dtype=jnp.int32)
+        efes = None
+        for i in range(max(1, int(n_cem_iters))):
+            ks, ke = jr.split(iter_keys[i])
+            logits = jnp.log(jnp.maximum(probs, 1e-6))  # (H, A)
+            step_keys = jr.split(ks, h_int)
+            sampled = jax.vmap(
+                lambda k_h, l_h: jr.categorical(k_h, l_h, shape=(int(n_cem_samples),))
+            )(step_keys, logits).T  # (N, H)
+            # Inject warm-started previous best sequence into slot 0
+            seqs = jnp.where(st_cem.initialized, sampled.at[0].set(st_cem.prev_best_seq), sampled)
+            efes = eval_sequences(seqs, ke)
+            elite_idx = jnp.argsort(efes.total_efe)[: min(int(n_cem_elites), int(n_cem_samples))]
+            elites = seqs[elite_idx]  # (E, H)
+            elite_oh = jax.nn.one_hot(elites, n_act, dtype=jnp.float32)  # (E, H, A)
+            probs = 0.5 * probs + 0.5 * jnp.mean(elite_oh, axis=0)
+            probs = jnp.clip(probs, 0.02, 1.0)
+            probs = probs / jnp.sum(probs, axis=-1, keepdims=True)
+        best_i = jnp.argmin(efes.total_efe)
+        next_cem = DiscreteCEMState(
+            proposal_probs=probs,
+            prev_best_seq=seqs[best_i],
+            initialized=jnp.asarray(True),
+        )
+
+    # Exact Active Inference marginal posterior q(a_0) over first action
+    log_q_pi = -float(beta) * efes.total_efe
+    if habit_logits is not None:
+        hl = jnp.asarray(habit_logits, dtype=log_q_pi.dtype)
+        log_q_pi = log_q_pi + hl[seqs[:, 0]]
+    q_pi = jax.nn.softmax(log_q_pi)
+    first_oh = jax.nn.one_hot(seqs[:, 0], n_act, dtype=q_pi.dtype)
+    q_a0 = jnp.matmul(q_pi, first_oh, precision=_HI)
+    q_a0 = q_a0 / jnp.maximum(jnp.sum(q_a0), 1e-8)
+
+    best_idx = jnp.argmin(efes.total_efe)
+    best_seq = seqs[best_idx]
+    best_efe = jax.tree_util.tree_map(lambda a: a[best_idx], efes)
+    chosen = (
+        jnp.argmax(q_a0).astype(jnp.int32)
+        if deterministic
+        else jr.categorical(k_act, jnp.log(jnp.maximum(q_a0, 1e-8))).astype(jnp.int32)
+    )
+    return PbnDiscretePlanResult(
+        action=chosen,
+        action_probs=q_a0,
+        best_sequence=best_seq,
+        best_efe=best_efe,
+        cem_state=next_cem,
+    )
+
+
+class PbnContinuousPlanResult(NamedTuple):
+    """Output of `plan_pbn_continuous_efe`."""
+
+    action: Array              # (action_dim,) chosen first continuous action
+    plan_mean: Array           # (H, action_dim) converged CEM mean plan
+    plan_std: Array            # (H, action_dim) converged CEM std
+    best_sequence: Array       # (H, action_dim) lowest-EFE continuous sequence
+    best_efe: PbnEFEBreakdown
+
+
+def plan_pbn_continuous_efe(
+    model: PredictiveBrainNetwork,
+    state_init: PbnState,
+    *,
+    horizon: int = 4,
+    x_init: Optional[Array] = None,
+    action_low: float = -1.0,
+    action_high: float = 1.0,
+    n_particles: int = 6,
+    mc_dropout: bool = True,
+    n_samples: int = 32,
+    n_elites: int = 8,
+    n_iters: int = 3,
+    init_mean: Optional[Array] = None,
+    init_std: float = 0.5,
+    obs_preference: Optional[Array] = None,
+    obs_pref_precision: float = 1.0,
+    intero_preference: Optional[Array] = None,
+    intero_pref_precision: float = 1.0,
+    bayesian_reward_head: Optional[Tuple[BayesianLinearHeadState, BayesianHeadConfig]] = None,
+    risk_fn: Optional[Callable[[PbnImaginationRollout], Array]] = None,
+    terminal_value_fn: Optional[Callable[[PbnImaginationRollout], Array]] = None,
+    weights: PbnEFEWeights = PbnEFEWeights(),
+    hier_state: Optional[PbnMemoryHierarchyState] = None,
+    hier_config: Optional[PbnMemoryHierarchyConfig] = None,
+    latent_levels: Optional[Sequence[int]] = None,
+    key: PRNGKeyArray = jr.PRNGKey(0),
+) -> PbnContinuousPlanResult:
+    """Bounded pure-JAX Cross-Entropy Method (CEM) planner for continuous control."""
+    act_dim = int(model.config.action_dim)
+    if act_dim <= 0:
+        raise ValueError("plan_pbn_continuous_efe requires model.config.action_dim > 0")
+    h_int = int(horizon)
+    low = jnp.asarray(action_low, dtype=jnp.float32)
+    high = jnp.asarray(action_high, dtype=jnp.float32)
+
+    mean = (
+        jnp.zeros((h_int, act_dim), dtype=jnp.float32)
+        if init_mean is None
+        else jnp.asarray(init_mean, dtype=jnp.float32)
+    )
+    std = jnp.full((h_int, act_dim), float(init_std), dtype=jnp.float32)
+
+    def eval_batch(c_seqs: Array, eval_key: PRNGKeyArray) -> PbnEFEBreakdown:
+        p_keys = jr.split(eval_key, c_seqs.shape[0])
+
+        def eval_one(c_seq, k_pol):
+            ro = rollout_pbn_imagination(
+                model,
+                state_init,
+                horizon=h_int,
+                control_seq=c_seq,
+                x_init=x_init,
+                n_particles=n_particles,
+                mc_dropout=mc_dropout,
+                hier_state=hier_state,
+                hier_config=hier_config,
+                latent_levels=latent_levels,
+                key=k_pol,
+            )
+            return compute_pbn_efe(
+                ro,
+                obs_preference=obs_preference,
+                obs_pref_precision=obs_pref_precision,
+                intero_preference=intero_preference,
+                intero_pref_precision=intero_pref_precision,
+                bayesian_reward_head=bayesian_reward_head,
+                risk_fn=risk_fn,
+                terminal_value_fn=terminal_value_fn,
+                weights=weights,
+            )
+
+        return jax.vmap(eval_one)(c_seqs, p_keys)
+
+    iter_keys = jr.split(key, max(1, int(n_iters)))
+    best_seq = mean
+    best_efe = None
+    for i in range(max(1, int(n_iters))):
+        ks, ke = jr.split(iter_keys[i])
+        eps = jr.normal(ks, (int(n_samples), h_int, act_dim), dtype=jnp.float32)
+        cand = jnp.clip(mean[None, :, :] + std[None, :, :] * eps, low, high)
+        cand = cand.at[0].set(jnp.clip(mean, low, high))
+        efes = eval_batch(cand, ke)
+        elite_idx = jnp.argsort(efes.total_efe)[: min(int(n_elites), int(n_samples))]
+        elites = cand[elite_idx]
+        mean = 0.3 * mean + 0.7 * jnp.mean(elites, axis=0)
+        std = jnp.maximum(0.3 * std + 0.7 * jnp.std(elites, axis=0), 0.05)
+        best_i = elite_idx[0]
+        best_seq = cand[best_i]
+        best_efe = jax.tree_util.tree_map(lambda a: a[best_i], efes)
+
+    return PbnContinuousPlanResult(
+        action=best_seq[0],
+        plan_mean=mean,
+        plan_std=std,
+        best_sequence=best_seq,
+        best_efe=best_efe,
+    )
+
+
+# --------------------------------------------------------------------------- #
+# 4. Zero-Rollout Continual Bayesian Action Controller (Dark-Room Escaping!)
+# --------------------------------------------------------------------------- #
+
+class PbnBayesianActionController(eqx.Module):
+    r"""Direct zero-rollout continual Active Inference controller on PBN latents.
+
+    Maintains an `(A, len(horizons))` bank of conjugate Normal–Gamma
+    `BayesianLinearHeadState`s predicting discounted future outcomes (scalar
+    utility or multi-dimensional homeostatic/interoceptive targets) directly
+    from PBN's Online-SIGReg isotropic latents $z_t$.
+
+    Selects actions by minimising Expected Free Energy in $\mathcal{O}(A \cdot |\mathcal{H}|)$:
+      $$G(a \mid z_t) = \sum_{h \in \mathcal{H}} \gamma^h \Big[
+        \operatorname{Risk}_h(z_t, a) - w_{\text{ig}} \operatorname{IG}_{\text{param}, h}(z_t, a)
+      \Big]$$
+    Because `BayesianLinearHeadState` tracks exact closed-form posterior
+    covariance $V_{a, h}$, unfamiliar `(state, action)` regions automatically
+    receive high $\operatorname{IG}_{\text{param}} = \frac{d}{2}\log(1 + \phi^\top V \phi)$,
+    driving principled exploration without catastrophic forgetting!
+    """
+
+    heads: Tuple[Tuple[BayesianLinearHeadState, ...], ...]  # [a][h_idx]
+    rf_weight: Optional[Array]                              # (rf_dim, z_dim) or None
+    rf_bias: Optional[Array]                                # (rf_dim,) or None
+    buffer_z: Array                                         # (cap, z_dim)
+    buffer_act: Array                                       # (cap,) int32
+    buffer_ep: Array                                        # (cap,) int32
+    write_idx: Array                                        # () int32
+    count: Array                                            # () int32
+    num_actions: int = eqx.field(static=True)
+    horizons: Tuple[int, ...] = eqx.field(static=True)
+    outcome_dim: int = eqx.field(static=True)
+    capacity: int = eqx.field(static=True)
+    head_config: BayesianHeadConfig = eqx.field(static=True)
+
+
+def init_pbn_bayesian_controller(
+    latent_dim: int,
+    num_actions: int,
+    *,
+    horizons: Sequence[int] = (1, 2, 4),
+    outcome_dim: int = 1,
+    use_random_features: bool = True,
+    rf_dim: Optional[int] = None,
+    forgetting: float = 1.0,
+    head_config: Optional[BayesianHeadConfig] = None,
+    key: PRNGKeyArray = jr.PRNGKey(0),
+    dtype=jnp.float32,
+) -> PbnBayesianActionController:
+    """Initialise a zero-rollout `PbnBayesianActionController`."""
+    hs = tuple(sorted({int(h) for h in horizons}))
+    if not hs or hs[0] < 1:
+        raise ValueError(f"horizons must be positive ints, got {horizons}")
+    n_act = int(num_actions)
+    z_dim = int(latent_dim)
+    if use_random_features:
+        f_dim = auto_rf_dim(z_dim) if rf_dim is None else int(rf_dim)
+        kw, kb = jr.split(key)
+        w_rf = jr.normal(kw, (f_dim, z_dim), dtype=dtype) / math.sqrt(max(z_dim, 1))
+        b_rf = jr.uniform(kb, (f_dim,), minval=-0.5, maxval=0.5, dtype=dtype)
+    else:
+        f_dim = z_dim
+        w_rf = None
+        b_rf = None
+
+    if head_config is None:
+        base_cfg = auto_bayesian_head_config(f_dim)
+        eff_cfg = BayesianHeadConfig(
+            cov_mode=base_cfg.cov_mode,
+            rank=base_cfg.rank,
+            prior_precision=base_cfg.prior_precision,
+            bias_prior_precision=base_cfg.bias_prior_precision,
+            alpha0=base_cfg.alpha0,
+            beta0=base_cfg.beta0,
+            forgetting=float(forgetting),
+            use_bias=base_cfg.use_bias,
+        )
+    else:
+        eff_cfg = head_config
+
+    resolved_cfg = eff_cfg
+    bank = []
+    for _ in range(n_act):
+        row = []
+        for _ in hs:
+            st, resolved_cfg = init_bayesian_linear_head(f_dim, int(outcome_dim), eff_cfg, dtype=dtype)
+            row.append(st)
+        bank.append(tuple(row))
+
+    cap = hs[-1] + 1
+    return PbnBayesianActionController(
+        heads=tuple(bank),
+        rf_weight=w_rf,
+        rf_bias=b_rf,
+        buffer_z=jnp.zeros((cap, z_dim), dtype=dtype),
+        buffer_act=jnp.zeros((cap,), dtype=jnp.int32),
+        buffer_ep=jnp.full((cap,), -1, dtype=jnp.int32),
+        write_idx=jnp.asarray(0, dtype=jnp.int32),
+        count=jnp.asarray(0, dtype=jnp.int32),
+        num_actions=n_act,
+        horizons=hs,
+        outcome_dim=int(outcome_dim),
+        capacity=cap,
+        head_config=resolved_cfg,
+    )
+
+
+def _ctrl_feat(ctrl: PbnBayesianActionController, z: Array) -> Array:
+    z1 = jnp.reshape(z, (-1,))
+    if ctrl.rf_weight is None:
+        return z1
+    return jnp.tanh(jnp.matmul(ctrl.rf_weight, z1, precision=_HI) + ctrl.rf_bias)
+
+
+def select_pbn_bayesian_action(
+    ctrl: PbnBayesianActionController,
+    z_curr: Array,
+    *,
+    preference: Optional[Array] = None,
+    epistemic_weight: float = 1.0,
+    discount: float = 0.95,
+    beta: float = 4.0,
+    deterministic: bool = True,
+    key: Optional[PRNGKeyArray] = None,
+) -> Tuple[Array, Array, Array, Array]:
+    """Select an action via direct multi-horizon Active Inference EFE.
+
+    When `preference=None`, treats predicted `outcome` as scalar utility to
+    maximise (Risk = `-mean`). When `preference` is supplied, minimises
+    squared preference mismatch `0.5 * mean((mean - pref)^2 + epistemic_var)`.
+
+    Returns:
+        `(action, action_probs, efe_per_action, param_ig_per_action)`.
+    """
+    phi = _ctrl_feat(ctrl, z_curr)
+    efes = []
+    igs = []
+    for a in range(ctrl.num_actions):
+        g_a = jnp.asarray(0.0, dtype=phi.dtype)
+        ig_a = jnp.asarray(0.0, dtype=phi.dtype)
+        for h_idx, h in enumerate(ctrl.horizons):
+            w_h = float(discount) ** h
+            bp = predict_bayesian_linear_head(ctrl.heads[a][h_idx], phi, ctrl.head_config)
+            if preference is None:
+                risk_h = -jnp.mean(bp.mean)
+            else:
+                pref = jnp.reshape(jnp.asarray(preference, dtype=phi.dtype), (-1,))
+                risk_h = 0.5 * jnp.mean((bp.mean - pref) ** 2 + bp.epistemic_var)
+            g_a = g_a + w_h * (risk_h - float(epistemic_weight) * bp.param_ig)
+            ig_a = ig_a + w_h * bp.param_ig
+        efes.append(g_a)
+        igs.append(ig_a)
+    efe_arr = jnp.stack(efes)
+    ig_arr = jnp.stack(igs)
+    probs = jax.nn.softmax(-float(beta) * efe_arr)
+    if deterministic or key is None:
+        act = jnp.argmax(probs).astype(jnp.int32)
+    else:
+        act = jr.categorical(key, jnp.log(jnp.maximum(probs, 1e-8))).astype(jnp.int32)
+    return act, probs, efe_arr, ig_arr
+
+
+def update_pbn_bayesian_controller(
+    ctrl: PbnBayesianActionController,
+    z_curr: Array,
+    action_taken: Array,
+    outcome_curr: Array,
+    *,
+    episode_id: Array = jnp.asarray(0, dtype=jnp.int32),
+) -> PbnBayesianActionController:
+    """Zero-leakage online delayed conjugate RLS update on `(z_{t-h}, a_{t-h}) -> outcome_t`."""
+    cap = ctrl.capacity
+    ep = jnp.asarray(episode_id, dtype=jnp.int32)
+    y = jnp.reshape(jnp.asarray(outcome_curr, dtype=z_curr.dtype), (ctrl.outcome_dim,))
+    act_i = jnp.asarray(action_taken, dtype=jnp.int32)
+
+    new_bank = []
+    for a in range(ctrl.num_actions):
+        new_row = []
+        for h_idx, h in enumerate(ctrl.horizons):
+            anc_slot = (ctrl.write_idx - h) % cap
+            valid = (ctrl.count >= h) & (ctrl.buffer_ep[anc_slot] == ep) & (ctrl.buffer_act[anc_slot] == a)
+            phi_anc = _ctrl_feat(ctrl, ctrl.buffer_z[anc_slot])
+            upd = update_bayesian_linear_head(ctrl.heads[a][h_idx], phi_anc, y, ctrl.head_config)
+            gated = jax.tree_util.tree_map(lambda u, c: jnp.where(valid, u, c), upd, ctrl.heads[a][h_idx])
+            new_row.append(gated)
+        new_bank.append(tuple(new_row))
+
+    w_idx = ctrl.write_idx
+    return eqx.tree_at(
+        lambda c: (c.heads, c.buffer_z, c.buffer_act, c.buffer_ep, c.write_idx, c.count),
+        ctrl,
+        (
+            tuple(new_bank),
+            ctrl.buffer_z.at[w_idx].set(jax.lax.stop_gradient(jnp.reshape(z_curr, (-1,)))),
+            ctrl.buffer_act.at[w_idx].set(act_i),
+            ctrl.buffer_ep.at[w_idx].set(ep),
+            (w_idx + jnp.asarray(1, dtype=jnp.int32)) % cap,
+            jnp.minimum(ctrl.count + jnp.asarray(1, dtype=jnp.int32), jnp.asarray(cap, dtype=jnp.int32)),
+        ),
+    )

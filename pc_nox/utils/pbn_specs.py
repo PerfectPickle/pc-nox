@@ -22,8 +22,19 @@ Design philosophy:
 """
 
 from dataclasses import replace
+import math
 from typing import Any, Callable, Dict, Iterable, List, Mapping, Optional, Sequence, Tuple, Union
 
+from pc_nox.models.pbn.calibration import (
+    auto_mem_dim,
+    auto_mod_rank,
+    auto_pbn_intero_precision,
+    auto_pbn_level_widths,
+    auto_pbn_obs_precision,
+    auto_sigreg_eta,
+    auto_sigreg_slices,
+    auto_sigreg_tail_radius,
+)
 from pc_nox.models.pbn.config import PbnConfig, PbnLevelSpec
 
 Shape = Union[int, Tuple[int, ...]]
@@ -295,6 +306,8 @@ def make_mlp_pbn_config(
     sigreg_options: Optional[Mapping[str, Any]] = None,
     hidden_dims: Optional[Sequence[int]] = None,
     mem_dim: int = 32,
+    memory_kind: str = "cgc",
+    memory_options: Optional[Mapping[str, Any]] = None,
     encoder_kind: str = "mlp",
     decoder_kind: str = "mlp",
     sensory_loss: str = "mse",
@@ -326,6 +339,7 @@ def make_mlp_pbn_config(
             enc_opts = {"hidden_dims": h_tuple} if h_tuple else {}
             dec_opts = {"hidden_dims": tuple(reversed(h_tuple))} if h_tuple else {}
 
+        mem_opts = {"mem_dim": int(mem_dim), **dict(memory_options or {})}
         specs.append(
             PbnLevelSpec(
                 name=f"{prefix}_{i}",
@@ -335,7 +349,7 @@ def make_mlp_pbn_config(
                 decoder_kind=decoder_kind,
                 encoder_options=enc_opts,
                 decoder_options=dec_opts,
-                memory_options={"mem_dim": int(mem_dim)},
+                memory_options=mem_opts,
             )
         )
     return apply_pbn_variant(
@@ -346,6 +360,7 @@ def make_mlp_pbn_config(
         sigreg_options=sigreg_options,
         sensory_loss=sensory_loss,
         latent_loss=latent_loss,
+        memory_kind=memory_kind,
         config_kwargs=config_kwargs,
     )
 
@@ -390,6 +405,8 @@ def make_conv_pbn_config(
     sigreg_options: Optional[Mapping[str, Any]] = None,
     blocks_per_stage: Optional[Sequence[int]] = None,
     mem_dim: int = 32,
+    memory_kind: str = "cgc",
+    memory_options: Optional[Mapping[str, Any]] = None,
     conv_encoder_kind: str = "conv_res",
     conv_decoder_kind: str = "conv_transpose",
     fc_encoder_kind: str = "mlp",
@@ -433,6 +450,7 @@ def make_conv_pbn_config(
             if dec_kind in ("mlp", "fc"):
                 dec_opts["hidden_dims"] = (h_dim,)
 
+        mem_opts = {"mem_dim": int(mem_dim), **dict(memory_options or {})}
         specs.append(
             PbnLevelSpec(
                 name=f"{prefix}_{i}",
@@ -442,7 +460,7 @@ def make_conv_pbn_config(
                 decoder_kind=dec_kind,
                 encoder_options=enc_opts,
                 decoder_options=dec_opts,
-                memory_options={"mem_dim": int(mem_dim)},
+                memory_options=mem_opts,
             )
         )
     return apply_pbn_variant(
@@ -453,6 +471,7 @@ def make_conv_pbn_config(
         sigreg_options=sigreg_options,
         sensory_loss=sensory_loss,
         latent_loss=latent_loss,
+        memory_kind=memory_kind,
         config_kwargs=config_kwargs,
     )
 
@@ -562,5 +581,152 @@ def make_vision_pbn_config(
         sigreg_options=sigreg_options,
         blocks_per_stage=blocks,
         mem_dim=mem_dim,
+        config_kwargs=merged_kwargs,
+    )
+
+
+def make_agentic_pbn_config(
+    in_dim_or_shape: Shape,
+    *,
+    widths: Optional[Sequence[int]] = None,
+    stage_shapes: Optional[Sequence[Shape]] = None,
+    n_levels: int = 3,
+    variant: str = "online_local",
+    sigreg_mode: str = "ema",
+    sigreg_weight: float = 0.1,
+    memory_kind: str = "dpc_cgc",
+    mem_dim: Optional[int] = None,
+    memory_options: Optional[Mapping[str, Any]] = None,
+    action_dim: int = 0,
+    intero_dim: int = 0,
+    intero_precision: Optional[float] = None,
+    enable_precision: bool = False,
+    precision_granularity: str = "unit",
+    enable_eligibility_traces: bool = True,
+    highway_alpha: float = 0.0,
+    max_horizon: float = 32.0,
+    dropout_rate: float = 0.05,
+    prefix: str = "level",
+    config_kwargs: Optional[Mapping[str, Any]] = None,
+) -> PbnConfig:
+    """Build an analytically calibrated online & agentic ``PredictiveBrainNetwork`` config.
+
+    Supports both dense vector inputs (``int`` or ``(D,)``) and 3-D visual
+    inputs (``(C, H, W)``). Automatically derives:
+      * Hierarchical width ladder (``auto_pbn_level_widths``) when omitted,
+      * Per-level memory dimension (``auto_mem_dim``), DPC rank (``auto_mod_rank``),
+        and log-spaced multi-timescale gate horizon (``max_horizon``),
+      * Online SIGReg directional slices, EMA decay, and simultaneous Gaussian
+        tail radius (``auto_sigreg_slices``, ``auto_sigreg_eta``, ``auto_sigreg_tail_radius``),
+      * Interoceptive readout stiffness balance (``auto_pbn_intero_precision``).
+    """
+    is_spatial = isinstance(in_dim_or_shape, tuple) and len(in_dim_or_shape) == 3
+    if is_spatial:
+        c, h, w = (int(in_dim_or_shape[0]), int(in_dim_or_shape[1]), int(in_dim_or_shape[2]))
+        in_shape: Tuple[int, ...] = (c, h, w)
+        if stage_shapes is None:
+            # Auto compact spatial pyramid ending in a dense bottleneck
+            h1, w1 = max(1, h // 2), max(1, w // 2)
+            h2, w2 = max(1, h1 // 2), max(1, w1 // 2)
+            c1 = max(8, min(32, c * 4))
+            c2 = max(12, min(48, c1 * 2))
+            auto_stages: List[Shape] = [(c1, h1, w1), (c2, h2, w2), (max(16, c2),)]
+            stages = tuple(auto_stages[: max(1, int(n_levels))])
+        else:
+            stages = tuple(stage_shapes)
+        norm_shapes: List[Tuple[int, ...]] = [in_shape] + [
+            (s,) if isinstance(s, int) else tuple(s) for s in stages
+        ]
+    else:
+        d_in = int(in_dim_or_shape[0]) if isinstance(in_dim_or_shape, tuple) else int(in_dim_or_shape)
+        in_shape = (d_in,)
+        if widths is None:
+            w_ladder = auto_pbn_level_widths(d_in, n_levels=n_levels)
+        else:
+            w_ladder = tuple(int(x) for x in widths)
+            if len(w_ladder) < 2:
+                raise ValueError(f"widths must have >= 2 entries, got {w_ladder}")
+        norm_shapes = [(w,) for w in w_ladder]
+
+    specs: List[PbnLevelSpec] = []
+    eta_auto = auto_sigreg_eta(max_horizon)
+    for i in range(len(norm_shapes) - 1):
+        s_in = norm_shapes[i]
+        s_out = norm_shapes[i + 1]
+        out_ch = int(s_out[0])
+        lvl_mem_dim = auto_mem_dim(out_ch) if mem_dim is None else int(mem_dim)
+
+        lvl_mem_opts: Dict[str, Any] = {"mem_dim": lvl_mem_dim}
+        if memory_kind == "dpc_cgc":
+            lvl_mem_opts["max_horizon"] = float(max_horizon)
+            lvl_mem_opts["mod_rank"] = auto_mod_rank(lvl_mem_dim)
+        elif memory_kind == "cgc":
+            lvl_mem_opts["log_spaced_init"] = True
+            lvl_mem_opts["max_horizon"] = float(max_horizon)
+        elif memory_kind == "tpch_memory":
+            lvl_mem_opts["max_horizon"] = float(max_horizon)
+        lvl_mem_opts.update(dict(memory_options or {}))
+
+        n_slices = auto_sigreg_slices(out_ch)
+        sr_opts = {
+            "num_slices": n_slices,
+            "eta": eta_auto,
+            "tail_radius": auto_sigreg_tail_radius(n_slices),
+        }
+
+        is_conv_in = len(s_in) == 3
+        if is_conv_in:
+            enc_kind = "conv_res"
+            dec_kind = "conv_transpose"
+            enc_opts: Dict[str, Any] = {"num_blocks": 1}
+            dec_opts: Dict[str, Any] = {}
+        else:
+            enc_kind = "mlp"
+            dec_kind = "mlp"
+            h_dim = max(s_in[0], s_out[0])
+            enc_opts = {"hidden_dims": (h_dim,)}
+            dec_opts = {"hidden_dims": (h_dim,)}
+
+        specs.append(
+            PbnLevelSpec(
+                name=f"{prefix}_{i}",
+                in_shape=s_in,
+                out_shape=s_out,
+                encoder_kind=enc_kind,
+                decoder_kind=dec_kind,
+                encoder_options=enc_opts,
+                decoder_options=dec_opts,
+                memory_options=lvl_mem_opts,
+                encoder_reg_options=sr_opts,
+            )
+        )
+
+    obs_dim = int(math.prod(in_shape))
+    lvl0_lat = int(math.prod(norm_shapes[1]))
+    top_lat = int(math.prod(norm_shapes[-1]))
+    obs_prec = auto_pbn_obs_precision(obs_dim, lvl0_lat)
+    res_intero_prec = (
+        auto_pbn_intero_precision(intero_dim, obs_dim, obs_prec, top_lat)
+        if (intero_dim > 0 and intero_precision is None)
+        else float(1.0 if intero_precision is None else intero_precision)
+    )
+
+    merged_kwargs: Dict[str, Any] = dict(
+        dropout_rate=float(dropout_rate),
+        action_dim=int(action_dim),
+        intero_dim=int(intero_dim),
+        intero_precision=float(res_intero_prec),
+        enable_precision=bool(enable_precision),
+        precision_granularity=str(precision_granularity),
+        highway_alpha=float(highway_alpha),
+        enable_eligibility_traces=bool(enable_eligibility_traces),
+    )
+    merged_kwargs.update(dict(config_kwargs or {}))
+    return apply_pbn_variant(
+        specs,
+        variant=variant,
+        sigreg_mode=sigreg_mode,
+        sigreg_weight=sigreg_weight,
+        memory_kind=memory_kind,
         config_kwargs=merged_kwargs,
     )

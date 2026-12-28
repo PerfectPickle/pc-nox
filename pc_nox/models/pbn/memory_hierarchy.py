@@ -91,6 +91,13 @@ from pc_nox.memory.whitened_sequence import (
     resolve_wmcahn_config,
     write_whitened_sequence_memory,
 )
+from pc_nox.models.graph.bayesian_heads import (
+    BayesianHeadConfig,
+    BayesianLinearHeadState,
+    init_bayesian_linear_head,
+    predict_bayesian_linear_head,
+    update_bayesian_linear_head,
+)
 from pc_nox.models.graph.continual import (
     StratifiedNoveltyConfig,
     StratifiedNoveltyState,
@@ -101,6 +108,7 @@ from pc_nox.models.graph.continual import (
 from .calibration import (
     auto_pbn_level_widths,
     auto_pbn_memory_blend,
+    auto_pbn_similarity_threshold,
 )
 from .config import PbnConfig
 from .model import PredictiveBrainNetwork
@@ -127,7 +135,7 @@ class PbnMemoryHierarchyConfig:
         similarity="whitened_cosine",
         whiten_mode="auto",
         whiten_rank=None,
-        whiten_ridge=1e-2,
+        whiten_ridge=0.5,  # Bayesian shrinkage toward Online SIGReg's isotropic N(0, I) prior
         recall_mode="branch_aware",
         branch_entropy_threshold=0.5,
         similarity_threshold=None,  # auto-derived from key_dim
@@ -151,10 +159,12 @@ class PbnMemoryHierarchyConfig:
     readout_forgetting: float = 0.995
     # Online trust arbitration & memory injection into PBN's posterior slot
     adaptive_tier3_trust: bool = True
-    tier3_override_similarity: float = 0.92
+    tier3_override_similarity: float = 0.985
     tier_ewma_decay: float = 0.1
     memory_blend: Optional[float] = None  # None -> auto_pbn_memory_blend(latent_dim)
     inject_memory_priors: bool = True
+    include_memory_state_in_key: bool = True
+    max_memory_state_key_dim: int = 128
     action_key_conditioning: bool = True
     action_key_scale: Optional[float] = None
     # Orthogonal composable extensions (analytically calibrated when config is None)
@@ -181,17 +191,18 @@ class PbnMemoryHierarchyConfig:
 
 
 class PbnObsReadoutState(eqx.Module):
-    r"""Lightweight online exponentially-weighted RLS reconstructive readout
+    r"""Lightweight online prior-anchored Bayesian RLS reconstructive readout
     $\hat{x}_t = W z_t + b$ mapping isotropic PBN latents to observations.
 
-    Enabled automatically when `obs_flat_dim <= readout_max_obs_dim`. Allows
-    Tier-2 (`TitansHopeMemoryState`) and Tier-2.5 (`ProductKeyMemoryState`) to
-    decode predicted future latents $\hat{z}_{t+1}$ into sensory predictions
-    $\hat{x}_{t+1}$ with zero lag and exact Sherman–Morrison online updates.
+    Enabled automatically when `obs_flat_dim <= readout_max_obs_dim`. Uses
+    `BayesianLinearHeadState` with prior-anchored forgetting (zero covariance
+    windup over arbitrarily long streams) so Tier-2 (`TitansHopeMemoryState`)
+    and Tier-2.5 (`ProductKeyMemoryState`) decode predicted future latents
+    $\hat{z}_{t+1}$ into sensory predictions $\hat{x}_{t+1}$ with zero lag.
     """
 
-    weights: Array  # (obs_dim, z_dim + 1) when enabled, else (0, 0)
-    cov_inv: Array  # (z_dim + 1, z_dim + 1) when enabled, else (0, 0)
+    bayes: Optional[BayesianLinearHeadState]
+    head_config: Optional[BayesianHeadConfig] = eqx.field(static=True)
     steps: Array    # () int32
     enabled: bool = eqx.field(static=True)
 
@@ -204,6 +215,7 @@ class PbnMemoryHierarchyState(eqx.Module):
     wmcahn: WhitenedSequenceMemoryState
     obs_readout: PbnObsReadoutState
     prev_z: Array
+    prev_h: Array
     prev_pred_x: Array
     next_memory_priors: Tuple[Optional[Tuple[Array, Array]], ...]
     tier1_err_ewma: Array
@@ -300,12 +312,17 @@ def pack_pbn_context(
     latent_levels: Sequence[int],
     config: PbnMemoryHierarchyConfig = PbnMemoryHierarchyConfig(),
 ) -> Array:
-    """Pack selected PBN level posteriors into a single 1-D latent context vector."""
+    """Pack selected PBN level memory-enriched representations into a 1-D latent vector.
+
+    Uses `outputs.memory_outputs[i]` (pre-memory-prior-injection) so Tier-2 and
+    Tier-3 memories capture bottom-up + temporal de-aliased state without ever
+    chasing their own injected prior echoes.
+    """
     specs = model.config.level_specs
     total_flat = sum(int(math.prod(specs[i].out_shape)) for i in latent_levels)
     parts = []
     for i in latent_levels:
-        q = outputs.posteriors[i]
+        q = outputs.memory_outputs[i]
         pool = _should_pool_level(specs[i].out_shape, config, total_flat)
         if pool and q.ndim > 1:
             parts.append(jnp.mean(q, axis=tuple(range(1, q.ndim))))
@@ -342,13 +359,59 @@ def unpack_pbn_context(
     return tuple(priors)
 
 
+def pbn_memory_state_dim(
+    model: PredictiveBrainNetwork,
+    latent_levels: Sequence[int],
+    config: PbnMemoryHierarchyConfig = PbnMemoryHierarchyConfig(),
+) -> int:
+    """Dimension of pooled recurrent hidden states `memories[l]` appended to keys for temporal de-aliasing."""
+    if not config.include_memory_state_in_key:
+        return 0
+    zero_st = model.init_state()
+    total = 0
+    for i in latent_levels:
+        h = zero_st.memories[i]
+        if h.size == 0:
+            continue
+        d_i = int(h.shape[0]) if h.ndim > 1 else int(h.shape[0])
+        if d_i <= int(config.max_memory_state_key_dim):
+            total += d_i
+    return total
+
+
+def pack_pbn_memory_state(
+    pbn_state,
+    latent_levels: Sequence[int],
+    config: PbnMemoryHierarchyConfig = PbnMemoryHierarchyConfig(),
+) -> Array:
+    """Extract compact 1-D vector from `pbn_state.memories[l]` to de-alias recurrent sequences."""
+    if not config.include_memory_state_in_key:
+        return jnp.zeros((0,), dtype=jnp.float32)
+    parts = []
+    for i in latent_levels:
+        h = pbn_state.memories[i]
+        if h.size == 0:
+            continue
+        d_i = int(h.shape[0])
+        if d_i <= int(config.max_memory_state_key_dim):
+            parts.append(jnp.mean(h, axis=tuple(range(1, h.ndim))) if h.ndim > 1 else h)
+    if not parts:
+        return jnp.zeros((0,), dtype=jnp.float32)
+    return jnp.concatenate(parts, axis=0)
+
+
 def build_pbn_memory_key(
     z_vec: Array,
     control_input: Optional[Array],
     model: PredictiveBrainNetwork,
     config: PbnMemoryHierarchyConfig,
+    *,
+    h_vec: Optional[Array] = None,
 ) -> Array:
-    """Construct `(z, action_scale * u)` key when action conditioning is active."""
+    """Construct `(z, h, action_scale * u)` de-aliased key for Tier-2 / Tier-3 memory."""
+    parts = [z_vec]
+    if config.include_memory_state_in_key and h_vec is not None and h_vec.size > 0:
+        parts.append(h_vec)
     act_dim = int(model.config.action_dim)
     if config.action_key_conditioning and act_dim > 0:
         ctrl = (
@@ -361,8 +424,8 @@ def build_pbn_memory_key(
             if config.action_key_scale is None
             else float(config.action_key_scale)
         )
-        return jnp.concatenate([z_vec, scale * ctrl], axis=0)
-    return z_vec
+        parts.append(scale * ctrl)
+    return jnp.concatenate(parts, axis=0) if len(parts) > 1 else parts[0]
 
 
 def init_pbn_obs_readout(
@@ -372,20 +435,26 @@ def init_pbn_obs_readout(
     *,
     dtype=jnp.float32,
 ) -> PbnObsReadoutState:
-    """Initialise the online RLS reconstructive readout (`z_t -> x_t`)."""
+    """Initialise the prior-anchored online Bayesian RLS reconstructive readout (`z_t -> x_t`)."""
     enabled = int(obs_flat_dim) <= int(config.readout_max_obs_dim)
     if not enabled:
         return PbnObsReadoutState(
-            weights=jnp.zeros((0, 0), dtype=dtype),
-            cov_inv=jnp.zeros((0, 0), dtype=dtype),
+            bayes=None,
+            head_config=None,
             steps=jnp.asarray(0, dtype=jnp.int32),
             enabled=False,
         )
-    d_in = int(latent_dim) + 1
-    inv_ridge = 1.0 / max(float(config.readout_ridge), 1e-6)
+    hcfg = BayesianHeadConfig(
+        cov_mode="auto",
+        prior_precision=max(float(config.readout_ridge), 1e-4),
+        bias_prior_precision=1e-2,
+        forgetting=float(config.readout_forgetting),
+        use_bias=True,
+    )
+    b_state, resolved = init_bayesian_linear_head(int(latent_dim), int(obs_flat_dim), hcfg, dtype=dtype)
     return PbnObsReadoutState(
-        weights=jnp.zeros((int(obs_flat_dim), d_in), dtype=dtype),
-        cov_inv=jnp.eye(d_in, dtype=dtype) * inv_ridge,
+        bayes=b_state,
+        head_config=resolved,
         steps=jnp.asarray(0, dtype=jnp.int32),
         enabled=True,
     )
@@ -396,12 +465,11 @@ def predict_pbn_obs_readout(
     z_vec: Array,
     obs_shape: Tuple[int, ...],
 ) -> Array:
-    """Decode latent `z_vec` into observation space via online RLS readout."""
-    if not readout.enabled:
+    """Decode latent `z_vec` into observation space via online Bayesian RLS readout."""
+    if not readout.enabled or readout.bayes is None or readout.head_config is None:
         return jnp.zeros(obs_shape, dtype=z_vec.dtype)
-    phi = jnp.concatenate([z_vec, jnp.ones((1,), dtype=z_vec.dtype)], axis=0)
-    x_flat = jnp.matmul(readout.weights, phi, precision=_HI)
-    return jnp.reshape(x_flat, obs_shape)
+    bp = predict_bayesian_linear_head(readout.bayes, z_vec, readout.head_config)
+    return jnp.reshape(bp.mean, obs_shape)
 
 
 def update_pbn_obs_readout(
@@ -410,24 +478,14 @@ def update_pbn_obs_readout(
     obs: Array,
     config: PbnMemoryHierarchyConfig,
 ) -> PbnObsReadoutState:
-    """Exact rank-1 exponentially-weighted Sherman–Morrison RLS update on `(z_t -> x_t)`."""
-    if not readout.enabled:
+    """Prior-anchored online conjugate Bayesian RLS update on `(z_t -> x_t)` (zero windup)."""
+    if not readout.enabled or readout.bayes is None or readout.head_config is None:
         return readout
-    lam = jnp.asarray(float(config.readout_forgetting), dtype=z_vec.dtype)
-    phi = jnp.concatenate([z_vec, jnp.ones((1,), dtype=z_vec.dtype)], axis=0)
     y = jnp.reshape(obs, (-1,)).astype(z_vec.dtype)
-
-    P = readout.cov_inv
-    P_phi = jnp.matmul(P, phi, precision=_HI)
-    denom = lam + jnp.dot(phi, P_phi, precision=_HI)
-    k = P_phi / jnp.maximum(denom, jnp.asarray(1e-6, dtype=z_vec.dtype))
-    err = y - jnp.matmul(readout.weights, phi, precision=_HI)
-    W_next = readout.weights + err[:, None] * k[None, :]
-    P_next = (P - jnp.outer(k, P_phi)) / lam
-    P_next = 0.5 * (P_next + P_next.T)
+    b_next = update_bayesian_linear_head(readout.bayes, z_vec, y, readout.head_config)
     return PbnObsReadoutState(
-        weights=W_next,
-        cov_inv=P_next,
+        bayes=b_next,
+        head_config=readout.head_config,
         steps=readout.steps + jnp.asarray(1, dtype=jnp.int32),
         enabled=True,
     )
@@ -444,11 +502,15 @@ def resolve_pbn_hierarchy_config(
 ) -> PbnMemoryHierarchyConfig:
     """Analytically resolve all `None` / `"auto"` fields in `PbnMemoryHierarchyConfig`."""
     z_dim = pbn_context_dim(model, latent_levels, config)
+    h_dim = pbn_memory_state_dim(model, latent_levels, config)
     act_dim = int(model.config.action_dim)
-    key_dim = z_dim + (act_dim if config.action_key_conditioning and act_dim > 0 else 0)
+    key_dim = z_dim + h_dim + (act_dim if config.action_key_conditioning and act_dim > 0 else 0)
 
     t_cfg = resolve_titans_config(z_dim, config.titans_config)
-    w_cfg = resolve_wmcahn_config(key_dim, config.wmcahn_config)
+    w_in = config.wmcahn_config
+    if w_in.similarity_threshold is None:
+        w_in = replace(w_in, similarity_threshold=auto_pbn_similarity_threshold(key_dim))
+    w_cfg = resolve_wmcahn_config(key_dim, w_in)
     blend = auto_pbn_memory_blend(z_dim) if config.memory_blend is None else float(config.memory_blend)
     act_scale = (
         auto_action_key_scale(z_dim, act_dim)
@@ -460,7 +522,9 @@ def resolve_pbn_hierarchy_config(
     pam_cfg = config.pam_config
     if config.enable_dp_pam and config.enable_wmcahn:
         if dp_cfg is None:
-            dp_cfg = auto_dp_budget_config(key_dim, capacity=w_cfg.capacity)
+            base_dp = auto_dp_budget_config(key_dim, capacity=w_cfg.capacity)
+            nov_th = float(min(0.55, max(0.25, 1.0 - float(w_cfg.similarity_threshold or 0.6))))
+            dp_cfg = replace(base_dp, novelty_threshold=nov_th)
         if pam_cfg is None:
             pam_cfg = auto_pam_config(capacity=w_cfg.capacity, max_delay=config.timescale_hint)
 
@@ -500,8 +564,9 @@ def init_pbn_memory_hierarchy(
     resolved = resolve_pbn_hierarchy_config(model, levels, config)
 
     z_dim = pbn_context_dim(model, levels, resolved)
+    h_dim = pbn_memory_state_dim(model, levels, resolved)
     act_dim = int(model.config.action_dim)
-    key_dim = z_dim + (act_dim if resolved.action_key_conditioning and act_dim > 0 else 0)
+    key_dim = z_dim + h_dim + (act_dim if resolved.action_key_conditioning and act_dim > 0 else 0)
     obs_shape = model.config.input_shape
     obs_flat_dim = int(math.prod(obs_shape))
 
@@ -530,6 +595,7 @@ def init_pbn_memory_hierarchy(
 
     tick_state = init_online_tick_state(model)
     zero_z = jnp.zeros((z_dim,), dtype=jnp.float32)
+    zero_h = jnp.zeros((h_dim,), dtype=jnp.float32)
     zero_priors = unpack_pbn_context(zero_z, model, levels, jnp.asarray(0.0, dtype=jnp.float32), resolved)
 
     state = PbnMemoryHierarchyState(
@@ -538,6 +604,7 @@ def init_pbn_memory_hierarchy(
         wmcahn=wmcahn,
         obs_readout=obs_readout,
         prev_z=zero_z,
+        prev_h=zero_h,
         prev_pred_x=jnp.zeros(obs_shape, dtype=jnp.float32),
         next_memory_priors=zero_priors,
         tier1_err_ewma=jnp.asarray(1.0, dtype=jnp.float32),
@@ -570,13 +637,15 @@ def reset_pbn_hierarchy_episode(
         else None
     )
     zero_z = jnp.zeros_like(hier_state.prev_z)
+    zero_h = jnp.zeros_like(hier_state.prev_h)
     zero_priors = unpack_pbn_context(zero_z, model, latent_levels, jnp.asarray(0.0, dtype=jnp.float32), config)
     return eqx.tree_at(
-        lambda h: (h.tick_state, h.prev_z, h.prev_pred_x, h.next_memory_priors, h.dp_pam),
+        lambda h: (h.tick_state, h.prev_z, h.prev_h, h.prev_pred_x, h.next_memory_priors, h.dp_pam),
         hier_state,
         (
             init_online_tick_state(model),
             zero_z,
+            zero_h,
             jnp.zeros_like(hier_state.prev_pred_x),
             zero_priors,
             new_dp_pam,
@@ -600,8 +669,10 @@ def refresh_pbn_memory_hierarchy(
     obs_shape = model.config.input_shape
     state0 = model.init_state()
     z_dim = int(wm.values.shape[1])
+    h_dim = int(hier_state.prev_h.shape[0])
     k_dim = int(wm.keys.shape[1])
-    has_act_suffix = k_dim > z_dim
+    zh_dim = z_dim + h_dim
+    has_act_suffix = k_dim > zh_dim
 
     def encode_pair(obs_k_flat, obs_v_flat, old_key):
         xk = jnp.reshape(obs_k_flat, obs_shape)
@@ -609,8 +680,10 @@ def refresh_pbn_memory_hierarchy(
         s1, out1 = model.step(xk, state0, inference=True)
         _, out2 = model.step(xv, s1, inference=True)
         zk = pack_pbn_context(out1, model, latent_levels, config)
+        hk = pack_pbn_memory_state(s1, latent_levels, config)
         zv = pack_pbn_context(out2, model, latent_levels, config)
-        new_k = jnp.concatenate([zk, old_key[z_dim:]], axis=0) if has_act_suffix else zk
+        base_k = jnp.concatenate([zk, hk], axis=0) if h_dim > 0 else zk
+        new_k = jnp.concatenate([base_k, old_key[zh_dim:]], axis=0) if has_act_suffix else base_k
         return new_k, zv
 
     new_keys, new_vals = jax.vmap(encode_pair)(wm.obs_keys, wm.obs_vals, wm.keys)
@@ -692,8 +765,10 @@ def make_pbn_hierarchy_step(
             jr.split(key, 3) if key is not None else (None, None, jr.PRNGKey(0))
         )
 
-        # 1. Build causal memory key from (z_{t-1}, u_{t-1})
-        mem_key_prev = build_pbn_memory_key(hier_state.prev_z, prev_ctrl, model, config)
+        # 1. Build causal de-aliased memory key from (z_{t-1}, h_{t-1}, u_{t-1})
+        mem_key_prev = build_pbn_memory_key(
+            hier_state.prev_z, prev_ctrl, model, config, h_vec=hier_state.prev_h
+        )
 
         # 2. Evaluate Tier-1 PBN prediction (produced at t-1)
         y_hat_t1 = hier_state.prev_pred_x
@@ -846,8 +921,9 @@ def make_pbn_hierarchy_step(
             model_next = model_cand
             opt_state_next = opt_state_cand
 
-        # 7. Extract current PBN posterior context z_t & update RLS reconstructive readout
+        # 7. Extract current PBN context z_t + memory state h_t & update Bayesian RLS readout
         z_curr = jax.lax.stop_gradient(pack_pbn_context(out_curr, model_next, levels, config))
+        h_curr = jax.lax.stop_gradient(pack_pbn_memory_state(tick_state_next.pbn_state, levels, config))
         readout_next = update_pbn_obs_readout(hier_state.obs_readout, z_curr, x_t, config)
 
         # 8. Update Tier-2 (Titans/HOPE CMS) online with surprise signal
@@ -986,8 +1062,10 @@ def make_pbn_hierarchy_step(
         )
         t3_hits_next = hier_state.tier3_hit_count + t3_hit.astype(jnp.int32)
 
-        # 11. Pre-query updated memories for next step (z_curr, u_t) -> memory_priors & next_pred
-        mem_key_curr = build_pbn_memory_key(z_curr, control_input, model_next, config)
+        # 11. Pre-query updated memories for next step (z_curr, h_curr, u_t) -> memory_priors
+        mem_key_curr = build_pbn_memory_key(
+            z_curr, control_input, model_next, config, h_vec=h_curr
+        )
         next_t2 = query_titans_hope_memory(titans_next, mem_key_curr, config.titans_config)
         next_t3 = query_whitened_sequence_memory(wm_state, mem_key_curr, config.wmcahn_config, key=k_t3)
         next_t3_hit = jnp.asarray(config.enable_wmcahn) & next_t3.hit
@@ -1010,6 +1088,7 @@ def make_pbn_hierarchy_step(
             wmcahn=wm_state,
             obs_readout=readout_next,
             prev_z=z_curr,
+            prev_h=h_curr,
             prev_pred_x=jax.lax.stop_gradient(out_curr.decoder_outputs[0]),
             next_memory_priors=next_mem_priors,
             tier1_err_ewma=t1_ewma_next,
@@ -1097,7 +1176,7 @@ def build_pbn_system(
     intero_dim: int = 0,
     enable_precision: bool = False,
     enable_eligibility_traces: bool = True,
-    highway_alpha: float = 0.0,
+    highway_alpha: Optional[float] = None,
     max_horizon: float = 32.0,
     learning_rate: float = 3e-3,
     param_optim: Optional[optax.GradientTransformation] = None,

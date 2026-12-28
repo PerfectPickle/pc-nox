@@ -162,7 +162,10 @@ class PbnLevel(eqx.Module):
 
         if memory_prior is not None:
             z_mem, blend = memory_prior
-            posterior = (1.0 - blend) * posterior + blend * z_mem
+            post_rms = jnp.sqrt(jnp.mean(posterior * posterior) + jnp.asarray(1e-6, dtype=posterior.dtype))
+            mem_rms = jnp.sqrt(jnp.mean(z_mem * z_mem) + jnp.asarray(1e-6, dtype=posterior.dtype))
+            z_mem_safe = z_mem * jnp.minimum(jnp.asarray(1.0, dtype=posterior.dtype), post_rms / mem_rms)
+            posterior = (1.0 - blend) * posterior + blend * z_mem_safe
 
         decoded = self.decoder(posterior, key=k_dec, inference=inference, batch_axis_name=batch_axis_name)
         if self.precision_head is not None:

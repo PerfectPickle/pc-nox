@@ -603,7 +603,7 @@ def make_agentic_pbn_config(
     enable_precision: bool = False,
     precision_granularity: str = "unit",
     enable_eligibility_traces: bool = True,
-    highway_alpha: float = 0.0,
+    highway_alpha: Optional[float] = None,
     max_horizon: float = 32.0,
     dropout_rate: float = 0.05,
     prefix: str = "level",
@@ -711,6 +711,9 @@ def make_agentic_pbn_config(
         else float(1.0 if intero_precision is None else intero_precision)
     )
 
+    eff_highway_alpha = (
+        (0.1 if len(specs) >= 4 else 0.0) if highway_alpha is None else float(highway_alpha)
+    )
     merged_kwargs: Dict[str, Any] = dict(
         dropout_rate=float(dropout_rate),
         action_dim=int(action_dim),
@@ -718,7 +721,7 @@ def make_agentic_pbn_config(
         intero_precision=float(res_intero_prec),
         enable_precision=bool(enable_precision),
         precision_granularity=str(precision_granularity),
-        highway_alpha=float(highway_alpha),
+        highway_alpha=eff_highway_alpha,
         enable_eligibility_traces=bool(enable_eligibility_traces),
     )
     merged_kwargs.update(dict(config_kwargs or {}))

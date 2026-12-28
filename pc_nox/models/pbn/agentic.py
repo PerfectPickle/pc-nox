@@ -79,6 +79,7 @@ from .memory_hierarchy import (
     build_pbn_memory_key,
     default_pbn_latent_levels,
     pack_pbn_context,
+    pack_pbn_memory_state,
     pbn_context_dim,
     unpack_pbn_context,
 )
@@ -412,7 +413,8 @@ def rollout_pbn_imagination(
                     axis=0,
                 )
                 if z_approx.shape[0] == hier_state.prev_z.shape[0]:
-                    mkey = build_pbn_memory_key(z_approx, u_step, model, hier_config)
+                    h_approx = pack_pbn_memory_state(st, levels, hier_config)
+                    mkey = build_pbn_memory_key(z_approx, u_step, model, hier_config, h_vec=h_approx)
                     t3 = query_whitened_sequence_memory(hier_state.wmcahn, mkey, hier_config.wmcahn_config)
                     t2 = query_titans_hope_memory(hier_state.titans, mkey, hier_config.titans_config)
                     blend_max = float(hier_config.memory_blend or 0.4)

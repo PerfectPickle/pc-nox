@@ -283,6 +283,7 @@ class DpcGatedCell(MemoryCellBase):
     hypernet: Optional[HyperNet]
     mod_rec: Optional[ModulatedLinear]
     ctrl_bias: Optional[eqx.nn.Linear]
+    ctrl_out: Optional[eqx.nn.Linear]
     residual: bool = eqx.field(static=True)
     mod_mode: str = eqx.field(static=True)
     action_dim: int = eqx.field(static=True)
@@ -306,14 +307,14 @@ class DpcGatedCell(MemoryCellBase):
         m = int(mem_dim)
         if m <= 0:
             raise ValueError(f"mem_dim must be positive, got {mem_dim!r}")
-        k_in, k_gh, k_gx, k_out, k_hyp, k_mod, k_cb = jr.split(key, 7)
+        k_in, k_gh, k_gx, k_out, k_hyp, k_mod, k_cb, k_co = jr.split(key, 8)
 
         self.w_in = _init_weight(c, m, k_in)
         self.b_in = jnp.zeros((m,), dtype=jnp.float32)
         self.w_gate_h = _init_weight(m, m, k_gh, scale=0.1 / (m ** 0.5))
         self.w_gate_x = _init_weight(m, m, k_gx, scale=0.1 / (m ** 0.5))
         self.b_gate = auto_cgc_gate_biases(m, max_horizon=max_horizon)
-        self.w_out = _init_weight(m, c, k_out, scale=0.1 / (m ** 0.5))
+        self.w_out = _init_weight(m, c, k_out, scale=0.25 / (m ** 0.5))
         self.b_out = jnp.zeros((c,), dtype=jnp.float32)
 
         act_d = int(action_dim)
@@ -350,10 +351,18 @@ class DpcGatedCell(MemoryCellBase):
             )
         if act_d > 0:
             cb = eqx.nn.Linear(act_d, m, use_bias=False, key=k_cb)
-            # Zero-init additive action drive (LeWorldModel AdaLN style) for smooth ramp-in
-            self.ctrl_bias = eqx.tree_at(lambda l: l.weight, cb, jnp.zeros_like(cb.weight))
+            self.ctrl_bias = eqx.tree_at(
+                lambda l: l.weight,
+                cb,
+                jr.normal(k_cb, cb.weight.shape) * (0.2 / (act_d ** 0.5)),
+            )
+            # Zero-init direct action efference copy (`act_d -> c`): zero initial perturbation
+            # while providing O(1) immediate 1-step kinematic control gradient from tick 1.
+            co = eqx.nn.Linear(act_d, c, use_bias=False, key=k_co)
+            self.ctrl_out = eqx.tree_at(lambda l: l.weight, co, jnp.zeros_like(co.weight))
         else:
             self.ctrl_bias = None
+            self.ctrl_out = None
 
     def trace_param_shapes(self) -> Tuple[Tuple[str, Tuple[int, ...], bool], ...]:
         return (
@@ -384,18 +393,25 @@ class DpcGatedCell(MemoryCellBase):
 
         mod_w = self.hypernet(mod_src)
         if self.mod_mode == "gain":
-            # Multiplicative gain modulation g_mod * h_prev (rank-agnostic!)
-            h_trans = _broadcast_channel(mod_w, h_prev.ndim) * h_prev
+            # Multiplicative gain modulation g_mod * h_prev (rank-agnostic!).
+            # We enforce strict Lyapunov/BIBO stability below on `(1 - gate) * mod_w <= 0.995`.
+            mod_gain = _broadcast_channel(mod_w, h_prev.ndim)
+            h_trans = mod_gain * h_prev
         else:
-            # Apply ModulatedLinear channel-wise across spatial positions if 3-D
+            # Apply ModulatedLinear channel-wise across spatial positions if 3-D,
+            # softly bounded to prevent recurrent spectral blow-up.
             if h_prev.ndim == 1:
-                h_trans = self.mod_rec(h_prev, mod_w)
+                h_raw = self.mod_rec(h_prev, mod_w)
             else:
                 c_m = h_prev.shape[0]
                 spatial = h_prev.shape[1:]
                 flat = jnp.reshape(jnp.moveaxis(h_prev, 0, -1), (-1, c_m))
                 mapped = jax.vmap(lambda v: self.mod_rec(v, mod_w))(flat)
-                h_trans = jnp.moveaxis(jnp.reshape(mapped, (*spatial, c_m)), -1, 0)
+                h_raw = jnp.moveaxis(jnp.reshape(mapped, (*spatial, c_m)), -1, 0)
+            prev_rms = jnp.sqrt(jnp.mean(h_prev * h_prev) + jnp.asarray(1e-6, dtype=x.dtype))
+            raw_rms = jnp.sqrt(jnp.mean(h_raw * h_raw) + jnp.asarray(1e-6, dtype=x.dtype))
+            h_trans = h_raw * jnp.minimum(jnp.asarray(1.0, dtype=x.dtype), prev_rms / raw_rms)
+            mod_gain = None
 
         if self.ctrl_bias is not None and control_input is not None:
             ctrl_term = self.ctrl_bias(jnp.reshape(control_input, (self.action_dim,)))
@@ -405,8 +421,16 @@ class DpcGatedCell(MemoryCellBase):
             _channel_linear(self.w_gate_h, None, h_trans)
             + _channel_linear(self.w_gate_x, self.b_gate, x_proj)
         )
-        h_next = (1.0 - gate) * h_trans + gate * x_proj
+        if self.mod_mode == "gain":
+            # Strictly BIBO-stable recurrent retention: 0 <= (1 - gate) * mod_gain <= 0.995
+            eff_keep = jnp.clip((1.0 - gate) * mod_gain, 0.0, 0.995)
+            h_next = eff_keep * h_prev + gate * x_proj
+        else:
+            h_next = (1.0 - gate) * h_trans + gate * x_proj
         delta = _channel_linear(self.w_out, self.b_out, h_next)
+        if self.ctrl_out is not None and control_input is not None:
+            efference = self.ctrl_out(jnp.reshape(control_input, (self.action_dim,)))
+            delta = delta + _broadcast_channel(efference, delta.ndim)
         out = (x + delta) if self.residual else delta
         trace_info = (_spatial_mean(gate), _spatial_mean(x))
         return out, h_next, jnp.asarray(0.0, dtype=x.dtype), trace_info
@@ -491,6 +515,9 @@ class ChannelGRUCell(MemoryCellBase):
         n = jnp.tanh(_channel_linear(self.w_n_x, None, u) + _channel_linear(self.w_n_h, self.b_n, r * h_prev))
         h_next = (1.0 - z) * h_prev + z * n
         delta = _channel_linear(self.w_out, self.b_out, h_next)
+        if self.ctrl_out is not None and control_input is not None:
+            efference = self.ctrl_out(jnp.reshape(control_input, (self.action_dim,)))
+            delta = delta + _broadcast_channel(efference, delta.ndim)
         out = (x + delta) if self.residual else delta
         return out, h_next
 

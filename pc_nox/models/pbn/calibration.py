@@ -137,6 +137,20 @@ def auto_pbn_memory_blend(
     return float(min(max_blend, max(min_blend, raw)))
 
 
+def auto_pbn_similarity_threshold(key_dim: int) -> float:
+    r"""Dimension-aware whitened-cosine recall threshold for Online-SIGReg PBN keys.
+
+    Because Online SIGReg actively drives PBN latents toward isotropic
+    $\mathcal{N}(0, I)$, unrelated unit keys have zero mean and cosine std
+    $\sigma = 1 / \sqrt{D_k}$. Setting
+    $$\tau_{\text{PBN}}(D_k) = \operatorname{clip}\!\left(0.30 + \frac{1.0}{\sqrt{D_k}},\; 0.40,\; 0.62\right)$$
+    keeps false-positive matches $\approx 3\sigma$ above chance while reliably
+    recalling online-drifting revisits on 1-shot episodic sequences.
+    """
+    d = max(int(key_dim), 1)
+    return float(min(0.62, max(0.40, 0.30 + 1.0 / math.sqrt(d))))
+
+
 def auto_pbn_level_widths(
     in_dim: int,
     n_levels: int = 3,

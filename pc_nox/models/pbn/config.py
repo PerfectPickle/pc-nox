@@ -203,9 +203,12 @@ class PbnLevelSpec:
         if self.dropout_rate is not None:
             if not math.isfinite(self.dropout_rate) or not (0.0 <= self.dropout_rate < 1.0):
                 errs.append(f"dropout_rate must be in [0, 1), got {self.dropout_rate!r}")
-        if self.precision_granularity is not None and self.precision_granularity not in ("unit", "channel", "scalar"):
+        if self.precision_granularity is not None and self.precision_granularity not in (
+            "unit", "channel", "scalar", "spatial", "spatial_channel"
+        ):
             errs.append(
-                f"precision_granularity must be 'unit', 'channel', or 'scalar', got {self.precision_granularity!r}"
+                f"precision_granularity must be one of 'unit', 'channel', 'scalar', 'spatial', 'spatial_channel', "
+                f"got {self.precision_granularity!r}"
             )
         if errs:
             raise ValueError(f"invalid PbnLevelSpec {self.name!r}:\n  - " + "\n  - ".join(errs))
@@ -321,8 +324,11 @@ class PbnConfig:
             errs.append(f"intero_precision must be None or finite > 0, got {self.intero_precision!r}")
         if self.intero_source not in ("top", "multi_scale"):
             errs.append(f"intero_source must be 'top' or 'multi_scale', got {self.intero_source!r}")
-        if self.precision_granularity not in ("unit", "channel", "scalar"):
-            errs.append(f"precision_granularity must be 'unit', 'channel', or 'scalar', got {self.precision_granularity!r}")
+        if self.precision_granularity not in ("unit", "channel", "scalar", "spatial", "spatial_channel"):
+            errs.append(
+                f"precision_granularity must be one of 'unit', 'channel', 'scalar', 'spatial', 'spatial_channel', "
+                f"got {self.precision_granularity!r}"
+            )
         if not (math.isfinite(self.precision_min) and math.isfinite(self.precision_max) and 0.0 < self.precision_min < self.precision_max):
             errs.append(f"precision bounds must satisfy 0 < precision_min < precision_max, got ({self.precision_min}, {self.precision_max})")
         if not (math.isfinite(self.precision_init) and self.precision_min < self.precision_init < self.precision_max):

@@ -29,7 +29,6 @@ import jax.random as jr
 from jaxtyping import Array, PRNGKeyArray
 
 from pc_nox.core.model_base import ModelBase
-from pc_nox.models.graph.precision import resolve_precision_shape
 from .calibration import auto_highway_sigma, auto_pbn_intero_precision, auto_pbn_obs_precision
 from .config import PbnConfig
 from .level import PbnLevel, build_levels
@@ -40,10 +39,14 @@ from .losses import (
     compute_pair_loss,
 )
 from .memory import _broadcast_channel, _spatial_mean, init_memory_state
+from .precision import resolve_level_attention, resolve_pbn_precision_shape
 from .sigreg import is_online_sigreg, online_sigreg_step, zero_sigreg_state
 from .state import McDropoutPrediction, PbnSequenceOutputs, PbnState, PbnStepOutputs
 
-AttentionGains = Mapping[str, Union[Array, float]]
+AttentionGains = Union[
+    Mapping[str, Union[Array, float]],
+    Sequence[Optional[Union[Array, float]]],
+]
 PbnEligibilityTraces = Tuple[Optional[Tuple[Array, Array]], ...]
 
 
@@ -212,11 +215,12 @@ class PredictiveBrainNetwork(eqx.Module, ModelBase):
         *,
         control_input: Optional[Array] = None,
         memory_priors: Optional[Sequence[Optional[Tuple[Array, float]]]] = None,
+        attention_gains: Optional[AttentionGains] = None,
         dh_probes: Optional[Sequence[Optional[Array]]] = None,
         key: Optional[PRNGKeyArray] = None,
         inference: bool = False,
         batch_axis_name: Optional[str] = None,
-    ) -> Tuple[PbnState, PbnStepOutputs, Tuple[Optional[Tuple[Array, Array]], ...]]:
+    ) -> Tuple[PbnState, PbnStepOutputs, Tuple[Optional[Tuple[Array, ...]], ...]]:
         """Internal step also returning per-level memory `trace_infos` for e-prop."""
         cfg = self.config
         n_levels = cfg.n_levels
@@ -259,10 +263,23 @@ class PredictiveBrainNetwork(eqx.Module, ModelBase):
                 if cfg.get(spec, "stop_grad_prior_time")
                 else prior_raw
             )
+            if cfg.get(spec, "enable_precision"):
+                lp_prev = state_prev.log_precisions[i]
+                lp_for_merge = (
+                    jax.lax.stop_gradient(lp_prev)
+                    if cfg.get(spec, "stop_grad_prior_time")
+                    else lp_prev
+                )
+                prior_prec_i = jnp.exp(lp_for_merge)
+            else:
+                prior_prec_i = None
+            attn_bu_i = resolve_level_attention(attention_gains, i, spec.name)
 
             merged_i, enc_i = level.encode_step(
                 bu_for_enc,
                 prior_for_merge,
+                prior_precision=prior_prec_i,
+                attention_gain=attn_bu_i,
                 key=bu_keys[i],
                 inference=inference,
                 batch_axis_name=batch_axis_name,
@@ -330,6 +347,21 @@ class PredictiveBrainNetwork(eqx.Module, ModelBase):
 
             mem_prior_i = None if memory_priors is None else memory_priors[i]
             dh_probe_i = None if dh_probes is None else dh_probes[i]
+            if i < n_levels - 1 and cfg.get(cfg.level_specs[i + 1], "enable_precision"):
+                raw_td_lp = log_prec_next[i + 1]
+                td_lp = (
+                    jax.lax.stop_gradient(raw_td_lp)
+                    if cfg.get(spec, "stop_grad_td_in")
+                    else raw_td_lp
+                )
+                td_prec_i = jnp.exp(td_lp)
+            else:
+                td_prec_i = None
+            attn_post_i = (
+                resolve_level_attention(attention_gains, i + 1, cfg.level_specs[i + 1].name)
+                if i < n_levels - 1
+                else None
+            )
 
             (
                 mem_out_i,
@@ -347,6 +379,8 @@ class PredictiveBrainNetwork(eqx.Module, ModelBase):
                 highway_nudge=hw_nudge,
                 memory_prior=mem_prior_i,
                 dh_probe=dh_probe_i,
+                td_precision=td_prec_i,
+                attention_gain=attn_post_i,
                 stop_grad_posterior_skip=sg_post_skip,
                 key=td_keys[i],
                 inference=inference,
@@ -407,6 +441,7 @@ class PredictiveBrainNetwork(eqx.Module, ModelBase):
         *,
         control_input: Optional[Array] = None,
         memory_priors: Optional[Sequence[Optional[Tuple[Array, float]]]] = None,
+        attention_gains: Optional[AttentionGains] = None,
         key: Optional[PRNGKeyArray] = None,
         inference: bool = False,
         batch_axis_name: Optional[str] = None,
@@ -417,6 +452,7 @@ class PredictiveBrainNetwork(eqx.Module, ModelBase):
             state_prev,
             control_input=control_input,
             memory_priors=memory_priors,
+            attention_gains=attention_gains,
             key=key,
             inference=inference,
             batch_axis_name=batch_axis_name,
@@ -429,6 +465,7 @@ class PredictiveBrainNetwork(eqx.Module, ModelBase):
         state_init: Optional[PbnState] = None,
         *,
         control_inputs: Optional[Array] = None,
+        attention_gains: Optional[AttentionGains] = None,
         key: Optional[PRNGKeyArray] = None,
         inference: bool = False,
         batch_axis_name: Optional[str] = None,
@@ -446,14 +483,26 @@ class PredictiveBrainNetwork(eqx.Module, ModelBase):
             def scan_body(state, xs):
                 x_t, c_t, k_t = xs
                 return self.step(
-                    x_t, state, control_input=c_t, key=k_t, inference=False, batch_axis_name=batch_axis_name
+                    x_t,
+                    state,
+                    control_input=c_t,
+                    attention_gains=attention_gains,
+                    key=k_t,
+                    inference=False,
+                    batch_axis_name=batch_axis_name,
                 )
             return jax.lax.scan(scan_body, state0, (x_seq, control_inputs, step_keys))
         else:
             def scan_body(state, xs):
                 x_t, c_t = xs
                 return self.step(
-                    x_t, state, control_input=c_t, key=None, inference=True, batch_axis_name=batch_axis_name
+                    x_t,
+                    state,
+                    control_input=c_t,
+                    attention_gains=attention_gains,
+                    key=None,
+                    inference=True,
+                    batch_axis_name=batch_axis_name,
                 )
             return jax.lax.scan(scan_body, state0, (x_seq, control_inputs))
 
@@ -549,7 +598,8 @@ class PredictiveBrainNetwork(eqx.Module, ModelBase):
             enc_reg_name = cfg.get(spec, "encoder_reg")
             enc_reg_w = float(cfg.get(spec, "encoder_reg_weight"))
             use_prec = bool(cfg.get(spec, "enable_precision"))
-            attn_i = 1.0 if (attention_gains is None or spec.name not in attention_gains) else attention_gains[spec.name]
+            raw_attn = resolve_level_attention(attention_gains, i, spec.name)
+            attn_i = 1.0 if raw_attn is None else raw_attn
 
             # 1. Prior predictive loss (supports heteroscedastic Gaussian VFE when enable_precision=True)
             if prior_loss_name != "none" and spec.prior_loss_weight > 0.0:
@@ -564,8 +614,11 @@ class PredictiveBrainNetwork(eqx.Module, ModelBase):
                     l_prior = spec.prior_loss_weight * jnp.mean(
                         0.5 * attn_i * (prec * sq_err - log_prec)
                     )
+                elif prior_loss_name == "mse" and raw_attn is not None:
+                    l_prior = spec.prior_loss_weight * jnp.mean(attn_i * ((pred_prior - target_bu) ** 2))
                 else:
-                    l_prior = spec.prior_loss_weight * attn_i * compute_pair_loss(
+                    attn_scalar = jnp.mean(attn_i) if raw_attn is not None else 1.0
+                    l_prior = spec.prior_loss_weight * attn_scalar * compute_pair_loss(
                         prior_loss_name, pred_prior, target_bu, spec.opts_dict("prior_loss_options")
                     )
             else:
@@ -749,7 +802,7 @@ class PredictiveBrainNetwork(eqx.Module, ModelBase):
                 )
             )
             if config.get(spec, "enable_precision"):
-                p_shape, _ = resolve_precision_shape(
+                p_shape, _ = resolve_pbn_precision_shape(
                     spec.in_shape, config.get(spec, "precision_granularity")
                 )
                 log_precisions.append(

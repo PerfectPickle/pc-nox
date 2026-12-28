@@ -910,6 +910,7 @@ def make_pbn_hierarchy_step(
                 state_in,
                 control_input=u_trans,
                 memory_priors=mem_priors_prev,
+                attention_gains=attention_gains,
                 key=k_prev_e,
                 inference=True,
             )
@@ -923,6 +924,7 @@ def make_pbn_hierarchy_step(
                 state_for_curr,
                 control_input=u_curr,
                 memory_priors=None,
+                attention_gains=attention_gains,
                 key=k_curr_e,
                 inference=True,
             )

@@ -11,7 +11,7 @@ Figure 1 of Gütlin, Auksztulewicz, & Doerig, 2026), extended with:
 """
 
 import zlib
-from typing import Optional, Tuple
+from typing import Optional, Tuple, Union
 
 import equinox as eqx
 import jax
@@ -23,7 +23,8 @@ from pc_nox.models.graph.precision import PrecisionHead
 from .blocks import BlockBase, build_decoder, build_encoder
 from .config import PbnConfig, PbnLevelSpec
 from .memory import MemoryCellBase, _spatial_mean, build_memory
-from .merge import MergeBase, build_merge
+from .merge import MergeBase, build_merge, call_merge
+from .precision import SpatialPrecisionHead, build_pbn_precision_head
 
 
 def level_key(key: PRNGKeyArray, name: str) -> PRNGKeyArray:
@@ -39,7 +40,7 @@ class PbnLevel(eqx.Module):
     memory: MemoryCellBase
     posterior_merge: MergeBase
     decoder: BlockBase
-    precision_head: Optional[PrecisionHead]
+    precision_head: Optional[Union[PrecisionHead, SpatialPrecisionHead]]
     name: str = eqx.field(static=True)
 
     def __init__(self, config: PbnConfig, spec: PbnLevelSpec, *, key: PRNGKeyArray):
@@ -91,8 +92,8 @@ class PbnLevel(eqx.Module):
             key=k_dec,
         )
         if config.get(spec, "enable_precision"):
-            self.precision_head = PrecisionHead(
-                in_dim=spec.out_shape[0],
+            self.precision_head = build_pbn_precision_head(
+                source_shape=spec.out_shape,
                 target_shape=spec.in_shape,
                 granularity=config.get(spec, "precision_granularity"),
                 precision_min=config.precision_min,
@@ -110,13 +111,23 @@ class PbnLevel(eqx.Module):
         bu_in: Array,
         prior: Array,
         *,
+        prior_precision: Optional[Array] = None,
+        attention_gain: Optional[Array] = None,
         key: Optional[PRNGKeyArray] = None,
         inference: bool = False,
         batch_axis_name: Optional[str] = None,
     ) -> Tuple[Array, Array]:
         """Run Prior fill-in + Encoder. Returns `(prior_merged, encoder_output)`."""
         k_pm, k_enc = jr.split(key, 2) if key is not None else (None, None)
-        merged = self.prior_merge(bu_in, prior, key=k_pm, inference=inference)
+        merged = call_merge(
+            self.prior_merge,
+            bu_in,
+            prior,
+            precision=prior_precision,
+            attention=attention_gain,
+            key=k_pm,
+            inference=inference,
+        )
         encoded = self.encoder(merged, key=k_enc, inference=inference, batch_axis_name=batch_axis_name)
         return merged, encoded
 
@@ -130,11 +141,13 @@ class PbnLevel(eqx.Module):
         highway_nudge: Optional[Array] = None,
         memory_prior: Optional[Tuple[Array, float]] = None,
         dh_probe: Optional[Array] = None,
+        td_precision: Optional[Array] = None,
+        attention_gain: Optional[Array] = None,
         stop_grad_posterior_skip: bool = False,
         key: Optional[PRNGKeyArray] = None,
         inference: bool = False,
         batch_axis_name: Optional[str] = None,
-    ) -> Tuple[Array, Array, Array, Array, Array, Array, Optional[Tuple[Array, Array]]]:
+    ) -> Tuple[Array, Array, Array, Array, Array, Array, Optional[Tuple[Array, ...]]]:
         """Run Memory cell + Posterior fill-in + optional highway/memory-prior + Decoder + optional PrecisionHead.
 
         Returns:
@@ -155,7 +168,15 @@ class PbnLevel(eqx.Module):
             mem_out = mem_out + _channel_linear(self.memory.w_out, None, dh_probe)
 
         skip_in = jax.lax.stop_gradient(mem_out) if stop_grad_posterior_skip else mem_out
-        posterior = self.posterior_merge(skip_in, td_in, key=k_post, inference=inference)
+        posterior = call_merge(
+            self.posterior_merge,
+            skip_in,
+            td_in,
+            precision=td_precision,
+            attention=attention_gain,
+            key=k_post,
+            inference=inference,
+        )
 
         if highway_nudge is not None:
             posterior = posterior + highway_nudge
@@ -169,7 +190,10 @@ class PbnLevel(eqx.Module):
 
         decoded = self.decoder(posterior, key=k_dec, inference=inference, batch_axis_name=batch_axis_name)
         if self.precision_head is not None:
-            _, log_prec = self.precision_head(_spatial_mean(posterior))
+            if isinstance(self.precision_head, SpatialPrecisionHead):
+                _, log_prec = self.precision_head(posterior)
+            else:
+                _, log_prec = self.precision_head(_spatial_mean(posterior))
         else:
             log_prec = jnp.asarray(0.0, dtype=decoded.dtype)
 

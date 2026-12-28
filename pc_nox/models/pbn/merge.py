@@ -58,6 +58,8 @@ def _init_weight(in_c: int, out_c: int, key: PRNGKeyArray, scale: Optional[float
 class MergeBase(eqx.Module):
     """Base interface for all PBN Prior/Posterior fill-in merge layers."""
 
+    accepts_precision: bool = eqx.field(static=True, default=False)
+
     def __call__(
         self,
         primary: Array,
@@ -67,6 +69,29 @@ class MergeBase(eqx.Module):
         inference: bool = False,
     ) -> Array:
         raise NotImplementedError
+
+
+def call_merge(
+    merge: MergeBase,
+    primary: Array,
+    secondary: Array,
+    *,
+    precision: Optional[Array] = None,
+    attention: Optional[Array] = None,
+    key: Optional[PRNGKeyArray] = None,
+    inference: bool = False,
+) -> Array:
+    """Invoke a `MergeBase` passing `precision`/`attention` when supported."""
+    if getattr(merge, "accepts_precision", False):
+        return merge(
+            primary,
+            secondary,
+            precision=precision,
+            attention=attention,
+            key=key,
+            inference=inference,
+        )
+    return merge(primary, secondary, key=key, inference=inference)
 
 
 class PassThroughMerge(MergeBase):
@@ -245,6 +270,93 @@ class ConcatProjMerge(MergeBase):
         return _channel_linear(self.weight, self.bias, cat)
 
 
+class KalmanPrecisionMerge(MergeBase):
+    r"""Bayesian / Kalman precision-weighted fusion using learned `PrecisionHead`
+    and top-down `attention_gains` directly in the forward pass.
+
+    Given bottom-up input `primary` ($z_l^{(t)}$), top-down prior `secondary`
+    ($\hat{z}_l^{(t-1)}$), prior precision $\hat{\pi}_l = \exp(\log \hat{\pi}_l)$,
+    and attentional sensory gain $\gamma_{\text{att}} > 0$:
+        $$w_{\text{prior}} = \frac{\hat{\pi}_l}{\hat{\pi}_l + \gamma_{\text{att}}\,\pi_{\text{bu}}},
+          \qquad y = (1 - w_{\text{prior}})\,z_l^{(t)} + w_{\text{prior}}\,\hat{z}_l^{(t-1)}$$
+    where $\pi_{\text{bu}} = \exp(\log \pi_{\text{bu}})$ is a learnable per-channel
+    bottom-up baseline precision. When `precision` is omitted (e.g. `enable_precision=False`),
+    defaults cleanly to $\hat{\pi}_l = 1.0$.
+    """
+
+    log_bu_prec: Array
+    accepts_precision: bool = eqx.field(static=True)
+
+    def __init__(self, shape: Tuple[int, ...], *, init_log_bu_prec: float = 1.0):
+        c = shape[0]
+        self.log_bu_prec = jnp.full((c,), float(init_log_bu_prec), dtype=jnp.float32)
+        self.accepts_precision = True
+
+    def __call__(
+        self,
+        primary: Array,
+        secondary: Array,
+        *,
+        precision: Optional[Array] = None,
+        attention: Optional[Array] = None,
+        key: Optional[PRNGKeyArray] = None,
+        inference: bool = False,
+    ) -> Array:
+        bshape = (-1,) + (1,) * (primary.ndim - 1)
+        bu_prec = jnp.exp(jnp.clip(jnp.reshape(self.log_bu_prec, bshape), -4.0, 4.0))
+        if attention is not None:
+            bu_prec = bu_prec * jnp.maximum(jnp.asarray(attention, dtype=primary.dtype), 1e-4)
+        prior_prec = (
+            jnp.asarray(1.0, dtype=primary.dtype)
+            if precision is None
+            else jnp.maximum(jnp.asarray(precision, dtype=primary.dtype), 1e-4)
+        )
+        w_prior = prior_prec / (prior_prec + bu_prec)
+        return (1.0 - w_prior) * primary + w_prior * secondary
+
+
+class PrecisionErrorGateMerge(MergeBase):
+    r"""Non-destructive attentional precision-gated predictive modulation
+    (Feldman & Friston, 2010; Kanai et al., 2015).
+
+    Preserves bottom-up signal flow (avoiding classic PC subtraction's
+    information erasure) while amplifying high-precision, high-attention
+    prediction errors:
+        $$y = z_l^{(t)} + \alpha \odot \tanh\!\big(\log(\gamma_{\text{att}} \cdot \hat{\pi}_l)\big)
+              \odot (z_l^{(t)} - \hat{z}_l^{(t-1)})$$
+    """
+
+    alpha: Array
+    accepts_precision: bool = eqx.field(static=True)
+
+    def __init__(self, shape: Tuple[int, ...], *, init_alpha: float = 0.15):
+        c = shape[0]
+        self.alpha = jnp.full((c,), float(init_alpha), dtype=jnp.float32)
+        self.accepts_precision = True
+
+    def __call__(
+        self,
+        primary: Array,
+        secondary: Array,
+        *,
+        precision: Optional[Array] = None,
+        attention: Optional[Array] = None,
+        key: Optional[PRNGKeyArray] = None,
+        inference: bool = False,
+    ) -> Array:
+        bshape = (-1,) + (1,) * (primary.ndim - 1)
+        p_val = (
+            jnp.asarray(1.0, dtype=primary.dtype)
+            if precision is None
+            else jnp.maximum(jnp.asarray(precision, dtype=primary.dtype), 1e-4)
+        )
+        if attention is not None:
+            p_val = p_val * jnp.maximum(jnp.asarray(attention, dtype=primary.dtype), 1e-4)
+        gain = jnp.tanh(jnp.log(p_val))
+        a = jnp.clip(jnp.reshape(self.alpha, bshape), -0.5, 0.5)
+        return primary + a * gain * (primary - secondary)
+
+
 # --------------------------------------------------------------------------- #
 # Registry
 # --------------------------------------------------------------------------- #
@@ -310,6 +422,16 @@ def _build_precision_weighted(shape, key, opts) -> MergeBase:
 @register_merge("concat_proj")
 def _build_concat_proj(shape, key, opts) -> MergeBase:
     return ConcatProjMerge(shape, key=key)
+
+
+@register_merge("kalman_precision")
+def _build_kalman_precision(shape, key, opts) -> MergeBase:
+    return KalmanPrecisionMerge(shape, init_log_bu_prec=opts.get("init_log_bu_prec", 1.0))
+
+
+@register_merge("precision_error_gate")
+def _build_precision_error_gate(shape, key, opts) -> MergeBase:
+    return PrecisionErrorGateMerge(shape, init_alpha=opts.get("init_alpha", 0.15))
 
 
 def build_merge(

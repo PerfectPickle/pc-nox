@@ -41,6 +41,7 @@ def _forward_batch(
     key: Optional[PRNGKeyArray],
     inference: bool,
     control_inputs: Optional[Array] = None,
+    attention_gains: Optional[AttentionGains] = None,
 ) -> Tuple[PbnState, PbnSequenceOutputs]:
     """Run `model.forward_sequence` over a batch `(B, T, *input_shape)` under `vmap`."""
     batch_size = x_seq.shape[0]
@@ -49,13 +50,25 @@ def _forward_batch(
         batch_keys = jr.split(key, batch_size)
         return jax.vmap(
             lambda xb, sb, cb, kb: model.forward_sequence(
-                xb, state_init=sb, control_inputs=cb, key=kb, inference=False, batch_axis_name="batch"
+                xb,
+                state_init=sb,
+                control_inputs=cb,
+                attention_gains=attention_gains,
+                key=kb,
+                inference=False,
+                batch_axis_name="batch",
             ),
             axis_name="batch",
         )(x_seq, state0, control_inputs, batch_keys)
     return jax.vmap(
         lambda xb, sb, cb: model.forward_sequence(
-            xb, state_init=sb, control_inputs=cb, key=None, inference=True, batch_axis_name="batch"
+            xb,
+            state_init=sb,
+            control_inputs=cb,
+            attention_gains=attention_gains,
+            key=None,
+            inference=True,
+            batch_axis_name="batch",
         ),
         axis_name="batch",
     )(x_seq, state0, control_inputs)
@@ -84,7 +97,13 @@ def make_train_step(
         def loss_fn(m: PredictiveBrainNetwork):
             k_fwd, k_loss = jr.split(key, 2)
             state_final, outputs = _forward_batch(
-                m, x_seq, state_prev, key=k_fwd, inference=False, control_inputs=control_inputs
+                m,
+                x_seq,
+                state_prev,
+                key=k_fwd,
+                inference=False,
+                control_inputs=control_inputs,
+                attention_gains=attention_gains,
             )
             total_loss, metrics = m.compute_losses(
                 outputs,
@@ -126,7 +145,13 @@ def make_eval_step(
         intero_target: Optional[Array] = None,
     ):
         state_final, outputs = _forward_batch(
-            model, x_seq, state_prev, key=key, inference=inference, control_inputs=control_inputs
+            model,
+            x_seq,
+            state_prev,
+            key=key,
+            inference=inference,
+            control_inputs=control_inputs,
+            attention_gains=attention_gains,
         )
         _, metrics = model.compute_losses(
             outputs,
@@ -247,6 +272,7 @@ def make_online_tick(
                 state_in,
                 control_input=u_trans,
                 memory_priors=memory_priors,
+                attention_gains=attention_gains,
                 dh_probes=probes,
                 key=k_prev,
                 inference=False,
@@ -262,6 +288,7 @@ def make_online_tick(
                 state_for_curr,
                 control_input=u_curr,
                 memory_priors=memory_priors_curr,
+                attention_gains=attention_gains,
                 key=k_curr,
                 inference=True,
                 batch_axis_name=None,

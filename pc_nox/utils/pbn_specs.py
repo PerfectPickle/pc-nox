@@ -603,6 +603,8 @@ def make_agentic_pbn_config(
     intero_source: str = "multi_scale",
     enable_precision: bool = False,
     precision_granularity: str = "auto",
+    prior_merge: Optional[str] = None,
+    posterior_merge: Optional[str] = None,
     conv_decoder_kind: str = "conv_upsample",
     enable_eligibility_traces: bool = True,
     highway_alpha: Optional[float] = None,
@@ -739,6 +741,10 @@ def make_agentic_pbn_config(
         highway_grid_size=eff_highway_grid,
         enable_eligibility_traces=bool(enable_eligibility_traces),
     )
+    if prior_merge is not None:
+        merged_kwargs["prior_merge"] = str(prior_merge)
+    if posterior_merge is not None:
+        merged_kwargs["posterior_merge"] = str(posterior_merge)
     merged_kwargs.update(dict(config_kwargs or {}))
     return apply_pbn_variant(
         specs,

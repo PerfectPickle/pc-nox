@@ -606,6 +606,7 @@ def make_agentic_pbn_config(
     conv_decoder_kind: str = "conv_upsample",
     enable_eligibility_traces: bool = True,
     highway_alpha: Optional[float] = None,
+    highway_grid_size: Optional[int] = None,
     max_horizon: float = 32.0,
     dropout_rate: float = 0.05,
     prefix: str = "level",
@@ -721,6 +722,11 @@ def make_agentic_pbn_config(
     eff_highway_alpha = (
         (0.1 if len(specs) >= 4 else 0.0) if highway_alpha is None else float(highway_alpha)
     )
+    eff_highway_grid = (
+        (4 if (is_spatial and eff_highway_alpha > 0.0) else 1)
+        if highway_grid_size is None
+        else int(highway_grid_size)
+    )
     merged_kwargs: Dict[str, Any] = dict(
         dropout_rate=float(dropout_rate),
         action_dim=int(action_dim),
@@ -730,6 +736,7 @@ def make_agentic_pbn_config(
         enable_precision=bool(enable_precision),
         precision_granularity=eff_prec_gran,
         highway_alpha=eff_highway_alpha,
+        highway_grid_size=eff_highway_grid,
         enable_eligibility_traces=bool(enable_eligibility_traces),
     )
     merged_kwargs.update(dict(config_kwargs or {}))

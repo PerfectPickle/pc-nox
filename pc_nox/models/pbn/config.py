@@ -282,6 +282,7 @@ class PbnConfig:
     precision_hidden: Optional[int] = None
     highway_alpha: float = 0.0
     highway_seed: int = 0
+    highway_grid_size: int = 1
     enable_eligibility_traces: bool = False
 
     def __post_init__(self):
@@ -330,6 +331,8 @@ class PbnConfig:
             errs.append(f"highway_alpha must be finite and >= 0, got {self.highway_alpha!r}")
         if isinstance(self.highway_seed, bool) or not isinstance(self.highway_seed, int) or self.highway_seed < 0:
             errs.append(f"highway_seed must be a non-negative int, got {self.highway_seed!r}")
+        if isinstance(self.highway_grid_size, bool) or not isinstance(self.highway_grid_size, int) or self.highway_grid_size < 1:
+            errs.append(f"highway_grid_size must be a positive int, got {self.highway_grid_size!r}")
 
         if errs:
             raise ValueError("invalid PbnConfig:\n  - " + "\n  - ".join(errs))

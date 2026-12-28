@@ -123,11 +123,11 @@ class MemoryCellBase(eqx.Module):
         context: Optional[Array] = None,
         key: Optional[PRNGKeyArray] = None,
         inference: bool = False,
-    ) -> Tuple[Array, Array, Array, Optional[Tuple[Array, Array]]]:
+    ) -> Tuple[Array, Array, Array, Optional[Tuple[Array, ...]]]:
         """Run cell returning `(out, h_next, aux_loss, trace_info)`.
 
         Default delegates to `__call__` with zero `aux_loss` and `trace_info=None`.
-        Cells supporting local eligibility traces return `trace_info=(gate_mean, x_mean)`.
+        Cells supporting local eligibility traces return `trace_info=(keep_mean, gate_mean, x_mean)`.
         """
         sig_params = inspect.signature(self.__call__).parameters
         kwargs: Dict[str, Any] = {"key": key, "inference": inference}
@@ -228,16 +228,17 @@ class ContinuousGatedCell(MemoryCellBase):
         context: Optional[Array] = None,
         key: Optional[PRNGKeyArray] = None,
         inference: bool = False,
-    ) -> Tuple[Array, Array, Array, Optional[Tuple[Array, Array]]]:
+    ) -> Tuple[Array, Array, Array, Optional[Tuple[Array, ...]]]:
         x_proj = _channel_linear(self.w_in, self.b_in, x)
         gate = jnn.sigmoid(
             _channel_linear(self.w_gate_h, None, h_prev)
             + _channel_linear(self.w_gate_x, self.b_gate, x_proj)
         )
-        h_next = (1.0 - gate) * h_prev + gate * x_proj
+        eff_keep = 1.0 - gate
+        h_next = eff_keep * h_prev + gate * x_proj
         delta = _channel_linear(self.w_out, self.b_out, h_next)
         out = (x + delta) if self.residual else delta
-        trace_info = (_spatial_mean(gate), _spatial_mean(x))
+        trace_info = (_spatial_mean(eff_keep), _spatial_mean(gate), _spatial_mean(x))
         return out, h_next, jnp.asarray(0.0, dtype=x.dtype), trace_info
 
     def __call__(
@@ -426,13 +427,14 @@ class DpcGatedCell(MemoryCellBase):
             eff_keep = jnp.clip((1.0 - gate) * mod_gain, 0.0, 0.995)
             h_next = eff_keep * h_prev + gate * x_proj
         else:
-            h_next = (1.0 - gate) * h_trans + gate * x_proj
+            eff_keep = 1.0 - gate
+            h_next = eff_keep * h_trans + gate * x_proj
         delta = _channel_linear(self.w_out, self.b_out, h_next)
         if self.ctrl_out is not None and control_input is not None:
             efference = self.ctrl_out(jnp.reshape(control_input, (self.action_dim,)))
             delta = delta + _broadcast_channel(efference, delta.ndim)
         out = (x + delta) if self.residual else delta
-        trace_info = (_spatial_mean(gate), _spatial_mean(x))
+        trace_info = (_spatial_mean(eff_keep), _spatial_mean(gate), _spatial_mean(x))
         return out, h_next, jnp.asarray(0.0, dtype=x.dtype), trace_info
 
     def __call__(

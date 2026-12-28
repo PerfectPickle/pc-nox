@@ -369,3 +369,69 @@ class TestMultiHorizonAndActiveInference:
         )
         mu_pos, _ = st_pos.policy.mean_and_std(phi)
         assert float(jnp.mean(mu_pos - mu0)) > 1e-3
+
+    def test_untrusted_tier3_suppresses_posterior_injection_and_product_key_routes(self):
+        """1) Untrusted Tier-3 must suppress memory_priors blend instead of corrupting PBN posterior.
+        2) Product-Key (Tier 2.5) tracks its own EWMA and participates in routing/imagination.
+        3) rollout_pbn_imagination populates terminal_packed_latent distinct from initial prev_z."""
+        sys = build_pbn_system(
+            8,
+            widths=[8, 10, 6],
+            action_dim=2,
+            enable_product_key=True,
+            hier_config=PbnMemoryHierarchyConfig(control_timing="transition", adaptive_tier3_trust=True),
+            config_kwargs={"dropout_rate": 0.0},
+            key=jr.PRNGKey(121),
+        )
+        m, os_, hs = sys.model, sys.opt_state, sys.hier_state
+        for t in range(6):
+            x = jr.normal(jr.PRNGKey(130 + t), (8,))
+            u = jnp.array([1.0, -0.5]) if (t % 2 == 0) else jnp.array([-0.5, 1.0])
+            m, os_, hs, met, _ = sys.step_fn(m, os_, hs, x, control_input=u, key=jr.PRNGKey(140 + t))
+            assert jnp.isfinite(met["tier25_mse"])
+
+        # Simulate untrusted Tier-3 (tier3_hit_err_ewma >> tier1_on_t3_err_ewma) and untrusted Tier-2/2.5
+        import equinox as eqx
+        hs_bad = eqx.tree_at(
+            lambda h: (
+                h.tier3_hit_count,
+                h.tier3_hit_err_ewma,
+                h.tier1_on_t3_err_ewma,
+                h.tier2_lat_err_ewma,
+                h.tier25_lat_err_ewma,
+                h.tier1_lat_err_ewma,
+            ),
+            hs,
+            (
+                jnp.asarray(10, dtype=jnp.int32),
+                jnp.asarray(10.0, dtype=jnp.float32),
+                jnp.asarray(0.1, dtype=jnp.float32),
+                jnp.asarray(10.0, dtype=jnp.float32),
+                jnp.asarray(10.0, dtype=jnp.float32),
+                jnp.asarray(0.1, dtype=jnp.float32),
+            ),
+        )
+        x_next = jr.normal(jr.PRNGKey(150), (8,))
+        _, _, hs_after, _, _ = sys.step_fn(m, None, hs_bad, x_next, control_input=jnp.zeros(2), key=jr.PRNGKey(151))
+        # When all external tiers are untrusted, cached prior blend must be suppressed to 0.0!
+        for pr in hs_after.next_memory_priors:
+            if pr is not None:
+                assert float(pr[1]) == pytest.approx(0.0, abs=1e-6)
+
+        # Imagination rollout must populate terminal_packed_latent matching prev_z shape & evolving away from prev_z
+        ro = rollout_pbn_imagination(
+            m,
+            hs.tick_state.pbn_state,
+            horizon=3,
+            control_seq=jnp.ones((3, 2)),
+            x_init=x_next,
+            n_particles=2,
+            mc_dropout=False,
+            hier_state=hs,
+            hier_config=sys.hier_config,
+            latent_levels=sys.latent_levels,
+            key=jr.PRNGKey(152),
+        )
+        assert ro.terminal_packed_latent is not None
+        assert ro.terminal_packed_latent.shape == hs.prev_z.shape
+        assert not jnp.allclose(ro.terminal_packed_latent, hs.prev_z)

@@ -124,22 +124,34 @@ class PredictiveBrainNetwork(eqx.Module, ModelBase):
     def update_eligibility_state(
         self,
         traces: PbnEligibilityTraces,
-        trace_infos: Sequence[Optional[Tuple[Array, Array]]],
+        trace_infos: Sequence[Optional[Tuple[Array, ...]]],
     ) -> PbnEligibilityTraces:
         r"""Advance per-level memory eligibility traces by one tick:
 
-        $$E_t^{(W)} = (1 - \bar{g}_t) \odot E_{t-1}^{(W)} + \bar{g}_t \otimes \bar{x}_t, \qquad
-          E_t^{(b)} = (1 - \bar{g}_t) \odot E_{t-1}^{(b)} + \bar{g}_t.$$
+        $$E_t^{(W)} = \bar{k}_t \odot E_{t-1}^{(W)} + \bar{g}_t \otimes \bar{x}_t, \qquad
+          E_t^{(b)} = \bar{k}_t \odot E_{t-1}^{(b)} + \bar{g}_t,$$
+
+        where $\bar{k}_t$ is the exact effective retention factor (e.g.
+        $\operatorname{clip}((1 - g_t) m_t, 0, 0.995)$ in `DpcGatedCell` or
+        $1 - g_t$ in `ContinuousGatedCell`). Accepts both 3-tuples
+        `(keep_bar, gate_bar, x_bar)` and legacy 2-tuples `(gate_bar, x_bar)`.
         """
         updated: List[Optional[Tuple[Array, Array]]] = []
         for tr, info in zip(traces, trace_infos):
             if tr is None or info is None:
                 updated.append(tr)
             else:
-                g_bar, x_bar = jax.lax.stop_gradient(info[0]), jax.lax.stop_gradient(info[1])
+                if len(info) == 3:
+                    keep_bar = jax.lax.stop_gradient(info[0])
+                    g_bar = jax.lax.stop_gradient(info[1])
+                    x_bar = jax.lax.stop_gradient(info[2])
+                else:
+                    g_bar = jax.lax.stop_gradient(info[0])
+                    x_bar = jax.lax.stop_gradient(info[1])
+                    keep_bar = 1.0 - g_bar
                 e_w_prev, e_b_prev = tr
-                e_w = (1.0 - g_bar)[:, None] * e_w_prev + g_bar[:, None] * x_bar[None, :]
-                e_b = (1.0 - g_bar) * e_b_prev + g_bar
+                e_w = keep_bar[:, None] * e_w_prev + g_bar[:, None] * x_bar[None, :]
+                e_b = keep_bar * e_b_prev + g_bar
                 updated.append((e_w, e_b))
         return tuple(updated)
 
@@ -147,12 +159,47 @@ class PredictiveBrainNetwork(eqx.Module, ModelBase):
     # Fixed random stop-gradiented sensory error highways (PBN-native HEP)
     # ------------------------------------------------------------------ #
 
-    def _highway_projection(self, level_idx: int, src_c: int, dst_c: int, dtype) -> Array:
-        """Regenerate deterministic fixed random matrix $V_{0 \\to l} \\in \\mathbb{R}^{C_{l+1} \\times C_0}$."""
+    def _highway_projection(self, level_idx: int, src_dim: int, dst_c: int, dtype) -> Array:
+        """Regenerate deterministic fixed random matrix $V_{0 \\to l} \\in \\mathbb{R}^{C_{l+1} \\times d_{\\text{src}}}$."""
         base = jr.PRNGKey(int(self.config.highway_seed))
-        key = jr.fold_in(base, zlib.crc32(f"pbn_hw:{self.config.level_specs[level_idx].name}".encode()))
-        sigma = auto_highway_sigma(src_c)
-        return (sigma * jr.normal(key, (dst_c, src_c), dtype=dtype))
+        key = jr.fold_in(base, zlib.crc32(f"pbn_hw:{self.config.level_specs[level_idx].name}:{src_dim}".encode()))
+        sigma = auto_highway_sigma(src_dim)
+        return sigma * jr.normal(key, (dst_c, src_dim), dtype=dtype)
+
+    def _compute_highway_nudge(self, level_idx: int, sensory_err_raw: Array, target_shape: Tuple[int, ...], dtype) -> Array:
+        """Compute stop-gradiented spatially-aware 1-hop sensory error highway nudge.
+
+        For 3-D sensory inputs `(C, H, W)` with `highway_grid_size > 1`, pools
+        `e_0` to a coarse `(C, g, g)` spatial error grid:
+          * 3-D target levels `(C_l, H_l, W_l)` receive a spatially-aligned
+            projected error map resized cleanly to `(H_l, W_l)`.
+          * 1-D target levels `(C_l,)` receive a variance-preserving fixed random
+            projection of the flattened `(C * g * g,)` spatial error vector.
+        When `highway_grid_size == 1` or `e_0` is 1-D, preserves the exact
+        channel-mean projection behaviour.
+        """
+        cfg = self.config
+        dst_c = int(target_shape[0])
+        if sensory_err_raw.ndim == 3 and cfg.highway_grid_size > 1:
+            c0, h0, w0 = sensory_err_raw.shape
+            g_h = min(int(cfg.highway_grid_size), h0)
+            g_w = min(int(cfg.highway_grid_size), w0)
+            err_grid = jax.image.resize(sensory_err_raw, (c0, g_h, g_w), method="bilinear")
+            if len(target_shape) == 3:
+                v_mat = self._highway_projection(level_idx, c0, dst_c, dtype)
+                proj_grid = jnp.tensordot(v_mat, err_grid, axes=([1], [0]))  # (dst_c, g_h, g_w)
+                nudge_grid = cfg.highway_alpha * jnp.tanh(proj_grid)
+                if (g_h, g_w) != target_shape[1:]:
+                    return jax.image.resize(nudge_grid, target_shape, method="bilinear")
+                return nudge_grid
+            flat_err = jnp.reshape(err_grid, (-1,))
+            v_mat = self._highway_projection(level_idx, int(flat_err.shape[0]), dst_c, dtype)
+            return cfg.highway_alpha * jnp.tanh(v_mat @ flat_err)
+
+        err_vec = _spatial_mean(sensory_err_raw)
+        v_mat = self._highway_projection(level_idx, int(err_vec.shape[0]), dst_c, dtype)
+        nudge_vec = cfg.highway_alpha * jnp.tanh(v_mat @ err_vec)
+        return _broadcast_channel(nudge_vec, len(target_shape))
 
     # ------------------------------------------------------------------ #
     # Forward dynamics: single step & fused sequence scan
@@ -238,9 +285,9 @@ class PredictiveBrainNetwork(eqx.Module, ModelBase):
 
             raw_bu = enc_i
 
-        # Optional 1-hop sensory error highway vector (strictly stop-gradiented!)
+        # Optional 1-hop sensory error highway signal (strictly stop-gradiented!)
         use_hw = cfg.highway_alpha > 0.0 and n_levels > 1
-        sensory_err_vec = jax.lax.stop_gradient(_spatial_mean(prediction_errors[0])) if use_hw else None
+        sensory_err_sg = jax.lax.stop_gradient(prediction_errors[0]) if use_hw else None
 
         # 2. Top-down pass: level L - 1 -> 0
         memory_outputs: List[Optional[Array]] = [None] * n_levels
@@ -279,9 +326,7 @@ class PredictiveBrainNetwork(eqx.Module, ModelBase):
 
             hw_nudge = None
             if use_hw and i > 0:
-                v_mat = self._highway_projection(i, cfg.input_shape[0], spec.out_shape[0], enc_i.dtype)
-                nudge_vec = cfg.highway_alpha * jnp.tanh(v_mat @ sensory_err_vec)
-                hw_nudge = _broadcast_channel(nudge_vec, enc_i.ndim)
+                hw_nudge = self._compute_highway_nudge(i, sensory_err_sg, enc_i.shape, enc_i.dtype)
 
             mem_prior_i = None if memory_priors is None else memory_priors[i]
             dh_probe_i = None if dh_probes is None else dh_probes[i]

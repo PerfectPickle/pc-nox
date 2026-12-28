@@ -48,6 +48,7 @@ import jax.numpy as jnp
 import jax.random as jr
 from jaxtyping import Array, PRNGKeyArray
 
+from pc_nox.memory.product_key import query_product_key_memory
 from pc_nox.memory.titans_hope import query_titans_hope_memory
 from pc_nox.memory.whitened_sequence import query_whitened_sequence_memory
 from pc_nox.models.graph.bayesian_heads import (
@@ -393,6 +394,7 @@ class PbnImaginationRollout(NamedTuple):
     intero_mean: Optional[Array] = None       # (H, intero_dim)
     intero_mc_var: Optional[Array] = None     # (H, intero_dim)
     terminal_states: Optional[PbnState] = None  # batched (K, ...) terminal PbnState
+    terminal_packed_latent: Optional[Array] = None  # (z_dim,) mean terminal packed latent context
 
 
 def rollout_pbn_imagination(
@@ -446,24 +448,72 @@ def rollout_pbn_imagination(
     use_hier = (hier_state is not None) and (hier_config is not None) and (latent_levels is not None)
     levels = tuple(int(i) for i in latent_levels) if latent_levels is not None else ()
     z_init = hier_state.prev_z if use_hier else jnp.zeros((0,), dtype=x0.dtype)
+    h_init = hier_state.prev_h if use_hier else jnp.zeros((0,), dtype=x0.dtype)
+
+    if use_hier:
+        t3_warmup = hier_state.tier3_hit_count < jnp.asarray(2, dtype=jnp.int32)
+        t3_tr_ratio = jnp.where(
+            t3_warmup,
+            jnp.asarray(1.0, dtype=jnp.float32),
+            jnp.clip(
+                (hier_state.tier1_on_t3_err_ewma + 1e-6) / (hier_state.tier3_hit_err_ewma + 1e-6),
+                0.0,
+                1.0,
+            ),
+        )
+        t3_base_trusted = t3_warmup | (hier_state.tier3_hit_err_ewma <= hier_state.tier1_on_t3_err_ewma * 1.05)
+        t2_base_trusted = hier_state.tier2_lat_err_ewma <= hier_state.tier1_lat_err_ewma * 1.05
+        use_pk_hier = bool(hier_config.enable_product_key and hier_state.product_key is not None)
+        t25_base_trusted = (
+            (hier_state.product_key.steps >= jnp.asarray(2, dtype=jnp.int32))
+            & (hier_state.tier25_lat_err_ewma <= hier_state.tier1_lat_err_ewma * 1.05)
+            if use_pk_hier
+            else jnp.asarray(False)
+        )
+    else:
+        t3_tr_ratio = jnp.asarray(1.0, dtype=jnp.float32)
+        t3_base_trusted = jnp.asarray(False)
+        t2_base_trusted = jnp.asarray(False)
+        use_pk_hier = False
+        t25_base_trusted = jnp.asarray(False)
 
     def single_particle(p_key: PRNGKeyArray):
         step_keys = jr.split(p_key, h_int)
 
         def scan_body(carry, inp):
-            st, x_in, z_prev = carry
+            st, x_in, z_prev, h_prev_vec = carry
             k_step, u_step = inp
             mem_priors = None
             if use_hier:
-                h_approx = pack_pbn_memory_state(st, levels, hier_config)
-                mkey = build_pbn_memory_key(z_prev, u_step, model, hier_config, h_vec=h_approx)
+                # Phase-aligned (z_t, h_t, u_t) query matching `memory_hierarchy.py`!
+                mkey = build_pbn_memory_key(z_prev, u_step, model, hier_config, h_vec=h_prev_vec)
                 t3 = query_whitened_sequence_memory(hier_state.wmcahn, mkey, hier_config.wmcahn_config)
                 t2 = query_titans_hope_memory(hier_state.titans, mkey, hier_config.titans_config)
+                pk = (
+                    query_product_key_memory(hier_state.product_key, mkey, hier_config.product_key_config)
+                    if use_pk_hier
+                    else None
+                )
                 blend_max = float(hier_config.memory_blend or 0.4)
-                use_t3 = jnp.asarray(hier_config.enable_wmcahn) & t3.hit
-                use_t2 = (~use_t3) & jnp.asarray(hier_config.enable_titans_hope) & t2.ready
-                z_rec = jnp.where(use_t3, t3.value, t2.value)
-                b_val = jnp.where(use_t3, blend_max, jnp.where(use_t2, 0.5 * blend_max, 0.0))
+                t3_ok = (
+                    t3_base_trusted
+                    | (t3.confidence >= jnp.asarray(hier_config.tier3_override_similarity, dtype=jnp.float32))
+                    if hier_config.adaptive_tier3_trust
+                    else jnp.asarray(True)
+                )
+                use_t3 = jnp.asarray(hier_config.enable_wmcahn) & t3.hit & t3_ok
+                use_t25 = (~use_t3) & t25_base_trusted
+                use_t2 = (~use_t3) & (~use_t25) & jnp.asarray(hier_config.enable_titans_hope) & t2.ready & t2_base_trusted
+                z_rec = jnp.where(
+                    use_t3,
+                    t3.value,
+                    jnp.where(use_t25, pk.value if pk is not None else t2.value, t2.value),
+                )
+                b_val = jnp.where(
+                    use_t3,
+                    blend_max * t3_tr_ratio,
+                    jnp.where(use_t25 | use_t2, 0.5 * blend_max, 0.0),
+                )
                 mem_priors = unpack_pbn_context(z_rec, model, levels, b_val, hier_config)
 
             st_next, out = model.step(
@@ -486,7 +536,9 @@ def rollout_pbn_imagination(
                 else jnp.zeros((0,), dtype=obs_pred.dtype)
             )
             z_next = pack_pbn_context(out, model, levels, hier_config) if use_hier else z_prev
-            return (st_next, obs_pred, z_next), (obs_pred, alea_var, top_post, intero_p)
+            # Match `memory_hierarchy.py`: pair `z_{t+h}` with `st` (the pre-step context `h_{t+h-1}`)
+            h_next = pack_pbn_memory_state(st, levels, hier_config) if use_hier else h_prev_vec
+            return (st_next, obs_pred, z_next, h_next), (obs_pred, alea_var, top_post, intero_p)
 
         u_scan = ctrl_arr if ctrl_arr is not None else jnp.zeros((h_int, 0), dtype=x0.dtype)
         if ctrl_arr is None:
@@ -494,18 +546,19 @@ def rollout_pbn_imagination(
             def scan_body_no_ctrl(carry, k_step):
                 return scan_body(carry, (k_step, None))
 
-            (st_end, _, _), traj = jax.lax.scan(scan_body_no_ctrl, (state_init, x0, z_init), step_keys)
+            (st_end, _, z_end, _), traj = jax.lax.scan(scan_body_no_ctrl, (state_init, x0, z_init, h_init), step_keys)
         else:
-            (st_end, _, _), traj = jax.lax.scan(scan_body, (state_init, x0, z_init), (step_keys, u_scan))
-        return st_end, traj
+            (st_end, _, z_end, _), traj = jax.lax.scan(scan_body, (state_init, x0, z_init, h_init), (step_keys, u_scan))
+        return st_end, z_end, traj
 
     p_keys = jr.split(key, k_int)
-    term_states, (obs_p, alea_p, top_p, intero_p) = jax.vmap(single_particle)(p_keys)
+    term_states, z_end_p, (obs_p, alea_p, top_p, intero_p) = jax.vmap(single_particle)(p_keys)
 
     obs_mean = jnp.mean(obs_p, axis=0)
     obs_mc_var = jnp.var(obs_p, axis=0) if (mc_dropout and k_int > 1) else jnp.zeros_like(obs_mean)
     alea_mean = jnp.mean(alea_p, axis=0)
     top_mean = jnp.mean(top_p, axis=0)
+    term_packed = jnp.mean(z_end_p, axis=0) if use_hier else None
 
     has_intero = model.config.intero_dim > 0
     intero_particles = intero_p if has_intero else None
@@ -526,6 +579,7 @@ def rollout_pbn_imagination(
         intero_mean=intero_mean,
         intero_mc_var=intero_mc_var,
         terminal_states=term_states,
+        terminal_packed_latent=term_packed,
     )
 
 

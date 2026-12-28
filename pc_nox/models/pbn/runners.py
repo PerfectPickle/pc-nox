@@ -163,6 +163,7 @@ def make_online_tick(
     *,
     return_outputs: bool = False,
     return_prev_outputs: bool = False,
+    return_curr_state: bool = False,
     control_timing: str = "prev_step",
 ):
     """Build a JIT-compiled true $B=1, T=1$ online single-tick learning step.
@@ -196,6 +197,7 @@ def make_online_tick(
         attention_gains: Optional[AttentionGains] = None,
         intero_target: Optional[Array] = None,
         memory_priors=None,
+        memory_priors_curr=None,
     ):
         state_in = jax.lax.stop_gradient(tick_state.pbn_state)
         prev_x = jax.lax.stop_gradient(tick_state.prev_x)
@@ -255,11 +257,11 @@ def make_online_tick(
                 state_mid,
                 state_in,
             )
-            _, out_curr, _ = m._step_internal(
+            state_after_curr, out_curr, _ = m._step_internal(
                 x_t,
                 state_for_curr,
                 control_input=u_curr,
-                memory_priors=memory_priors,
+                memory_priors=memory_priors_curr,
                 key=k_curr,
                 inference=True,
                 batch_axis_name=None,
@@ -284,37 +286,68 @@ def make_online_tick(
             gated_metrics = jax.tree_util.tree_map(
                 lambda v: jnp.where(has_prev, v, jnp.zeros_like(v)), metrics
             )
-            out_ret = (
-                (out_curr, out_prev)
-                if (return_outputs and return_prev_outputs)
-                else (out_curr if return_outputs else None)
-            )
+            if return_curr_state:
+                out_ret = (
+                    (out_curr, out_prev, jax.lax.stop_gradient(state_after_curr))
+                    if (return_outputs and return_prev_outputs)
+                    else ((out_curr, jax.lax.stop_gradient(state_after_curr)) if return_outputs else jax.lax.stop_gradient(state_after_curr))
+                )
+            else:
+                out_ret = (
+                    (out_curr, out_prev)
+                    if (return_outputs and return_prev_outputs)
+                    else (out_curr if return_outputs else None)
+                )
             return gated_loss, (state_mid, gated_metrics, out_ret, trace_infos)
 
         (_, (state_mid, metrics, out_curr, trace_infos)), (grads, dh_grads) = eqx.filter_value_and_grad(
             loss_fn, has_aux=True
         )((model, dh_probes0))
 
-        # Exact local e-prop / tPC-E eligibility trace substitution on traceable memory cells
+        # Exact local e-prop / tPC-E eligibility trace augmentation on traceable memory cells:
+        # Keeps the exact live step-(t-1) gradient (preserving full spatial outer products on
+        # 3-D conv maps!) and adds the strictly historical traced component
+        # `delta_vec * (keep_bar * E_{t-2})`. For 1-D cells this equals `delta_vec * E_{t-1}`
+        # identically, while also honouring DPC `eff_keep = clip((1 - g) * mod_gain, 0, 0.995)`.
         traces_next = tick_state.eligibility_traces
         if use_traces:
-            traces_cand = model.update_eligibility_state(tick_state.eligibility_traces, trace_infos)
+            traces_prev = tick_state.eligibility_traces
+            traces_cand = model.update_eligibility_state(traces_prev, trace_infos)
             traces_next = jax.tree_util.tree_map(
                 lambda a, b: jnp.where(has_prev, a, b) if a is not None else None,
                 traces_cand,
-                tick_state.eligibility_traces,
+                traces_prev,
             )
             where_fns = []
             replacements = []
             for i, lvl in enumerate(model.levels):
-                if getattr(lvl.memory, "supports_trace", False) and traces_next[i] is not None and dh_grads[i] is not None:
+                if (
+                    getattr(lvl.memory, "supports_trace", False)
+                    and traces_prev[i] is not None
+                    and trace_infos[i] is not None
+                    and dh_grads[i] is not None
+                ):
                     delta_h = dh_grads[i]
-                    delta_vec = delta_h if delta_h.ndim == 1 else jnp.sum(delta_h, axis=tuple(range(1, delta_h.ndim)))
-                    e_w, e_b = traces_next[i]
+                    delta_vec = (
+                        delta_h
+                        if delta_h.ndim == 1
+                        else jnp.sum(delta_h, axis=tuple(range(1, delta_h.ndim)))
+                    )
+                    info_i = trace_infos[i]
+                    keep_bar = (
+                        jax.lax.stop_gradient(info_i[0])
+                        if len(info_i) == 3
+                        else (1.0 - jax.lax.stop_gradient(info_i[0]))
+                    )
+                    e_w_prev, e_b_prev = traces_prev[i]
+                    g_w_live = grads.levels[i].memory.w_in
+                    g_b_live = grads.levels[i].memory.b_in
+                    hist_w = delta_vec[:, None] * (keep_bar[:, None] * e_w_prev)
+                    hist_b = delta_vec * (keep_bar * e_b_prev)
                     where_fns.append(lambda g, idx=i: g.levels[idx].memory.w_in)
-                    replacements.append(delta_vec[:, None] * e_w)
+                    replacements.append(g_w_live + hist_w)
                     where_fns.append(lambda g, idx=i: g.levels[idx].memory.b_in)
-                    replacements.append(delta_vec * e_b)
+                    replacements.append(g_b_live + hist_b)
             if where_fns:
                 grads = eqx.tree_at(lambda g: tuple(fn(g) for fn in where_fns), grads, tuple(replacements))
 

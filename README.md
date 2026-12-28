@@ -36,6 +36,12 @@ A level-ordered, named graph of predictive-coding nodes supporting multi-tail br
   - *Tier-2.5 Sparse Memory+, Exception Memory, Flexible-Horizon `RNN-S` & Path Vectors* (`product_key.py`, `exception_and_rnns.py`, `whitened_sequence.py`): $\mathcal{O}(\sqrt{N})$ Product-Key Semantic Memory+ with semantic `(state, action)` split & PEER rank-1 modulator; precision-weighted exception-only episodic patching & consolidation graduation; single-matrix flexible-horizon `WhitenedRnnSuccessorState` with continuous $\gamma_R$ modulation; Non-Hebbian HD `PathVectorPolicyState` + rotating BTSP windows; plus W-MCAHN unit-variance $\sqrt{D}$ `auto_hopfield_beta`, `"l1"`/`"whitened_l1"` similarities, and `vendi_diversity_score`.
   - *Online Hybrid rSLDS, Proactive Maps & Allocentric Object Identity* (`hybrid_rslds.py`, `allocentric_and_mpc.py`): Online $B=1$ Nonparametric Hybrid rSLDS (`OnlineHybridRsldsState`) with first-exit Semi-MDP wakeups, interior subgoals ($\theta=0.7$), closed-loop DARE/LQR gains, velocity Laplace-BMR, Maxwell's Demon Dirichlet MI gating, proactive frontiers, signed edge unlearning & exact backward inductive reachability $H$; plus multi-view PoE allocentric identity (`AllocentricPoEState`, `MultiViewIdentityState`), occlusion-completing `LocalPartMemoryState`, `AffordanceSlotState`, `StructuralParticleEnsemble`, and Active MPC epistemic glimpse selection.
 
+### Predictive Brain Networks — `PredictiveBrainNetwork` ([docs/pbn.md](docs/pbn.md))
+A modular, fully PC-compliant hierarchical recurrent autoencoder framework (**Gütlin, Auksztulewicz, & Doerig, 2026**) built as a standalone `ModelBase` (`model_type="pbn"`):
+- **Pluggable Component Registries**: Independently swap or extend encoders (`conv_res`, `conv_simple`, `mlp`, `linear`), decoders (`conv_transpose`, `conv_upsample`, `mlp`, `linear`), posterior memory cells (`cgc` Continuous Gated Cell, `gru`, `none`), prior/posterior merge layers (`pass_through`, `subtract`, `add`, `weighted_add`, `gated`, `precision_weighted`, `concat_proj`), norms (`batch`, `layer`, `group`, `rms`, `none`), pairwise losses (`cpc` InfoNCE, `mse`, `mae`, `huber`, `cosine`, `none`), and encoder regularisers (`l1`, `l2`, `covariance`, `variance`).
+- **Fine-Grained Stop-Gradient Locality**: Six per-level/model-wide stop-gradient hooks (`stop_grad_bu_in`, `stop_grad_td_in`, `stop_grad_loss_target`, `stop_grad_prior_time`, `stop_grad_memory_time`, `stop_grad_posterior_skip`) plus presets for all six paper variants (`untrained`, `backprop`, `backprop_local_loss`, `local_gradients`, `local_gradients_subtract`, `classic_pc`).
+- **Probabilistic Uncertainty & Analysis**: Monte Carlo dropout uncertainty estimation (`mc_predict`; Gal & Ghahramani, 2016), Vision/Conv/MLP spec builders (`pc_nox.utils.pbn_specs`), batched & online streaming runners (`make_train_step`, `make_eval_step`, `make_online_step`, `extract_representations`), and per-level/per-component `grouped_pbn_optimiser`.
+
 ### Standalone Legacy / Reference Models
 - **tPC-H + tPC-E ([Ng-Kee-Kwong et al., 2026](https://www.biorxiv.org/content/10.64898/2026.07.09.737423v1))**: Hierarchical temporal PC with optional leaky integration and nonlinear eligibility traces (`"readout"` and `"accumulate"` modes), plus heterogeneous multi-loss observation layers.
 - **PCN**: Classic static multi-layer PCN.
@@ -55,7 +61,7 @@ A level-ordered, named graph of predictive-coding nodes supporting multi-tail br
 ## Planned Extensions
 
 1. Diffusion policies and hierarchical skill/option discovery.
-2. Predictive Brain Networks and oscillatory / complex-valued cortical phase dynamics.
+2. Oscillatory / complex-valued cortical phase dynamics in `GraphModel`.
 
 ---
 
@@ -141,3 +147,4 @@ pytest
 14. **Feldman, H., & Friston, K. (2010).** *Attention, uncertainty, and free-energy*. Frontiers in Human Neuroscience, 4, 215.
 15. **Tschantz, A., Koudahl, M., Linander, H., Da Costa, L., Heins, C., Beck, J., & Buckley, C. (2025).** *Bayesian predictive coding*. arXiv:2503.24016.
 16. **Heins, C., et al. (2025).** *AXIOM: Learning to play games in minutes with expanding object-centric models*. arXiv:2505.24784.
+17. **Gütlin, D., Auksztulewicz, R., & Doerig, A. (2026).** *Local learning is all you need: brain-aligned predictive coding networks*. arXiv:2610.37327.

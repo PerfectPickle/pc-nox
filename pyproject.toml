@@ -1,7 +1,7 @@
 [project]
 name = "pc-nox"
 version = "0.4.0"
-description = "Equinox / JAX implementations of deep, bidirectional, and temporal Predictive Coding architectures built around a unified GraphModel (tPC-H, DPC fusions, bPC, HEP, PC-ALM, Meta-PCN, 3-Tier + Tier-2.5 Product-Key Memory, Uncertainty Pillars, Cognitive Control & Reactive EFE, Online Hybrid rSLDS, Flexible-Horizon RNN-S & Allocentric Object Slots)."
+description = "Equinox / JAX implementations of deep, bidirectional, and temporal Predictive Coding architectures built around a unified GraphModel (tPC-H, DPC fusions, bPC, HEP, PC-ALM, Meta-PCN, 3-Tier + Tier-2.5 Product-Key Memory, Uncertainty Pillars, Cognitive Control & Reactive EFE, Online Hybrid rSLDS, Flexible-Horizon RNN-S & Allocentric Object Slots) and modular Predictive Brain Networks (PBN)."
 readme = "README.md"
 requires-python = ">=3.12,<3.13"
 license = "MIT"
@@ -28,7 +28,9 @@ keywords = [
     "continual-learning",
     "bayesian-model-reduction",
     "successor-features",
-    "object-centric-learning"
+    "object-centric-learning",
+    "predictive-brain-networks",
+    "contrastive-predictive-coding"
 ]
 classifiers = [
     "Intended Audience :: Developers",

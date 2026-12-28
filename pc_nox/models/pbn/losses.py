@@ -28,13 +28,15 @@ Encoder regularisers (`ENC_REG_REGISTRY`, `@register_encoder_reg`):
   * `"variance"`  : VICReg-style hinge variance floor (`gamma`, `eps`).
 """
 
-from typing import Any, Callable, Dict, Mapping
+from typing import Any, Callable, Dict, Mapping, Optional
 
 import jax
 import jax.nn as jnn
 import jax.numpy as jnp
 import optax
-from jaxtyping import Array
+from jaxtyping import Array, PRNGKeyArray
+
+from .sigreg import batched_sigreg
 
 LossFn = Callable[..., Array]
 EncoderRegFn = Callable[..., Array]
@@ -250,6 +252,40 @@ def enc_reg_variance(z: Array, *, gamma: float = 1.0, eps: float = 1e-4, **_opts
     return jnp.mean(jnn.relu(float(gamma) - std))
 
 
+@register_encoder_reg("sigreg")
+def enc_reg_sigreg(
+    z: Array,
+    *,
+    num_slices: int = 128,
+    n_knots: int = 17,
+    t_max: float = 5.0,
+    key: Optional[PRNGKeyArray] = None,
+    seed: int = 0,
+    scale_by_n: bool = True,
+    **_opts,
+) -> Array:
+    """Batched Sketched Isotropic Gaussian Regulariser (LeJEPA Alg. 1 / LeWorldModel Eq. 2)."""
+    return batched_sigreg(
+        z,
+        num_slices=num_slices,
+        n_knots=n_knots,
+        t_max=t_max,
+        key=key,
+        seed=seed,
+        scale_by_n=scale_by_n,
+    )
+
+
+def _online_sigreg_placeholder(z: Array, **_opts) -> Array:
+    """Online SIGReg variants are evaluated step-by-step inside `PredictiveBrainNetwork.step`."""
+    return jnp.asarray(0.0, dtype=z.dtype)
+
+
+register_encoder_reg("online_sigreg_ema")(_online_sigreg_placeholder)
+register_encoder_reg("online_sigreg_reservoir")(_online_sigreg_placeholder)
+register_encoder_reg("online_sigreg_hybrid")(_online_sigreg_placeholder)
+
+
 def prod_tail(shape) -> int:
     out = 1
     for s in shape:
@@ -277,6 +313,8 @@ def compute_encoder_reg(
     name: str,
     z: Array,
     options: Mapping[str, Any] = (),
+    *,
+    key: Optional[PRNGKeyArray] = None,
 ) -> Array:
     """Evaluate a registered encoder regulariser by name."""
     try:
@@ -285,4 +323,7 @@ def compute_encoder_reg(
         raise KeyError(
             f"unknown encoder regulariser {name!r}; registered: {sorted(ENC_REG_REGISTRY)}"
         ) from None
-    return fn(z, **dict(options))
+    opts = dict(options)
+    if key is not None:
+        opts.setdefault("key", key)
+    return fn(z, **opts)

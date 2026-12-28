@@ -20,7 +20,7 @@ import optax
 from jaxtyping import Array, PRNGKeyArray
 
 from .model import PredictiveBrainNetwork
-from .state import PbnSequenceOutputs, PbnState
+from .state import OnlineTickState, PbnSequenceOutputs, PbnState
 
 
 def zero_states(model_or_config, batch_size: Optional[int] = None) -> PbnState:
@@ -92,8 +92,11 @@ def make_train_step(
         state_prev: Optional[PbnState] = None,
     ):
         def loss_fn(m: PredictiveBrainNetwork):
-            state_final, outputs = _forward_batch(m, x_seq, state_prev, key=key, inference=False)
-            total_loss, metrics = m.compute_losses(outputs, score_initial_step=score_initial_step)
+            k_fwd, k_loss = jr.split(key, 2)
+            state_final, outputs = _forward_batch(m, x_seq, state_prev, key=k_fwd, inference=False)
+            total_loss, metrics = m.compute_losses(
+                outputs, score_initial_step=score_initial_step, key=k_loss
+            )
             return total_loss, (state_final, metrics, outputs if return_outputs else None)
 
         (_, (state_final, metrics, outputs)), grads = eqx.filter_value_and_grad(
@@ -141,6 +144,125 @@ def make_eval_step(
         return state_final, metrics, (outputs if return_outputs else None)
 
     return eval_step
+
+
+def init_online_tick_state(model_or_config) -> OnlineTickState:
+    """Initialise an unbatched ``OnlineTickState`` for ``make_online_tick``."""
+    config = getattr(model_or_config, "config", model_or_config)
+    return OnlineTickState(
+        pbn_state=zero_states(config, batch_size=None),
+        prev_x=jnp.zeros(config.input_shape, dtype=jnp.float32),
+        has_prev=jnp.asarray(False),
+    )
+
+
+def make_online_tick(
+    param_optim: optax.GradientTransformation,
+    *,
+    return_outputs: bool = False,
+):
+    """Build a JIT-compiled true $B=1, T=1$ online single-tick learning step.
+
+    Designed for online continual-learning agents, CTM-style agentic neuron
+    units, and real-time streaming loops with zero batching overhead:
+      * Takes ONE unbatched observation ``x_t`` of shape ``config.input_shape``
+        and an ``OnlineTickState`` (from ``init_online_tick_state``).
+      * On tick 0 (``has_prev=False``), records ``x_0`` and emits a live
+        initial prediction without applying a weight update.
+      * On every tick $t \\ge 1$, evaluates the exact single-step transition
+        ``prev_x -> x_t`` from ``sg(tick_state.pbn_state)``:
+          1. Live step on ``prev_x`` produces live predictions
+             $\\hat{z}_l^{(t-1)}$, live online SIGReg loss, and ``state_mid``
+             (advancing priors, memories, and SIGReg states exactly once for
+             ``prev_x``).
+          2. Target step on ``x_t`` produces $z_l^{(t)}$ (scoring
+             ``prior_loss`` against live $\\hat{z}_l^{(t-1)}$) and the live
+             prediction $\\hat{z}_l^{(t)}$ for the next observation.
+          3. Applies one local gradient update and carries
+             ``OnlineTickState(sg(state_mid), x_t, True)`` to tick $t + 1$.
+
+    Returns:
+        ``online_tick(model, opt_state, x_t, tick_state, *, key)`` ->
+        ``(model, opt_state, tick_state_next, metrics, outputs_curr)``.
+    """
+
+    @eqx.filter_jit
+    def online_tick(
+        model: PredictiveBrainNetwork,
+        opt_state: optax.OptState,
+        x_t: Array,
+        tick_state: OnlineTickState,
+        *,
+        key: PRNGKeyArray,
+    ):
+        state_in = jax.lax.stop_gradient(tick_state.pbn_state)
+        prev_x = jax.lax.stop_gradient(tick_state.prev_x)
+        has_prev = tick_state.has_prev
+
+        def loss_fn(m: PredictiveBrainNetwork):
+            k_prev, k_curr, k_loss = jr.split(key, 3)
+            # Live step for prev_x (advances recurrent & online SIGReg state once)
+            state_mid, out_prev = m.step(
+                prev_x, state_in, key=k_prev, inference=False, batch_axis_name=None
+            )
+            # Step for x_t from state_mid: out_curr.priors == out_prev.decoder_outputs (live!)
+            # Pass inference=True on the target encode only for SIGReg state so x_t's
+            # SIGReg state is NOT double-counted (it will be updated when x_t becomes prev_x).
+            _, out_curr = m.step(
+                x_t, state_mid, key=k_curr, inference=True, batch_axis_name=None
+            )
+            # Combine: prior_loss compares live out_prev.decoder_outputs (= out_curr.priors)
+            # against out_curr.bu_inputs (= z_t), while online_reg_losses & posterior come from out_prev.
+            combined_out = out_curr._replace(
+                encoder_outputs=out_prev.encoder_outputs,
+                memory_outputs=out_prev.memory_outputs,
+                td_inputs=out_prev.td_inputs,
+                posteriors=out_prev.posteriors,
+                online_reg_losses=out_prev.online_reg_losses,
+            )
+            total_loss, metrics = m.compute_losses(
+                combined_out, score_initial_step=True, key=k_loss
+            )
+            # Zero loss on tick 0 when no previous observation exists yet.
+            gated_loss = jnp.where(has_prev, total_loss, jnp.asarray(0.0, dtype=total_loss.dtype))
+            gated_metrics = jax.tree_util.tree_map(
+                lambda v: jnp.where(has_prev, v, jnp.zeros_like(v)), metrics
+            )
+            return gated_loss, (state_mid, gated_metrics, out_curr if return_outputs else None)
+
+        (_, (state_mid, metrics, out_curr)), grads = eqx.filter_value_and_grad(
+            loss_fn, has_aux=True
+        )(model)
+
+        # Apply parameter update only when has_prev is True (ticks >= 1).
+        params = eqx.filter(model, eqx.is_array)
+        updates, opt_state_cand = param_optim.update(grads, opt_state, params)
+        model_cand = eqx.apply_updates(model, updates).postprocess_params()
+
+        model_next = jax.tree_util.tree_map(
+            lambda a, b: jnp.where(has_prev, a, b) if eqx.is_array(a) else a,
+            model_cand,
+            model,
+        )
+        opt_state_next = jax.tree_util.tree_map(
+            lambda a, b: jnp.where(has_prev, a, b) if eqx.is_array(a) else a,
+            opt_state_cand,
+            opt_state,
+        )
+        # On tick 0 (has_prev=False), keep initial zero pbn_state so tick 1 runs step(x_0, zero_state) cleanly!
+        pbn_state_next = jax.tree_util.tree_map(
+            lambda a, b: jnp.where(has_prev, jax.lax.stop_gradient(a), b),
+            state_mid,
+            state_in,
+        )
+        tick_state_next = OnlineTickState(
+            pbn_state=pbn_state_next,
+            prev_x=jax.lax.stop_gradient(x_t),
+            has_prev=jnp.asarray(True),
+        )
+        return model_next, opt_state_next, tick_state_next, metrics, out_curr
+
+    return online_tick
 
 
 def make_online_step(

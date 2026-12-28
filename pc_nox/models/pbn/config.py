@@ -140,7 +140,7 @@ class PbnLevelSpec:
     posterior_loss: Optional[str] = None
     posterior_loss_weight: float = 0.0
     encoder_reg: Optional[str] = None
-    encoder_reg_weight: float = 0.0
+    encoder_reg_weight: Optional[float] = None
     act_fn: Optional[str] = None
     norm: Optional[str] = None
     dropout_rate: Optional[float] = None
@@ -191,10 +191,13 @@ class PbnLevelSpec:
             val = getattr(self, kname)
             if not isinstance(val, str) or not val:
                 errs.append(f"{kname} must be a non-empty string, got {val!r}")
-        for wname in ("prior_loss_weight", "posterior_loss_weight", "encoder_reg_weight"):
+        for wname in ("prior_loss_weight", "posterior_loss_weight"):
             val = getattr(self, wname)
             if not math.isfinite(val) or val < 0.0:
                 errs.append(f"{wname} must be finite and >= 0, got {val!r}")
+        if self.encoder_reg_weight is not None:
+            if not math.isfinite(self.encoder_reg_weight) or self.encoder_reg_weight < 0.0:
+                errs.append(f"encoder_reg_weight must be finite and >= 0, got {self.encoder_reg_weight!r}")
         if self.dropout_rate is not None:
             if not math.isfinite(self.dropout_rate) or not (0.0 <= self.dropout_rate < 1.0):
                 errs.append(f"dropout_rate must be in [0, 1), got {self.dropout_rate!r}")
@@ -246,17 +249,18 @@ class PbnConfig:
     memory_kind: str = "cgc"
     prior_merge: str = "pass_through"
     posterior_merge: str = "add"
-    prior_loss: str = "cpc"
+    prior_loss: str = "mse"
     posterior_loss: str = "none"
-    encoder_reg: str = "none"
+    encoder_reg: str = "online_sigreg_ema"
+    encoder_reg_weight: float = 0.1
     act_fn: str = "gelu"
-    norm: str = "batch"
+    norm: str = "rms"
     dropout_rate: float = 0.1
     stop_grad_bu_in: bool = True
     stop_grad_td_in: bool = True
     stop_grad_loss_target: bool = True
-    stop_grad_prior_time: bool = False
-    stop_grad_memory_time: bool = False
+    stop_grad_prior_time: bool = True
+    stop_grad_memory_time: bool = True
     stop_grad_posterior_skip: bool = False
     top_td_source: str = "encoder"
     weight_decay: float = 0.0
@@ -287,6 +291,8 @@ class PbnConfig:
             errs.append(f"top_td_source={self.top_td_source!r} not in {_TOP_TD_SOURCES}")
         if not math.isfinite(self.weight_decay) or self.weight_decay < 0.0:
             errs.append(f"weight_decay must be finite and >= 0, got {self.weight_decay!r}")
+        if not math.isfinite(self.encoder_reg_weight) or self.encoder_reg_weight < 0.0:
+            errs.append(f"encoder_reg_weight must be finite and >= 0, got {self.encoder_reg_weight!r}")
 
         if errs:
             raise ValueError("invalid PbnConfig:\n  - " + "\n  - ".join(errs))

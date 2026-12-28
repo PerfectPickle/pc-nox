@@ -209,7 +209,7 @@ class TestGradientLocality:
         s0 = m_t.init_state()
 
         def loss_wrt_h0(h0_val):
-            st = PbnState(priors=s0.priors, memories=(h0_val,))
+            st = s0._replace(memories=(h0_val,))
             _, outs = m_t.forward_sequence(x_single, state_init=st, inference=True)
             return jnp.sum(outs.decoder_outputs[0][-1] ** 2)
 
@@ -248,11 +248,11 @@ class TestPopulationsAndTopDownInfluence:
             [8, 6, 4], variant="local_gradients", mem_dim=4, config_kwargs={"norm": "layer", "dropout_rate": 0.0}
         )
         m1 = PredictiveBrainNetwork(cfg, key=jr.PRNGKey(0))
-        # Perturb ONLY level 1's decoder weights
+        # Perturb ONLY level 1's decoder output weights
         m2 = eqx.tree_at(
-            lambda m: m.levels[1].decoder.layers[0].weight,
+            lambda m: m.levels[1].decoder.layers[-1].weight,
             m1,
-            m1.levels[1].decoder.layers[0].weight + 2.0,
+            m1.levels[1].decoder.layers[-1].weight + jr.normal(jr.PRNGKey(99), m1.levels[1].decoder.layers[-1].weight.shape),
         )
         x = jr.normal(jr.PRNGKey(1), (4, 8))
         _, out1 = m1.forward_sequence(x, inference=True)

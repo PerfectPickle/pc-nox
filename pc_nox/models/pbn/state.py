@@ -12,6 +12,8 @@ from typing import NamedTuple, Optional, Tuple
 
 from jaxtyping import Array
 
+from .sigreg import SigRegState
+
 
 class PbnState(NamedTuple):
     """Recurrent carry state of a ``PredictiveBrainNetwork`` between time steps.
@@ -25,10 +27,14 @@ class PbnState(NamedTuple):
             ordered bottom-to-top ``(0, ..., L-1)``. Stateless memory cells
             (``"none"``) store a zero-length ``(0,)`` array so the PyTree
             remains homogeneous and serialisable.
+        sigreg_states: Per-level carried online SIGReg state (running EMA-ECF
+            or novelty-gated reservoir buffer). Stateless regularisers store
+            empty ``(0,)`` / ``(0, 0)`` arrays so checkpointing remains uniform.
     """
 
     priors: Tuple[Array, ...]
     memories: Tuple[Array, ...]
+    sigreg_states: Tuple[SigRegState, ...]
 
 
 class PbnStepOutputs(NamedTuple):
@@ -66,11 +72,32 @@ class PbnStepOutputs(NamedTuple):
     posteriors: Tuple[Array, ...]
     decoder_outputs: Tuple[Array, ...]
     prediction_errors: Tuple[Array, ...]
+    online_reg_losses: Tuple[Array, ...]
 
 
 # Sequence outputs have the exact same fields as `PbnStepOutputs`, stacked along
 # the time axis (shape `(T, ...)` unbatched, or `(B, T, ...)` when batched).
 PbnSequenceOutputs = PbnStepOutputs
+
+
+class OnlineTickState(NamedTuple):
+    """Carried state for true $B=1, T=1$ online single-tick PBN learning.
+
+    Stores the detached ``PbnState`` from before the previous observation
+    together with the previous observation ``prev_x`` so that when a new
+    observation ``x_t`` arrives, the single transition ``prev_x -> x_t`` is
+    differentiated live without any unbounded BPTT or batching.
+
+    Attributes:
+        pbn_state: Recurrent ``PbnState`` prior to ``prev_x``.
+        prev_x: Most recent observation $x_{t-1}$ of shape ``config.input_shape``.
+        has_prev: Scalar bool array (``False`` before the first tick, ``True``
+            thereafter).
+    """
+
+    pbn_state: PbnState
+    prev_x: Array
+    has_prev: Array
 
 
 class McDropoutPrediction(NamedTuple):

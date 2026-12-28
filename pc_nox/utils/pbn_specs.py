@@ -1,24 +1,24 @@
 """utils/pbn_specs.py
 
-Composable spec builders and paper presets for ``PredictiveBrainNetwork``
-(mirroring ``pc_nox.utils.node_specs``).
+Composable spec builders, online-first defaults, and optional batched / paper
+presets for ``PredictiveBrainNetwork`` (mirroring ``pc_nox.utils.node_specs``).
 
-Provides:
-  * ``replace_level_specs``: immutable updates to selected ``PbnLevelSpec``s.
-  * ``apply_pbn_variant``  : applies any of the six canonical PC-compliance
-                             conditions from Table 1 & Figure 6 of Gütlin,
-                             Auksztulewicz, & Doerig (2026):
-                               - ``"untrained"``
-                               - ``"backprop"``
-                               - ``"backprop_local_loss"``
-                               - ``"local_gradients"`` (principal PC-compliant)
-                               - ``"local_gradients_subtract"``
-                               - ``"classic_pc"``
-  * ``make_mlp_pbn_config``   : vector-sequence PBN hierarchy.
-  * ``make_conv_pbn_config``  : custom spatial + dense PBN hierarchy.
-  * ``make_vision_pbn_config``: the 5-level Vision PBN from Figure 6 & Methods
-                                p. 16 in ``"paper"``, ``"small"``, or ``"tiny"``
-                                scales.
+Design philosophy:
+  * **Online-first defaults** (``variant="online_local"``): true $B=1, T=1$
+    continual learning with strictly local spatial & temporal gradients,
+    ``prior_loss="mse"``, ``norm="rms"`` (zero batch-axis dependency),
+    unconstrained linear encoder heads, and novelty-gated Online SIGReg
+    (``sigreg_mode="ema"`` by default; also supports ``"reservoir"`` and
+    ``"hybrid"``).
+  * **Optional batched & paper modes**:
+      - ``variant="batched_sigreg"``: LeWorldModel-style batched ``mse + sigreg``
+        with local gradients.
+      - ``make_batched_mlp_pbn_config`` / ``make_batched_conv_pbn_config``:
+        convenience wrappers for offline minibatch sequence training.
+      - All six canonical Vision PBN paper variants from Table 1 & Figure 6
+        (``"untrained"``, ``"backprop"``, ``"backprop_local_loss"``,
+        ``"local_gradients"``, ``"local_gradients_subtract"``, ``"classic_pc"``),
+        plus ``make_vision_pbn_config(..., mode="paper_batched")``.
 """
 
 from dataclasses import replace
@@ -29,7 +29,15 @@ from pc_nox.models.pbn.config import PbnConfig, PbnLevelSpec
 Shape = Union[int, Tuple[int, ...]]
 LevelSelector = Union[str, Iterable[str], Callable[[PbnLevelSpec], bool]]
 
-PBN_VARIANTS = (
+SIGREG_MODE_MAP: Dict[str, str] = {
+    "ema": "online_sigreg_ema",
+    "reservoir": "online_sigreg_reservoir",
+    "hybrid": "online_sigreg_hybrid",
+    "batched": "sigreg",
+    "none": "none",
+}
+
+PAPER_PBN_VARIANTS = (
     "untrained",
     "backprop",
     "backprop_local_loss",
@@ -37,6 +45,20 @@ PBN_VARIANTS = (
     "local_gradients_subtract",
     "classic_pc",
 )
+
+PBN_VARIANTS = (
+    "online_local",
+    "batched_sigreg",
+    *PAPER_PBN_VARIANTS,
+)
+
+
+def resolve_sigreg_mode(sigreg_mode: str) -> str:
+    """Resolve shorthand ``'ema' | 'reservoir' | 'hybrid' | 'batched' | 'none'``
+    (or a full registered name) to its ``ENC_REG_REGISTRY`` key."""
+    if sigreg_mode in SIGREG_MODE_MAP:
+        return SIGREG_MODE_MAP[sigreg_mode]
+    return sigreg_mode
 
 
 def _select_levels(specs: Sequence[PbnLevelSpec], where: LevelSelector) -> frozenset:
@@ -61,42 +83,31 @@ def replace_level_specs(
 
 def apply_pbn_variant(
     specs: Sequence[PbnLevelSpec],
-    variant: str = "local_gradients",
+    variant: str = "online_local",
     *,
+    sigreg_mode: str = "ema",
+    sigreg_weight: float = 0.1,
+    sigreg_options: Optional[Mapping[str, Any]] = None,
     sensory_loss: str = "mse",
     latent_loss: str = "cpc",
     memory_kind: str = "cgc",
     config_kwargs: Optional[Mapping[str, Any]] = None,
 ) -> PbnConfig:
-    """Build a ``PbnConfig`` configured for one of the paper's six PBN variants (Table 1, Fig. 6).
+    """Build a ``PbnConfig`` for an online-first or batched/paper PBN variant.
 
     Variants:
-      * ``"untrained"``: No training losses (all ``prior_loss="none"``),
-        architecture baseline.
-      * ``"backprop"``: End-to-end backpropagation with ``sensory_loss`` (MSE)
-        at level 0, ``"none"`` at intermediate levels, and ``latent_loss`` (CPC)
-        at the topmost level; all stop-gradients disabled.
-      * ``"backprop_local_loss"``: ``sensory_loss`` at level 0 and ``latent_loss``
-        at every higher level, with cross-level gradients still enabled.
-      * ``"local_gradients"``: Principal fully PC-compliant variant — local
-        losses at every level + cross-level stop-gradients enabled
-        (``stop_grad_bu_in=True``, ``stop_grad_td_in=True``,
-        ``stop_grad_loss_target=True``).
-      * ``"local_gradients_subtract"``: Same as ``"local_gradients"`` with
-        explicit top-down prior subtraction (``prior_merge="subtract"``).
-      * ``"classic_pc"``: Classic Rao & Ballard approximation — local ``"mse"``
-        at every level, strictly local gradients, explicit prior subtraction
-        (``prior_merge="subtract"``), and no posterior memory cell
-        (``memory_kind="none"``).
-
-    Args:
-        specs: Base sequence of ``PbnLevelSpec`` (ordered bottom-to-top).
-        variant: One of ``PBN_VARIANTS``.
-        sensory_loss: Loss at level 0 for non-untrained, non-classic-PC variants
-            (default ``"mse"`` for pixel/sensory reconstruction).
-        latent_loss: Loss at levels ``1..L-1`` (default ``"cpc"``).
-        memory_kind: Memory cell used for non-classic-PC variants (default ``"cgc"``).
-        config_kwargs: Extra ``PbnConfig`` keyword overrides.
+      * ``"online_local"`` *(default)*: Online $B=1$ continual-learning mode —
+        ``prior_loss="mse"`` at every level, ``encoder_reg=resolve_sigreg_mode(sigreg_mode)``
+        (default ``"online_sigreg_ema"``), ``norm="rms"``, ``memory_kind="cgc"``,
+        and strictly local spatial + 1-tick temporal stop-gradients.
+      * ``"batched_sigreg"``: Offline minibatch LeWorldModel-style PBN —
+        ``prior_loss="mse"`` + batched ``encoder_reg="sigreg"``, local spatial
+        gradients, multi-step temporal gradients enabled within sequence chunks.
+      * ``"untrained"``, ``"backprop"``, ``"backprop_local_loss"``,
+        ``"local_gradients"``, ``"local_gradients_subtract"``, ``"classic_pc"``:
+        The six canonical variants from Table 1 & Figure 6 of Gütlin et al. (2026)
+        (defaulting to ``encoder_reg="none"`` and ``norm="batch"`` unless
+        overridden via ``config_kwargs``).
     """
     if variant not in PBN_VARIANTS:
         raise ValueError(f"variant must be one of {PBN_VARIANTS}, got {variant!r}")
@@ -105,16 +116,70 @@ def apply_pbn_variant(
         raise ValueError("specs must not be empty")
     n = len(specs_tuple)
 
-    if variant == "untrained":
-        new_specs = tuple(replace(s, prior_loss="none") for s in specs_tuple)
+    if variant == "online_local":
+        enc_reg_name = resolve_sigreg_mode(sigreg_mode)
+        sr_opts = dict(sigreg_options or {})
+        new_specs = tuple(
+            replace(
+                s,
+                prior_loss=sensory_loss,
+                encoder_reg_options=(sr_opts if sr_opts else s.encoder_reg_options),
+            )
+            for s in specs_tuple
+        )
         defaults: Dict[str, Any] = dict(
             memory_kind=memory_kind,
             prior_merge="pass_through",
             posterior_merge="add",
-            prior_loss="none",
+            prior_loss=sensory_loss,
+            encoder_reg=enc_reg_name,
+            encoder_reg_weight=float(sigreg_weight),
+            norm="rms",
             stop_grad_bu_in=True,
             stop_grad_td_in=True,
             stop_grad_loss_target=True,
+            stop_grad_prior_time=True,
+            stop_grad_memory_time=True,
+        )
+    elif variant == "batched_sigreg":
+        sr_opts = dict(sigreg_options or {})
+        new_specs = tuple(
+            replace(
+                s,
+                prior_loss=sensory_loss,
+                encoder_reg_options=(sr_opts if sr_opts else s.encoder_reg_options),
+            )
+            for s in specs_tuple
+        )
+        defaults = dict(
+            memory_kind=memory_kind,
+            prior_merge="pass_through",
+            posterior_merge="add",
+            prior_loss=sensory_loss,
+            encoder_reg="sigreg",
+            encoder_reg_weight=float(sigreg_weight),
+            norm="rms",
+            stop_grad_bu_in=True,
+            stop_grad_td_in=True,
+            stop_grad_loss_target=True,
+            stop_grad_prior_time=False,
+            stop_grad_memory_time=False,
+        )
+    elif variant == "untrained":
+        new_specs = tuple(replace(s, prior_loss="none") for s in specs_tuple)
+        defaults = dict(
+            memory_kind=memory_kind,
+            prior_merge="pass_through",
+            posterior_merge="add",
+            prior_loss="none",
+            encoder_reg="none",
+            encoder_reg_weight=0.0,
+            norm="batch",
+            stop_grad_bu_in=True,
+            stop_grad_td_in=True,
+            stop_grad_loss_target=True,
+            stop_grad_prior_time=False,
+            stop_grad_memory_time=False,
         )
     elif variant == "backprop":
         updated: List[PbnLevelSpec] = []
@@ -134,9 +199,14 @@ def apply_pbn_variant(
             prior_merge="pass_through",
             posterior_merge="add",
             prior_loss="none",
+            encoder_reg="none",
+            encoder_reg_weight=0.0,
+            norm="batch",
             stop_grad_bu_in=False,
             stop_grad_td_in=False,
             stop_grad_loss_target=False,
+            stop_grad_prior_time=False,
+            stop_grad_memory_time=False,
         )
     elif variant == "backprop_local_loss":
         new_specs = tuple(
@@ -148,9 +218,14 @@ def apply_pbn_variant(
             prior_merge="pass_through",
             posterior_merge="add",
             prior_loss=latent_loss,
+            encoder_reg="none",
+            encoder_reg_weight=0.0,
+            norm="batch",
             stop_grad_bu_in=False,
             stop_grad_td_in=False,
             stop_grad_loss_target=False,
+            stop_grad_prior_time=False,
+            stop_grad_memory_time=False,
         )
     elif variant == "local_gradients":
         new_specs = tuple(
@@ -162,9 +237,14 @@ def apply_pbn_variant(
             prior_merge="pass_through",
             posterior_merge="add",
             prior_loss=latent_loss,
+            encoder_reg="none",
+            encoder_reg_weight=0.0,
+            norm="batch",
             stop_grad_bu_in=True,
             stop_grad_td_in=True,
             stop_grad_loss_target=True,
+            stop_grad_prior_time=False,
+            stop_grad_memory_time=False,
         )
     elif variant == "local_gradients_subtract":
         new_specs = tuple(
@@ -176,9 +256,14 @@ def apply_pbn_variant(
             prior_merge="subtract",
             posterior_merge="add",
             prior_loss=latent_loss,
+            encoder_reg="none",
+            encoder_reg_weight=0.0,
+            norm="batch",
             stop_grad_bu_in=True,
             stop_grad_td_in=True,
             stop_grad_loss_target=True,
+            stop_grad_prior_time=False,
+            stop_grad_memory_time=False,
         )
     else:  # "classic_pc"
         new_specs = tuple(replace(s, prior_loss="mse") for s in specs_tuple)
@@ -187,9 +272,14 @@ def apply_pbn_variant(
             prior_merge="subtract",
             posterior_merge="add",
             prior_loss="mse",
+            encoder_reg="none",
+            encoder_reg_weight=0.0,
+            norm="batch",
             stop_grad_bu_in=True,
             stop_grad_td_in=True,
             stop_grad_loss_target=True,
+            stop_grad_prior_time=False,
+            stop_grad_memory_time=False,
         )
 
     defaults.update(dict(config_kwargs or {}))
@@ -199,8 +289,11 @@ def apply_pbn_variant(
 def make_mlp_pbn_config(
     dims: Sequence[int],
     *,
-    variant: str = "local_gradients",
-    hidden_dims: Sequence[int] = (),
+    variant: str = "online_local",
+    sigreg_mode: str = "ema",
+    sigreg_weight: float = 0.1,
+    sigreg_options: Optional[Mapping[str, Any]] = None,
+    hidden_dims: Optional[Sequence[int]] = None,
     mem_dim: int = 32,
     encoder_kind: str = "mlp",
     decoder_kind: str = "mlp",
@@ -209,49 +302,80 @@ def make_mlp_pbn_config(
     prefix: str = "level",
     config_kwargs: Optional[Mapping[str, Any]] = None,
 ) -> PbnConfig:
-    """Build a dense MLP Predictive Brain Network from a sequence of representation widths.
+    """Build a dense MLP Predictive Brain Network (defaults to online-first ``variant="online_local"``).
 
-    ``dims = [d_0, d_1, ..., d_L]`` defines ``L`` stacked levels:
-    ``level_0: d_0 -> d_1``, ..., ``level_{L-1}: d_{L-1} -> d_L``.
-
-    Args:
-        dims: Sequence of at least 2 positive ints ``[z_0, z_1, ..., z_L]``.
-        variant: Paper variant name from ``PBN_VARIANTS``.
-        hidden_dims: Optional hidden widths inside each level's encoder & decoder MLP.
-        mem_dim: Memory cell latent dimension (default 32).
-        encoder_kind: Registered encoder kind (default ``"mlp"``).
-        decoder_kind: Registered decoder kind (default ``"mlp"``).
-        sensory_loss: Level-0 loss (default ``"mse"``).
-        latent_loss: Higher-level loss (default ``"cpc"``).
-        prefix: Level name prefix (default ``"level"`` -> ``level_0``, ``level_1``, ...).
-        config_kwargs: Extra ``PbnConfig`` keyword overrides.
+    When ``hidden_dims is None`` and ``encoder_kind in ("mlp", "fc")``, each
+    level automatically receives one hidden layer of width ``max(d_in, d_out)``
+    followed by an unconstrained linear output projection so encoders remain
+    nonlinear while freely matching $\\mathcal{N}(0, I)$ under SIGReg. Pass
+    ``hidden_dims=()`` for single-layer projections.
     """
     dims = [int(d) for d in dims]
     if len(dims) < 2:
         raise ValueError(f"dims must contain at least 2 widths [in_dim, out_dim, ...], got {dims}")
 
-    enc_opts = {"hidden_dims": tuple(int(h) for h in hidden_dims)} if hidden_dims else {}
-    dec_opts = {"hidden_dims": tuple(int(h) for h in reversed(hidden_dims))} if hidden_dims else {}
-    mem_opts = {"mem_dim": int(mem_dim)}
+    specs: List[PbnLevelSpec] = []
+    for i in range(len(dims) - 1):
+        d_in, d_out = dims[i], dims[i + 1]
+        if hidden_dims is None:
+            auto_h = (max(d_in, d_out),) if encoder_kind in ("mlp", "fc") else ()
+            enc_opts = {"hidden_dims": auto_h} if auto_h else {}
+            dec_opts = {"hidden_dims": auto_h} if (auto_h and decoder_kind in ("mlp", "fc")) else {}
+        else:
+            h_tuple = tuple(int(h) for h in hidden_dims)
+            enc_opts = {"hidden_dims": h_tuple} if h_tuple else {}
+            dec_opts = {"hidden_dims": tuple(reversed(h_tuple))} if h_tuple else {}
 
-    specs = tuple(
-        PbnLevelSpec(
-            name=f"{prefix}_{i}",
-            in_shape=(dims[i],),
-            out_shape=(dims[i + 1],),
-            encoder_kind=encoder_kind,
-            decoder_kind=decoder_kind,
-            encoder_options=enc_opts,
-            decoder_options=dec_opts,
-            memory_options=mem_opts,
+        specs.append(
+            PbnLevelSpec(
+                name=f"{prefix}_{i}",
+                in_shape=(d_in,),
+                out_shape=(d_out,),
+                encoder_kind=encoder_kind,
+                decoder_kind=decoder_kind,
+                encoder_options=enc_opts,
+                decoder_options=dec_opts,
+                memory_options={"mem_dim": int(mem_dim)},
+            )
         )
-        for i in range(len(dims) - 1)
-    )
     return apply_pbn_variant(
         specs,
         variant=variant,
+        sigreg_mode=sigreg_mode,
+        sigreg_weight=sigreg_weight,
+        sigreg_options=sigreg_options,
         sensory_loss=sensory_loss,
         latent_loss=latent_loss,
+        config_kwargs=config_kwargs,
+    )
+
+
+def make_batched_mlp_pbn_config(
+    dims: Sequence[int],
+    *,
+    variant: str = "batched_sigreg",
+    sigreg_weight: float = 0.05,
+    sigreg_options: Optional[Mapping[str, Any]] = None,
+    hidden_dims: Optional[Sequence[int]] = None,
+    mem_dim: int = 32,
+    sensory_loss: str = "mse",
+    latent_loss: str = "cpc",
+    prefix: str = "level",
+    config_kwargs: Optional[Mapping[str, Any]] = None,
+) -> PbnConfig:
+    """Optional batched-mode MLP PBN builder (defaults to ``variant="batched_sigreg"``;
+    pass ``variant="local_gradients"`` for the paper's batched CPC setup)."""
+    return make_mlp_pbn_config(
+        dims,
+        variant=variant,
+        sigreg_mode="batched",
+        sigreg_weight=sigreg_weight,
+        sigreg_options=sigreg_options,
+        hidden_dims=hidden_dims,
+        mem_dim=mem_dim,
+        sensory_loss=sensory_loss,
+        latent_loss=latent_loss,
+        prefix=prefix,
         config_kwargs=config_kwargs,
     )
 
@@ -260,7 +384,10 @@ def make_conv_pbn_config(
     in_shape: Tuple[int, int, int],
     stage_shapes: Sequence[Shape],
     *,
-    variant: str = "local_gradients",
+    variant: str = "online_local",
+    sigreg_mode: str = "ema",
+    sigreg_weight: float = 0.1,
+    sigreg_options: Optional[Mapping[str, Any]] = None,
     blocks_per_stage: Optional[Sequence[int]] = None,
     mem_dim: int = 32,
     conv_encoder_kind: str = "conv_res",
@@ -272,26 +399,7 @@ def make_conv_pbn_config(
     prefix: str = "level",
     config_kwargs: Optional[Mapping[str, Any]] = None,
 ) -> PbnConfig:
-    """Build a convolutional (+ optional dense top) PBN from explicit stage shapes.
-
-    Args:
-        in_shape: Sensory input ``(C, H, W)``.
-        stage_shapes: Sequence of output shapes ``[z_1, z_2, ..., z_L]`` where
-            spatial stages are ``(C, H, W)`` tuples and top dense stages are
-            ints or ``(D,)`` tuples.
-        variant: Paper variant name from ``PBN_VARIANTS``.
-        blocks_per_stage: Optional per-stage residual block counts for
-            ``conv_res`` stages (defaults to 3 per conv stage).
-        mem_dim: Memory cell latent dimension (default 32).
-        conv_encoder_kind: Encoder kind when ``in_shape`` is 3-D (default ``"conv_res"``).
-        conv_decoder_kind: Decoder kind when ``in_shape`` is 3-D (default ``"conv_transpose"``).
-        fc_encoder_kind: Encoder kind when ``in_shape`` is 1-D (default ``"mlp"``).
-        fc_decoder_kind: Decoder kind when ``in_shape`` is 1-D (default ``"mlp"``).
-        sensory_loss: Level-0 loss (default ``"mse"``).
-        latent_loss: Higher-level loss (default ``"cpc"``).
-        prefix: Level name prefix.
-        config_kwargs: Extra ``PbnConfig`` keyword overrides.
-    """
+    """Build a convolutional (+ optional dense top) PBN (defaults to online-first ``variant="online_local"``)."""
     if len(in_shape) != 3:
         raise ValueError(f"in_shape must be 3-D (C, H, W), got {in_shape}")
     if not stage_shapes:
@@ -315,9 +423,15 @@ def make_conv_pbn_config(
         enc_kind = conv_encoder_kind if is_conv_in else fc_encoder_kind
         dec_kind = conv_decoder_kind if is_conv_in else fc_decoder_kind
 
-        enc_opts: dict = {}
+        enc_opts: Dict[str, Any] = {}
+        dec_opts: Dict[str, Any] = {}
         if enc_kind == "conv_res":
             enc_opts["num_blocks"] = int(blocks_per_stage[i]) if blocks_per_stage is not None else 3
+        elif enc_kind in ("mlp", "fc"):
+            h_dim = max(s_in[0], s_out[0])
+            enc_opts["hidden_dims"] = (h_dim,)
+            if dec_kind in ("mlp", "fc"):
+                dec_opts["hidden_dims"] = (h_dim,)
 
         specs.append(
             PbnLevelSpec(
@@ -327,49 +441,95 @@ def make_conv_pbn_config(
                 encoder_kind=enc_kind,
                 decoder_kind=dec_kind,
                 encoder_options=enc_opts,
+                decoder_options=dec_opts,
                 memory_options={"mem_dim": int(mem_dim)},
             )
         )
     return apply_pbn_variant(
         specs,
         variant=variant,
+        sigreg_mode=sigreg_mode,
+        sigreg_weight=sigreg_weight,
+        sigreg_options=sigreg_options,
         sensory_loss=sensory_loss,
         latent_loss=latent_loss,
         config_kwargs=config_kwargs,
     )
 
 
+def make_batched_conv_pbn_config(
+    in_shape: Tuple[int, int, int],
+    stage_shapes: Sequence[Shape],
+    *,
+    variant: str = "batched_sigreg",
+    sigreg_weight: float = 0.05,
+    sigreg_options: Optional[Mapping[str, Any]] = None,
+    blocks_per_stage: Optional[Sequence[int]] = None,
+    mem_dim: int = 32,
+    sensory_loss: str = "mse",
+    latent_loss: str = "cpc",
+    prefix: str = "level",
+    config_kwargs: Optional[Mapping[str, Any]] = None,
+) -> PbnConfig:
+    """Optional batched-mode convolutional PBN builder."""
+    return make_conv_pbn_config(
+        in_shape=in_shape,
+        stage_shapes=stage_shapes,
+        variant=variant,
+        sigreg_mode="batched",
+        sigreg_weight=sigreg_weight,
+        sigreg_options=sigreg_options,
+        blocks_per_stage=blocks_per_stage,
+        mem_dim=mem_dim,
+        sensory_loss=sensory_loss,
+        latent_loss=latent_loss,
+        prefix=prefix,
+        config_kwargs=config_kwargs,
+    )
+
+
 def make_vision_pbn_config(
-    variant: str = "local_gradients",
+    variant: str = "online_local",
     *,
     scale: str = "paper",
+    mode: Optional[str] = None,
+    sigreg_mode: str = "ema",
+    sigreg_weight: float = 0.1,
+    sigreg_options: Optional[Mapping[str, Any]] = None,
     in_channels: int = 3,
     dropout_rate: float = 0.1,
-    norm: str = "batch",
+    norm: Optional[str] = None,
     config_kwargs: Optional[Mapping[str, Any]] = None,
 ) -> PbnConfig:
     """Build the 5-level Vision PBN architecture from Figure 6 & Methods p. 16.
 
-    Scales:
-      * ``"paper"``: Exact channel & spatial hierarchy from Figure 6:
-          ``z_0=(C, 128, 128) -> z_1=(96, 32, 32) -> z_2=(192, 16, 16)
-            -> z_3=(384, 16, 16) -> z_4=(768,) -> z_5=(256,)``
-          with ``blocks_per_stage=(3, 3, 3, 9, 0)``, CGC ``mem_dim=32``,
-          ``norm="batch"``, and ``dropout_rate=0.1``.
-      * ``"small"``: Scaled-down 5-level hierarchy for ``(C, 32, 32)`` videos
-          (channels 24, 48, 96, 128, 64; blocks ``(2, 2, 2, 3, 0)``).
-      * ``"tiny"`` : Lightweight 5-level hierarchy for ``(C, 16, 16)`` fast
-          prototyping and unit tests (channels 8, 16, 24, 32, 16; blocks
-          ``(1, 1, 1, 1, 0)``, ``mem_dim=8``).
+    Defaults to **online-first** (``variant="online_local"``, ``norm="rms"``,
+    ``prior_loss="mse"``, ``encoder_reg="online_sigreg_ema"``). Pass
+    ``mode="paper_batched"`` (or explicitly pass any paper variant such as
+    ``variant="local_gradients"``) to get the offline batched Vision PBN setup
+    (``norm="batch"``, ``prior_loss="cpc"`` on levels 1..4).
 
-    Args:
-        variant: Paper variant name from ``PBN_VARIANTS``.
-        scale: ``"paper"``, ``"small"``, or ``"tiny"``.
-        in_channels: Number of input image channels (default 3).
-        dropout_rate: Monte Carlo dropout probability (default 0.1).
-        norm: Normalisation layer (default ``"batch"`` per paper).
-        config_kwargs: Extra ``PbnConfig`` keyword overrides.
+    Scales:
+      * ``"paper"``: ``(C, 128, 128) -> (96, 32, 32) -> (192, 16, 16) -> (384, 16, 16) -> (768,) -> (256,)``
+      * ``"small"``: ``(C, 32, 32) -> (24, 8, 8) -> (48, 4, 4) -> (96, 4, 4) -> (128,) -> (64,)``
+      * ``"tiny"`` : ``(C, 16, 16) -> (8, 4, 4) -> (16, 2, 2) -> (24, 2, 2) -> (32,) -> (16,)``
     """
+    if mode is not None:
+        if mode == "paper_batched":
+            if variant == "online_local":
+                variant = "local_gradients"
+            if norm is None:
+                norm = "batch"
+        elif mode == "batched_sigreg":
+            variant = "batched_sigreg"
+            if norm is None:
+                norm = "rms"
+        elif mode == "online":
+            if norm is None:
+                norm = "rms"
+        else:
+            raise ValueError(f"mode must be None, 'online', 'batched_sigreg', or 'paper_batched', got {mode!r}")
+
     c = int(in_channels)
     if scale == "paper":
         in_shape = (c, 128, 128)
@@ -389,12 +549,17 @@ def make_vision_pbn_config(
     else:
         raise ValueError(f"scale must be 'paper', 'small', or 'tiny', got {scale!r}")
 
-    merged_kwargs: Dict[str, Any] = dict(dropout_rate=dropout_rate, norm=norm)
+    merged_kwargs: Dict[str, Any] = dict(dropout_rate=dropout_rate)
+    if norm is not None:
+        merged_kwargs["norm"] = norm
     merged_kwargs.update(dict(config_kwargs or {}))
     return make_conv_pbn_config(
         in_shape=in_shape,
         stage_shapes=stages,
         variant=variant,
+        sigreg_mode=sigreg_mode,
+        sigreg_weight=sigreg_weight,
+        sigreg_options=sigreg_options,
         blocks_per_stage=blocks,
         mem_dim=mem_dim,
         config_kwargs=merged_kwargs,

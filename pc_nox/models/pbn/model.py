@@ -46,6 +46,7 @@ from .losses import (
     compute_pair_loss,
 )
 from .memory import memory_state_shape
+from .sigreg import is_online_sigreg, online_sigreg_step, zero_sigreg_state
 from .state import McDropoutPrediction, PbnSequenceOutputs, PbnState, PbnStepOutputs
 
 
@@ -141,12 +142,14 @@ class PredictiveBrainNetwork(eqx.Module, ModelBase):
             raise ValueError(f"x_t shape {x_t.shape} != config.input_shape {cfg.input_shape}")
 
         if key is not None and not inference:
-            enc_keys = jr.split(key, 2 * n_levels)
-            bu_keys = enc_keys[:n_levels]
-            td_keys = enc_keys[n_levels:]
+            all_keys = jr.split(key, 3 * n_levels)
+            bu_keys = all_keys[:n_levels]
+            td_keys = all_keys[n_levels : 2 * n_levels]
+            reg_keys = all_keys[2 * n_levels :]
         else:
             bu_keys = (None,) * n_levels
             td_keys = (None,) * n_levels
+            reg_keys = (None,) * n_levels
 
         # 1. Bottom-up pass: level 0 -> L - 1
         bu_inputs: List[Array] = []
@@ -154,6 +157,8 @@ class PredictiveBrainNetwork(eqx.Module, ModelBase):
         prior_merged: List[Array] = []
         encoder_outputs: List[Array] = []
         prediction_errors: List[Array] = []
+        online_reg_losses: List[Array] = []
+        sigreg_states_next = []
 
         raw_bu = x_t
         for i, (spec, level) in enumerate(zip(cfg.level_specs, self.levels)):
@@ -184,6 +189,21 @@ class PredictiveBrainNetwork(eqx.Module, ModelBase):
             )
             prior_merged.append(merged_i)
             encoder_outputs.append(enc_i)
+
+            # Stateful online SIGReg step (no-op for stateless / non-online regularisers)
+            enc_reg_name = cfg.get(spec, "encoder_reg")
+            reg_loss_i, sr_next_i = online_sigreg_step(
+                enc_reg_name,
+                enc_i,
+                state_prev.sigreg_states[i],
+                key=reg_keys[i],
+                level_name=spec.name,
+                options=spec.opts_dict("encoder_reg_options"),
+                update_state=not inference,
+            )
+            online_reg_losses.append(reg_loss_i)
+            sigreg_states_next.append(sr_next_i)
+
             raw_bu = enc_i
 
         # 2. Top-down pass: level L - 1 -> 0
@@ -236,6 +256,7 @@ class PredictiveBrainNetwork(eqx.Module, ModelBase):
         state_next = PbnState(
             priors=tuple(decoder_outputs),
             memories=tuple(mem_next_list),
+            sigreg_states=tuple(sigreg_states_next),
         )
         outputs = PbnStepOutputs(
             bu_inputs=tuple(bu_inputs),
@@ -247,6 +268,7 @@ class PredictiveBrainNetwork(eqx.Module, ModelBase):
             posteriors=tuple(posteriors),
             decoder_outputs=tuple(decoder_outputs),
             prediction_errors=tuple(prediction_errors),
+            online_reg_losses=tuple(online_reg_losses),
         )
         return state_next, outputs
 
@@ -337,10 +359,13 @@ class PredictiveBrainNetwork(eqx.Module, ModelBase):
         outputs: PbnSequenceOutputs,
         *,
         score_initial_step: bool = False,
+        key: Optional[PRNGKeyArray] = None,
     ) -> Tuple[Array, Dict[str, Array]]:
-        """Compute total loss and per-level diagnostics from ``PbnSequenceOutputs``.
+        """Compute total loss and per-level diagnostics from ``PbnSequenceOutputs``
+        or single-tick ``PbnStepOutputs``.
 
-        Accepts either batched ``(B, T, ...)`` or unbatched ``(T, ...)`` outputs.
+        Accepts batched sequence ``(B, T, ...)``, unbatched sequence ``(T, ...)``,
+        or unbatched single-tick ``(*input_shape,)`` outputs.
 
         By default (``score_initial_step=False``), prior prediction losses align
         step ``t - 1``'s decoder prediction ``outputs.priors[l][:, 1:]`` with
@@ -350,8 +375,10 @@ class PredictiveBrainNetwork(eqx.Module, ModelBase):
         (supports online ``T == 1`` learning).
 
         Args:
-            outputs: ``PbnSequenceOutputs`` from ``forward_sequence`` (batched or unbatched).
+            outputs: ``PbnSequenceOutputs`` or ``PbnStepOutputs``.
             score_initial_step: Whether to include step ``t = 0`` in prior loss.
+            key: Optional PRNGKey used to resample random slices in batched
+                ``encoder_reg="sigreg"``.
 
         Returns:
             ``(total_loss, metrics)`` where ``metrics`` maps ``"total"``,
@@ -360,8 +387,13 @@ class PredictiveBrainNetwork(eqx.Module, ModelBase):
             ``"{level.name}/enc_reg"``, ``"{level.name}/total"``.
         """
         cfg = self.config
-        expected_unbatched_ndim = len(cfg.input_shape) + 1
-        if outputs.bu_inputs[0].ndim == expected_unbatched_ndim:
+        in_ndim = len(cfg.input_shape)
+        got_ndim = outputs.bu_inputs[0].ndim
+        if got_ndim == in_ndim:
+            # Unbatched single-tick `PbnStepOutputs` -> shape (1, 1, ...)
+            outputs = jax.tree_util.tree_map(lambda a: a[None, None, ...], outputs)
+        elif got_ndim == in_ndim + 1:
+            # Unbatched sequence `(T, ...)` -> shape (1, T, ...)
             outputs = jax.tree_util.tree_map(lambda a: a[None, ...], outputs)
 
         t_steps = outputs.bu_inputs[0].shape[1]
@@ -371,6 +403,7 @@ class PredictiveBrainNetwork(eqx.Module, ModelBase):
             )
         t_slice = slice(None) if score_initial_step else slice(1, None)
 
+        reg_keys = jr.split(key, cfg.n_levels) if key is not None else (None,) * cfg.n_levels
         per_level_totals: List[Array] = []
         metrics: Dict[str, Array] = {}
 
@@ -378,6 +411,7 @@ class PredictiveBrainNetwork(eqx.Module, ModelBase):
             prior_loss_name = cfg.get(spec, "prior_loss")
             post_loss_name = cfg.get(spec, "posterior_loss")
             enc_reg_name = cfg.get(spec, "encoder_reg")
+            enc_reg_w = float(cfg.get(spec, "encoder_reg_weight"))
 
             # 1. Prior predictive loss: compares previous top-down prediction against new bottom-up input.
             if prior_loss_name != "none" and spec.prior_loss_weight > 0.0:
@@ -403,11 +437,17 @@ class PredictiveBrainNetwork(eqx.Module, ModelBase):
             else:
                 l_post = jnp.asarray(0.0, dtype=outputs.bu_inputs[i].dtype)
 
-            # 3. Optional encoder activity / covariance / variance regularisation.
-            if enc_reg_name != "none" and spec.encoder_reg_weight > 0.0:
-                l_reg = spec.encoder_reg_weight * compute_encoder_reg(
-                    enc_reg_name, outputs.encoder_outputs[i], spec.opts_dict("encoder_reg_options")
-                )
+            # 3. Optional encoder activity / covariance / variance / SIGReg regularisation.
+            if enc_reg_name != "none" and enc_reg_w > 0.0:
+                if is_online_sigreg(enc_reg_name):
+                    l_reg = enc_reg_w * jnp.mean(outputs.online_reg_losses[i])
+                else:
+                    l_reg = enc_reg_w * compute_encoder_reg(
+                        enc_reg_name,
+                        outputs.encoder_outputs[i],
+                        spec.opts_dict("encoder_reg_options"),
+                        key=reg_keys[i],
+                    )
             else:
                 l_reg = jnp.asarray(0.0, dtype=outputs.bu_inputs[i].dtype)
 
@@ -556,7 +596,15 @@ class PredictiveBrainNetwork(eqx.Module, ModelBase):
             )
             for spec in config.level_specs
         )
-        return PbnState(priors=priors, memories=memories)
+        sigreg_states = tuple(
+            zero_sigreg_state(
+                config.get(spec, "encoder_reg"),
+                spec.out_shape,
+                spec.opts_dict("encoder_reg_options"),
+            )
+            for spec in config.level_specs
+        )
+        return PbnState(priors=priors, memories=memories, sigreg_states=sigreg_states)
 
     @classmethod
     def layer_labels(cls, config: PbnConfig) -> List[str]:

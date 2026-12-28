@@ -266,20 +266,23 @@ class ResidualConvBlock(eqx.Module):
     ) -> Array:
         k1, k2 = jr.split(key, 2) if key is not None else (None, None)
         if self.depthwise:
-            h = self.conv1(x)
-            h = self.norm1(h, batch_axis_name=batch_axis_name)
+            # Pre-norm depthwise inverted bottleneck keeps the residual stream unconstrained
+            # in R^C (critical for isotropic Gaussian SIGReg; LeWorldModel p. 5).
+            h = self.norm1(x, batch_axis_name=batch_axis_name)
+            h = self.conv1(h)
             h = self.conv2(h)
             h = self.act_fn(h)
             h = _apply_dropout(h, self.dropout_rate, k1, inference)
             h = self.conv3(h)
             h = _apply_dropout(h, self.dropout_rate, k2, inference)
         else:
-            h = self.conv1(x)
-            h = self.norm1(h, batch_axis_name=batch_axis_name)
+            h = self.norm1(x, batch_axis_name=batch_axis_name)
             h = self.act_fn(h)
+            h = self.conv1(h)
             h = _apply_dropout(h, self.dropout_rate, k1, inference)
-            h = self.conv2(h)
             h = self.norm2(h, batch_axis_name=batch_axis_name)
+            h = self.act_fn(h)
+            h = self.conv2(h)
             h = _apply_dropout(h, self.dropout_rate, k2, inference)
         return x + h
 
@@ -386,7 +389,7 @@ class ConvResEncoder(BlockBase):
                     norm_name=norm_name,
                     dropout_rate=dropout_rate,
                     hidden_dims=fc_hidden_dims,
-                    final_act=True,
+                    final_act=False,
                 )
         else:
             self.head = None
@@ -407,8 +410,9 @@ class ConvResEncoder(BlockBase):
         h = self.stem_conv(x)
         if self.target_hw is not None and h.shape[1:] != self.target_hw:
             h = jax.image.resize(h, (h.shape[0], *self.target_hw), method="bilinear")
-        h = self.stem_norm(h, batch_axis_name=batch_axis_name)
-        h = self.act_fn(h)
+        if len(self.blocks) == 0:
+            h = self.stem_norm(h, batch_axis_name=batch_axis_name)
+            h = self.act_fn(h)
 
         n_steps = len(self.blocks) + (1 if self.head is not None else 0)
         keys = jr.split(key, max(1, n_steps)) if key is not None else (None,) * max(1, n_steps)
@@ -762,6 +766,11 @@ def _build_linear_enc(ctx: BlockBuildContext) -> BlockBase:
 
 @register_encoder("mlp")
 def _build_mlp_enc(ctx: BlockBuildContext) -> BlockBase:
+    # Default to an unconstrained linear output projection (`final_act=False`) when
+    # hidden_dims is provided so embeddings can match N(0, I) under SIGReg without
+    # terminal LayerNorm/RMSNorm hypersphere projection or GELU lower-bound clipping.
+    hidden_dims = ctx.options.get("hidden_dims", ())
+    default_final_act = False if len(hidden_dims) > 0 else False
     return MlpBlock(
         ctx.in_shape,
         ctx.out_shape,
@@ -769,8 +778,8 @@ def _build_mlp_enc(ctx: BlockBuildContext) -> BlockBase:
         act_fn=ctx.act_fn,
         norm_name=ctx.norm_name,
         dropout_rate=ctx.dropout_rate,
-        hidden_dims=ctx.options.get("hidden_dims", ()),
-        final_act=bool(ctx.options.get("final_act", True)),
+        hidden_dims=hidden_dims,
+        final_act=bool(ctx.options.get("final_act", default_final_act)),
         residual=bool(ctx.options.get("residual", False)),
     )
 

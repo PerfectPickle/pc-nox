@@ -118,6 +118,12 @@ def loss_mse(pred: Array, target: Array, **_opts) -> Array:
     return jnp.mean((pred - target) ** 2)
 
 
+@register_loss("heteroscedastic_mse")
+def loss_heteroscedastic_mse(pred: Array, target: Array, **_opts) -> Array:
+    """Precision-weighted Gaussian NLL fallback (uses learned precision when `enable_precision=True`)."""
+    return jnp.mean((pred - target) ** 2)
+
+
 @register_loss("mae")
 def loss_mae(pred: Array, target: Array, **_opts) -> Array:
     """Mean absolute error between predictions and targets."""

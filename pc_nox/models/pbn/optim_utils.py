@@ -16,7 +16,9 @@ import optax
 
 from .config import PbnConfig
 
-_VALID_COMPONENTS = frozenset({"encoder", "decoder", "memory", "prior_merge", "posterior_merge"})
+_VALID_COMPONENTS = frozenset(
+    {"encoder", "decoder", "memory", "prior_merge", "posterior_merge", "precision_head"}
+)
 
 
 def make_pbn_paper_optimiser(

@@ -266,7 +266,7 @@ class TestOnlineDefaultsAndTickRunner:
 
             def single_level_tick_loss(m):
                 _, out_p = m.step(x_prev, jax.lax.stop_gradient(s1), key=jr.PRNGKey(4), inference=False)
-                _, out_c = m.step(x_curr, out_p.decoder_outputs and PbnState(out_p.decoder_outputs, s1.memories, s1.sigreg_states), key=jr.PRNGKey(5), inference=True)
+                _, out_c = m.step(x_curr, s1._replace(priors=out_p.decoder_outputs), key=jr.PRNGKey(5), inference=True)
                 comb = out_c._replace(
                     encoder_outputs=out_p.encoder_outputs,
                     memory_outputs=out_p.memory_outputs,

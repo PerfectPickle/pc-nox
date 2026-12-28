@@ -1,13 +1,13 @@
 """pbn/runners.py
 
-JIT-compiled batched sequence, online/streaming, and representation-extraction
-runners for ``PredictiveBrainNetwork`` (mirroring `pc_nox.models.graph.runners`).
+JIT-compiled online single-tick ($B=1, T=1$), chunked streaming, batched
+sequence, and representation-extraction runners for ``PredictiveBrainNetwork``.
 
-Data layout:
-    x_seq      : Array of shape ``(B, T, *input_shape)`` (batch-first, time-second,
-                 matching video/sequence mini-batches and CPC negative sampling).
-    state_prev : Optional ``PbnState`` with leading batch axis ``B`` (defaults to zeros).
-    key        : PRNGKey split across the batch axis for independent MC dropout masks.
+Supports:
+  * Optional external action/control inputs (`control_input` / `control_inputs`),
+  * Optional top-down `attention_gains` & `intero_target`,
+  * Exact local e-prop / tPC-E eligibility traces on CGC / DPC-CGC memory cells
+    when `model.config.enable_eligibility_traces=True` (zero BPTT!).
 """
 
 from typing import Dict, Optional, Tuple
@@ -19,18 +19,18 @@ import jax.random as jr
 import optax
 from jaxtyping import Array, PRNGKeyArray
 
-from .model import PredictiveBrainNetwork
+from .model import AttentionGains, PredictiveBrainNetwork
 from .state import OnlineTickState, PbnSequenceOutputs, PbnState
 
 
 def zero_states(model_or_config, batch_size: Optional[int] = None) -> PbnState:
-    """Build an all-zero ``PbnState`` (unbatched if ``batch_size is None``, else batched)."""
+    """Build an initial ``PbnState`` (unbatched if ``batch_size is None``, else batched)."""
     config = getattr(model_or_config, "config", model_or_config)
-    zeros = PredictiveBrainNetwork.zero_activities(config)
+    base = PredictiveBrainNetwork.zero_activities(config)
     if batch_size is None:
-        return zeros
+        return base
     return jax.tree_util.tree_map(
-        lambda z: jnp.zeros((batch_size,) + z.shape, dtype=z.dtype), zeros
+        lambda z: jnp.broadcast_to(z[None, ...], (batch_size,) + z.shape).copy(), base
     )
 
 
@@ -40,6 +40,7 @@ def _forward_batch(
     state_init: Optional[PbnState],
     key: Optional[PRNGKeyArray],
     inference: bool,
+    control_inputs: Optional[Array] = None,
 ) -> Tuple[PbnState, PbnSequenceOutputs]:
     """Run `model.forward_sequence` over a batch `(B, T, *input_shape)` under `vmap`."""
     batch_size = x_seq.shape[0]
@@ -47,17 +48,17 @@ def _forward_batch(
     if key is not None and not inference:
         batch_keys = jr.split(key, batch_size)
         return jax.vmap(
-            lambda xb, sb, kb: model.forward_sequence(
-                xb, state_init=sb, key=kb, inference=False, batch_axis_name="batch"
+            lambda xb, sb, cb, kb: model.forward_sequence(
+                xb, state_init=sb, control_inputs=cb, key=kb, inference=False, batch_axis_name="batch"
             ),
             axis_name="batch",
-        )(x_seq, state0, batch_keys)
+        )(x_seq, state0, control_inputs, batch_keys)
     return jax.vmap(
-        lambda xb, sb: model.forward_sequence(
-            xb, state_init=sb, key=None, inference=True, batch_axis_name="batch"
+        lambda xb, sb, cb: model.forward_sequence(
+            xb, state_init=sb, control_inputs=cb, key=None, inference=True, batch_axis_name="batch"
         ),
         axis_name="batch",
-    )(x_seq, state0)
+    )(x_seq, state0, control_inputs)
 
 
 def make_train_step(
@@ -66,21 +67,7 @@ def make_train_step(
     score_initial_step: bool = False,
     return_outputs: bool = False,
 ):
-    """Build a JIT-compiled batched sequence training step for a PBN.
-
-    Args:
-        param_optim: Optax gradient transformation (e.g. ``optax.adamw`` or
-            ``make_pbn_paper_optimiser``).
-        score_initial_step: If ``False`` (default), score time steps ``1..T-1``
-            using predictions from ``0..T-2``. Set ``True`` when continuing
-            from a warm ``state_prev`` (including ``T == 1`` online chunks).
-        return_outputs: If ``True``, return the full ``PbnSequenceOutputs``;
-            otherwise return ``None`` in that slot to reduce host transfers.
-
-    Returns:
-        ``train_step(model, opt_state, x_seq, *, key, state_prev=None)`` ->
-        ``(model, opt_state, state_final, losses, outputs)``.
-    """
+    """Build a JIT-compiled batched sequence training step for a PBN."""
 
     @eqx.filter_jit
     def train_step(
@@ -90,12 +77,21 @@ def make_train_step(
         *,
         key: PRNGKeyArray,
         state_prev: Optional[PbnState] = None,
+        control_inputs: Optional[Array] = None,
+        attention_gains: Optional[AttentionGains] = None,
+        intero_target: Optional[Array] = None,
     ):
         def loss_fn(m: PredictiveBrainNetwork):
             k_fwd, k_loss = jr.split(key, 2)
-            state_final, outputs = _forward_batch(m, x_seq, state_prev, key=k_fwd, inference=False)
+            state_final, outputs = _forward_batch(
+                m, x_seq, state_prev, key=k_fwd, inference=False, control_inputs=control_inputs
+            )
             total_loss, metrics = m.compute_losses(
-                outputs, score_initial_step=score_initial_step, key=k_loss
+                outputs,
+                score_initial_step=score_initial_step,
+                attention_gains=attention_gains,
+                intero_target=intero_target,
+                key=k_loss,
             )
             return total_loss, (state_final, metrics, outputs if return_outputs else None)
 
@@ -116,18 +112,7 @@ def make_eval_step(
     inference: bool = True,
     return_outputs: bool = True,
 ):
-    """Build a JIT-compiled batched evaluation step (no parameter updates).
-
-    Args:
-        score_initial_step: Whether to score step ``t = 0`` against ``state_prev``.
-        inference: If ``True`` (default), disable dropout for deterministic eval;
-            if ``False``, pass ``key=`` for stochastic dropout evaluation.
-        return_outputs: Whether to return full ``PbnSequenceOutputs``.
-
-    Returns:
-        ``eval_step(model, x_seq, *, key=None, state_prev=None)`` ->
-        ``(state_final, losses, outputs)``.
-    """
+    """Build a JIT-compiled batched evaluation step (no parameter updates)."""
 
     @eqx.filter_jit
     def eval_step(
@@ -136,11 +121,19 @@ def make_eval_step(
         *,
         key: Optional[PRNGKeyArray] = None,
         state_prev: Optional[PbnState] = None,
+        control_inputs: Optional[Array] = None,
+        attention_gains: Optional[AttentionGains] = None,
+        intero_target: Optional[Array] = None,
     ):
         state_final, outputs = _forward_batch(
-            model, x_seq, state_prev, key=key, inference=inference
+            model, x_seq, state_prev, key=key, inference=inference, control_inputs=control_inputs
         )
-        _, metrics = model.compute_losses(outputs, score_initial_step=score_initial_step)
+        _, metrics = model.compute_losses(
+            outputs,
+            score_initial_step=score_initial_step,
+            attention_gains=attention_gains,
+            intero_target=intero_target,
+        )
         return state_final, metrics, (outputs if return_outputs else None)
 
     return eval_step
@@ -149,10 +142,19 @@ def make_eval_step(
 def init_online_tick_state(model_or_config) -> OnlineTickState:
     """Initialise an unbatched ``OnlineTickState`` for ``make_online_tick``."""
     config = getattr(model_or_config, "config", model_or_config)
+    model = model_or_config if isinstance(model_or_config, PredictiveBrainNetwork) else None
+    prev_ctrl = jnp.zeros((config.action_dim,), dtype=jnp.float32) if config.action_dim > 0 else None
+    traces = (
+        model.zero_eligibility_state()
+        if (model is not None and config.enable_eligibility_traces)
+        else None
+    )
     return OnlineTickState(
         pbn_state=zero_states(config, batch_size=None),
         prev_x=jnp.zeros(config.input_shape, dtype=jnp.float32),
         has_prev=jnp.asarray(False),
+        prev_control=prev_ctrl,
+        eligibility_traces=traces,
     )
 
 
@@ -163,27 +165,11 @@ def make_online_tick(
 ):
     """Build a JIT-compiled true $B=1, T=1$ online single-tick learning step.
 
-    Designed for online continual-learning agents, CTM-style agentic neuron
-    units, and real-time streaming loops with zero batching overhead:
-      * Takes ONE unbatched observation ``x_t`` of shape ``config.input_shape``
-        and an ``OnlineTickState`` (from ``init_online_tick_state``).
-      * On tick 0 (``has_prev=False``), records ``x_0`` and emits a live
-        initial prediction without applying a weight update.
-      * On every tick $t \\ge 1$, evaluates the exact single-step transition
-        ``prev_x -> x_t`` from ``sg(tick_state.pbn_state)``:
-          1. Live step on ``prev_x`` produces live predictions
-             $\\hat{z}_l^{(t-1)}$, live online SIGReg loss, and ``state_mid``
-             (advancing priors, memories, and SIGReg states exactly once for
-             ``prev_x``).
-          2. Target step on ``x_t`` produces $z_l^{(t)}$ (scoring
-             ``prior_loss`` against live $\\hat{z}_l^{(t-1)}$) and the live
-             prediction $\\hat{z}_l^{(t)}$ for the next observation.
-          3. Applies one local gradient update and carries
-             ``OnlineTickState(sg(state_mid), x_t, True)`` to tick $t + 1$.
-
-    Returns:
-        ``online_tick(model, opt_state, x_t, tick_state, *, key)`` ->
-        ``(model, opt_state, tick_state_next, metrics, outputs_curr)``.
+    Supports:
+      * Optional ``control_input`` (actions) and ``intero_target`` (homeostatic signals),
+      * Optional top-down ``attention_gains`` and external ``memory_priors``,
+      * Exact local e-prop / tPC-E eligibility trace updates when
+        ``model.config.enable_eligibility_traces=True`` (zero BPTT!).
     """
 
     @eqx.filter_jit
@@ -194,47 +180,101 @@ def make_online_tick(
         tick_state: OnlineTickState,
         *,
         key: PRNGKeyArray,
+        control_input: Optional[Array] = None,
+        attention_gains: Optional[AttentionGains] = None,
+        intero_target: Optional[Array] = None,
+        memory_priors=None,
     ):
         state_in = jax.lax.stop_gradient(tick_state.pbn_state)
         prev_x = jax.lax.stop_gradient(tick_state.prev_x)
+        prev_ctrl = (
+            None
+            if tick_state.prev_control is None
+            else jax.lax.stop_gradient(tick_state.prev_control)
+        )
         has_prev = tick_state.has_prev
+        use_traces = bool(model.config.enable_eligibility_traces and tick_state.eligibility_traces is not None)
 
-        def loss_fn(m: PredictiveBrainNetwork):
+        dh_probes0 = (
+            tuple(
+                jnp.zeros_like(state_in.memories[i]) if getattr(lvl.memory, "supports_trace", False) else None
+                for i, lvl in enumerate(model.levels)
+            )
+            if use_traces
+            else None
+        )
+
+        def loss_fn(m_and_probes):
+            m, probes = m_and_probes
             k_prev, k_curr, k_loss = jr.split(key, 3)
-            # Live step for prev_x (advances recurrent & online SIGReg state once)
-            state_mid, out_prev = m.step(
-                prev_x, state_in, key=k_prev, inference=False, batch_axis_name=None
+            state_mid, out_prev, trace_infos = m._step_internal(
+                prev_x,
+                state_in,
+                control_input=prev_ctrl,
+                memory_priors=memory_priors,
+                dh_probes=probes,
+                key=k_prev,
+                inference=False,
+                batch_axis_name=None,
             )
-            # Step for x_t from state_mid: out_curr.priors == out_prev.decoder_outputs (live!)
-            # Pass inference=True on the target encode only for SIGReg state so x_t's
-            # SIGReg state is NOT double-counted (it will be updated when x_t becomes prev_x).
-            _, out_curr = m.step(
-                x_t, state_mid, key=k_curr, inference=True, batch_axis_name=None
+            _, out_curr, _ = m._step_internal(
+                x_t,
+                state_mid,
+                control_input=control_input,
+                memory_priors=memory_priors,
+                key=k_curr,
+                inference=True,
+                batch_axis_name=None,
             )
-            # Combine: prior_loss compares live out_prev.decoder_outputs (= out_curr.priors)
-            # against out_curr.bu_inputs (= z_t), while online_reg_losses & posterior come from out_prev.
             combined_out = out_curr._replace(
                 encoder_outputs=out_prev.encoder_outputs,
                 memory_outputs=out_prev.memory_outputs,
                 td_inputs=out_prev.td_inputs,
                 posteriors=out_prev.posteriors,
                 online_reg_losses=out_prev.online_reg_losses,
+                memory_aux_losses=out_prev.memory_aux_losses,
+                intero_pred=out_prev.intero_pred,
             )
             total_loss, metrics = m.compute_losses(
-                combined_out, score_initial_step=True, key=k_loss
+                combined_out,
+                score_initial_step=True,
+                attention_gains=attention_gains,
+                intero_target=intero_target,
+                key=k_loss,
             )
-            # Zero loss on tick 0 when no previous observation exists yet.
             gated_loss = jnp.where(has_prev, total_loss, jnp.asarray(0.0, dtype=total_loss.dtype))
             gated_metrics = jax.tree_util.tree_map(
                 lambda v: jnp.where(has_prev, v, jnp.zeros_like(v)), metrics
             )
-            return gated_loss, (state_mid, gated_metrics, out_curr if return_outputs else None)
+            return gated_loss, (state_mid, gated_metrics, out_curr if return_outputs else None, trace_infos)
 
-        (_, (state_mid, metrics, out_curr)), grads = eqx.filter_value_and_grad(
+        (_, (state_mid, metrics, out_curr, trace_infos)), (grads, dh_grads) = eqx.filter_value_and_grad(
             loss_fn, has_aux=True
-        )(model)
+        )((model, dh_probes0))
 
-        # Apply parameter update only when has_prev is True (ticks >= 1).
+        # Exact local e-prop / tPC-E eligibility trace substitution on traceable memory cells
+        traces_next = tick_state.eligibility_traces
+        if use_traces:
+            traces_cand = model.update_eligibility_state(tick_state.eligibility_traces, trace_infos)
+            traces_next = jax.tree_util.tree_map(
+                lambda a, b: jnp.where(has_prev, a, b) if a is not None else None,
+                traces_cand,
+                tick_state.eligibility_traces,
+            )
+            where_fns = []
+            replacements = []
+            for i, lvl in enumerate(model.levels):
+                if getattr(lvl.memory, "supports_trace", False) and traces_next[i] is not None and dh_grads[i] is not None:
+                    delta_h = dh_grads[i]
+                    delta_vec = delta_h if delta_h.ndim == 1 else jnp.sum(delta_h, axis=tuple(range(1, delta_h.ndim)))
+                    e_w, e_b = traces_next[i]
+                    where_fns.append(lambda g, idx=i: g.levels[idx].memory.w_in)
+                    replacements.append(delta_vec[:, None] * e_w)
+                    where_fns.append(lambda g, idx=i: g.levels[idx].memory.b_in)
+                    replacements.append(delta_vec * e_b)
+            if where_fns:
+                grads = eqx.tree_at(lambda g: tuple(fn(g) for fn in where_fns), grads, tuple(replacements))
+
         params = eqx.filter(model, eqx.is_array)
         updates, opt_state_cand = param_optim.update(grads, opt_state, params)
         model_cand = eqx.apply_updates(model, updates).postprocess_params()
@@ -249,16 +289,26 @@ def make_online_tick(
             opt_state_cand,
             opt_state,
         )
-        # On tick 0 (has_prev=False), keep initial zero pbn_state so tick 1 runs step(x_0, zero_state) cleanly!
         pbn_state_next = jax.tree_util.tree_map(
             lambda a, b: jnp.where(has_prev, jax.lax.stop_gradient(a), b),
             state_mid,
             state_in,
         )
+        next_prev_ctrl = (
+            None
+            if model.config.action_dim == 0
+            else (
+                jnp.zeros((model.config.action_dim,), dtype=x_t.dtype)
+                if control_input is None
+                else jax.lax.stop_gradient(jnp.reshape(control_input, (model.config.action_dim,)))
+            )
+        )
         tick_state_next = OnlineTickState(
             pbn_state=pbn_state_next,
             prev_x=jax.lax.stop_gradient(x_t),
             has_prev=jnp.asarray(True),
+            prev_control=next_prev_ctrl,
+            eligibility_traces=traces_next,
         )
         return model_next, opt_state_next, tick_state_next, metrics, out_curr
 
@@ -271,12 +321,7 @@ def make_online_step(
     detach_state: bool = True,
     return_outputs: bool = False,
 ):
-    """Build a JIT-compiled streaming / continual-learning chunk step.
-
-    Equivalent to ``make_train_step(param_optim, score_initial_step=True)``
-    with optional ``stop_gradient`` detachment of the carried ``PbnState``
-    between chunks (truncated BPTT across online streams, supporting ``T >= 1``).
-    """
+    """Build a JIT-compiled streaming / continual-learning chunk step."""
     base_step = make_train_step(
         param_optim, score_initial_step=True, return_outputs=return_outputs
     )
@@ -289,10 +334,20 @@ def make_online_step(
         state_prev: PbnState,
         *,
         key: PRNGKeyArray,
+        control_inputs: Optional[Array] = None,
+        attention_gains: Optional[AttentionGains] = None,
+        intero_target: Optional[Array] = None,
     ):
         state_in = jax.lax.stop_gradient(state_prev) if detach_state else state_prev
         model, opt_state, state_next, metrics, outputs = base_step(
-            model, opt_state, x_chunk, key=key, state_prev=state_in
+            model,
+            opt_state,
+            x_chunk,
+            key=key,
+            state_prev=state_in,
+            control_inputs=control_inputs,
+            attention_gains=attention_gains,
+            intero_target=intero_target,
         )
         if detach_state:
             state_next = jax.lax.stop_gradient(state_next)
@@ -308,33 +363,20 @@ def extract_representations(
     key: Optional[PRNGKeyArray] = None,
     inference: bool = True,
     state_prev: Optional[PbnState] = None,
+    control_inputs: Optional[Array] = None,
 ) -> Dict[str, Dict[str, Array]]:
-    """Extract named per-level encoder, decoder, and prediction-error activations.
-
-    Designed for neuroconnectionist analyses from Gütlin et al. (2026):
-      * Representational Similarity Analysis (RSA) across levels & time steps
-      * Unique decoder variance ($R^2(\\text{brain} \\mid \\text{enc} \\cup \\text{dec}) - R^2(\\text{brain} \\mid \\text{enc})$)
-      * Downstream kNN / linear readout on deepest encoder state
-      * Early-vs-late prediction-error dynamics (Schwiedrzik & Freiwald paradigm)
-
-    Args:
-        model: Trained (or untrained) ``PredictiveBrainNetwork``.
-        x_seq: Batched input sequences of shape ``(B, T, *input_shape)``.
-        key: Optional PRNGKey (only used if ``inference=False``).
-        inference: Disable dropout when ``True`` (default).
-        state_prev: Optional initial ``PbnState``.
-
-    Returns:
-        Dict with keys ``"encoder"``, ``"decoder"``, ``"prediction_error"``,
-        ``"posterior"``, and ``"memory"``, each mapping ``level_name -> Array``
-        of shape ``(B, T, ...)``.
-    """
-    _, outputs = _forward_batch(model, x_seq, state_prev, key=key, inference=inference)
+    """Extract named per-level encoder, decoder, prediction-error, posterior, memory, and precision activations."""
+    _, outputs = _forward_batch(
+        model, x_seq, state_prev, key=key, inference=inference, control_inputs=control_inputs
+    )
     names = model.config.names
-    return {
+    reps: Dict[str, Dict[str, Array]] = {
         "encoder": {name: outputs.encoder_outputs[i] for i, name in enumerate(names)},
         "decoder": {name: outputs.decoder_outputs[i] for i, name in enumerate(names)},
         "prediction_error": {name: outputs.prediction_errors[i] for i, name in enumerate(names)},
         "posterior": {name: outputs.posteriors[i] for i, name in enumerate(names)},
         "memory": {name: outputs.memory_outputs[i] for i, name in enumerate(names)},
     }
+    if model.config.enable_precision:
+        reps["log_precision"] = {name: outputs.log_precisions[i] for i, name in enumerate(names)}
+    return reps

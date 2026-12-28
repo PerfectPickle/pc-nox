@@ -144,6 +144,8 @@ class PbnLevelSpec:
     act_fn: Optional[str] = None
     norm: Optional[str] = None
     dropout_rate: Optional[float] = None
+    enable_precision: Optional[bool] = None
+    precision_granularity: Optional[str] = None
     stop_grad_bu_in: Optional[bool] = None
     stop_grad_td_in: Optional[bool] = None
     stop_grad_loss_target: Optional[bool] = None
@@ -201,6 +203,10 @@ class PbnLevelSpec:
         if self.dropout_rate is not None:
             if not math.isfinite(self.dropout_rate) or not (0.0 <= self.dropout_rate < 1.0):
                 errs.append(f"dropout_rate must be in [0, 1), got {self.dropout_rate!r}")
+        if self.precision_granularity is not None and self.precision_granularity not in ("unit", "channel", "scalar"):
+            errs.append(
+                f"precision_granularity must be 'unit', 'channel', or 'scalar', got {self.precision_granularity!r}"
+            )
         if errs:
             raise ValueError(f"invalid PbnLevelSpec {self.name!r}:\n  - " + "\n  - ".join(errs))
 
@@ -264,6 +270,18 @@ class PbnConfig:
     stop_grad_posterior_skip: bool = False
     top_td_source: str = "encoder"
     weight_decay: float = 0.0
+    action_dim: int = 0
+    intero_dim: int = 0
+    intero_precision: Optional[float] = None
+    enable_precision: bool = False
+    precision_granularity: str = "channel"
+    precision_min: float = 0.05
+    precision_max: float = 20.0
+    precision_init: float = 1.0
+    precision_hidden: Optional[int] = None
+    highway_alpha: float = 0.0
+    highway_seed: int = 0
+    enable_eligibility_traces: bool = False
 
     def __post_init__(self):
         specs = tuple(
@@ -293,6 +311,22 @@ class PbnConfig:
             errs.append(f"weight_decay must be finite and >= 0, got {self.weight_decay!r}")
         if not math.isfinite(self.encoder_reg_weight) or self.encoder_reg_weight < 0.0:
             errs.append(f"encoder_reg_weight must be finite and >= 0, got {self.encoder_reg_weight!r}")
+        if isinstance(self.action_dim, bool) or not isinstance(self.action_dim, int) or self.action_dim < 0:
+            errs.append(f"action_dim must be a non-negative int, got {self.action_dim!r}")
+        if isinstance(self.intero_dim, bool) or not isinstance(self.intero_dim, int) or self.intero_dim < 0:
+            errs.append(f"intero_dim must be a non-negative int, got {self.intero_dim!r}")
+        if self.intero_precision is not None and (not math.isfinite(self.intero_precision) or self.intero_precision <= 0.0):
+            errs.append(f"intero_precision must be None or finite > 0, got {self.intero_precision!r}")
+        if self.precision_granularity not in ("unit", "channel", "scalar"):
+            errs.append(f"precision_granularity must be 'unit', 'channel', or 'scalar', got {self.precision_granularity!r}")
+        if not (math.isfinite(self.precision_min) and math.isfinite(self.precision_max) and 0.0 < self.precision_min < self.precision_max):
+            errs.append(f"precision bounds must satisfy 0 < precision_min < precision_max, got ({self.precision_min}, {self.precision_max})")
+        if not (math.isfinite(self.precision_init) and self.precision_min < self.precision_init < self.precision_max):
+            errs.append(f"precision_init ({self.precision_init}) must lie strictly in ({self.precision_min}, {self.precision_max})")
+        if not math.isfinite(self.highway_alpha) or self.highway_alpha < 0.0:
+            errs.append(f"highway_alpha must be finite and >= 0, got {self.highway_alpha!r}")
+        if isinstance(self.highway_seed, bool) or not isinstance(self.highway_seed, int) or self.highway_seed < 0:
+            errs.append(f"highway_seed must be a non-negative int, got {self.highway_seed!r}")
 
         if errs:
             raise ValueError("invalid PbnConfig:\n  - " + "\n  - ".join(errs))

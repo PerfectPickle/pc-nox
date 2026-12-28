@@ -35,6 +35,7 @@ class PbnState(NamedTuple):
     priors: Tuple[Array, ...]
     memories: Tuple[Array, ...]
     sigreg_states: Tuple[SigRegState, ...]
+    log_precisions: Tuple[Array, ...]
 
 
 class PbnStepOutputs(NamedTuple):
@@ -73,6 +74,10 @@ class PbnStepOutputs(NamedTuple):
     decoder_outputs: Tuple[Array, ...]
     prediction_errors: Tuple[Array, ...]
     online_reg_losses: Tuple[Array, ...]
+    memory_aux_losses: Tuple[Array, ...]
+    log_precisions: Tuple[Array, ...]
+    prior_log_precisions: Tuple[Array, ...]
+    intero_pred: Optional[Array] = None
 
 
 # Sequence outputs have the exact same fields as `PbnStepOutputs`, stacked along
@@ -84,20 +89,18 @@ class OnlineTickState(NamedTuple):
     """Carried state for true $B=1, T=1$ online single-tick PBN learning.
 
     Stores the detached ``PbnState`` from before the previous observation
-    together with the previous observation ``prev_x`` so that when a new
-    observation ``x_t`` arrives, the single transition ``prev_x -> x_t`` is
-    differentiated live without any unbounded BPTT or batching.
-
-    Attributes:
-        pbn_state: Recurrent ``PbnState`` prior to ``prev_x``.
-        prev_x: Most recent observation $x_{t-1}$ of shape ``config.input_shape``.
-        has_prev: Scalar bool array (``False`` before the first tick, ``True``
-            thereafter).
+    together with the previous observation ``prev_x``, optional previous
+    control/action ``prev_control``, optional eligibility traces, and
+    ``has_prev`` flag so that when a new observation ``x_t`` arrives, the
+    single transition ``(prev_x, prev_control) -> x_t`` is differentiated live
+    without unbounded BPTT or batching.
     """
 
     pbn_state: PbnState
     prev_x: Array
     has_prev: Array
+    prev_control: Optional[Array] = None
+    eligibility_traces: Optional[Tuple[Optional[Tuple[Array, Array]], ...]] = None
 
 
 class McDropoutPrediction(NamedTuple):

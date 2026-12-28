@@ -1,34 +1,26 @@
 """pbn/model.py
 
-`PredictiveBrainNetwork`: modular, PC-compliant hierarchical recurrent
-autoencoder framework (Gütlin, Auksztulewicz, & Doerig, 2026).
+`PredictiveBrainNetwork`: modular, online-first, PC-compliant hierarchical
+recurrent autoencoder framework (Gütlin, Auksztulewicz, & Doerig, 2026)
+extended with:
+  * Online & batched SIGReg (`sigreg.py`),
+  * Action/control conditioning & DPC-modulated multi-timescale memory (`dpc_cgc`),
+  * Embedded temporal `GraphModel` (`tpch_memory`) & Titans/HOPE (`titans_slot`) memory cells,
+  * Exact local e-prop / tPC-E eligibility traces (`zero_eligibility_state`, `update_eligibility_state`),
+  * Heteroscedastic & attentional precision (`PrecisionHead`, `expected_ambiguity`),
+  * Stop-gradiented 1-hop sensory error highways (PBN-native HEP),
+  * Optional interoceptive / homeostatic readout head (`intero_dim > 0`),
+  * Monte Carlo dropout uncertainty (`mc_predict`; Gal & Ghahramani, 2016).
 
 Inherits `(eqx.Module, ModelBase)` with `model_type = "pbn"`, registering
-automatically in `MODEL_REGISTRY` for seamless `save_checkpoint` /
-`load_checkpoint` support.
-
-At every time step $t$:
-  1. **Bottom-up pass** ($l = 0 \\to L - 1$):
-     Combines incoming bottom-up signal $z_l^{(t)}$ with previous top-down
-     prior $\\hat{z}_l^{(t-1)}$ via `prior_merge`, then encodes
-     $e_l^{(t)} = \\text{Encoder}_l(m_l^{(t)})$.
-  2. **Top-down pass** ($l = L - 1 \\to 0$):
-     Updates the optional posterior-pathway `memory` cell
-     $(c_l^{(t)}, h_l^{(t)}) = \\text{Memory}_l(e_l^{(t)}, h_l^{(t-1)})$,
-     fuses $c_l^{(t)}$ with the top-down prediction from level $l+1$ via
-     `posterior_merge`, and decodes the next-step top-down prediction
-     $\\hat{z}_l^{(t)} = \\text{Decoder}_l(q_l^{(t)})$.
-  3. **Configurable stop-gradients** control gradient locality at every
-     hierarchical and temporal boundary (`stop_grad_bu_in`, `stop_grad_td_in`,
-     `stop_grad_loss_target`, `stop_grad_prior_time`, `stop_grad_memory_time`,
-     `stop_grad_posterior_skip`).
-  4. **Local losses** (`prior_loss`, optional `posterior_loss`, optional
-     `encoder_reg`) are evaluated per level and summed for training.
-  5. **Bayesian uncertainty** is estimated via Monte Carlo dropout
-     (`mc_predict`; Gal & Ghahramani, 2016).
+automatically in `MODEL_REGISTRY` for full `save_checkpoint` / `load_checkpoint`
+compatibility.
 """
 
-from typing import ClassVar, Dict, List, Optional, Tuple
+import math
+from math import prod
+from typing import ClassVar, Dict, List, Mapping, Optional, Sequence, Tuple, Union
+import zlib
 
 import equinox as eqx
 import jax
@@ -37,6 +29,8 @@ import jax.random as jr
 from jaxtyping import Array, PRNGKeyArray
 
 from pc_nox.core.model_base import ModelBase
+from pc_nox.models.graph.precision import resolve_precision_shape
+from .calibration import auto_highway_sigma, auto_pbn_intero_precision, auto_pbn_obs_precision
 from .config import PbnConfig
 from .level import PbnLevel, build_levels
 from .losses import (
@@ -45,9 +39,12 @@ from .losses import (
     compute_encoder_reg,
     compute_pair_loss,
 )
-from .memory import memory_state_shape
+from .memory import _broadcast_channel, _spatial_mean, init_memory_state
 from .sigreg import is_online_sigreg, online_sigreg_step, zero_sigreg_state
 from .state import McDropoutPrediction, PbnSequenceOutputs, PbnState, PbnStepOutputs
+
+AttentionGains = Mapping[str, Union[Array, float]]
+PbnEligibilityTraces = Tuple[Optional[Tuple[Array, Array]], ...]
 
 
 def _validate_loss_names(config: PbnConfig) -> None:
@@ -71,71 +68,106 @@ def _validate_loss_names(config: PbnConfig) -> None:
 class PredictiveBrainNetwork(eqx.Module, ModelBase):
     """Predictive Brain Network (PBN; Gütlin, Auksztulewicz, & Doerig, 2026).
 
-    Example:
-        >>> from pc_nox.utils.pbn_specs import make_mlp_pbn_config
-        >>> from pc_nox.models.pbn import PredictiveBrainNetwork
-        >>> cfg = make_mlp_pbn_config([32, 16, 8], variant="local_gradients")
-        >>> model = PredictiveBrainNetwork(cfg, key=jr.PRNGKey(0))
-        >>> state, outputs = model.forward_sequence(x_seq, key=jr.PRNGKey(1))
-
     Attributes:
         config: Frozen, hashable ``PbnConfig`` (static field).
         levels: Tuple of ``PbnLevel`` modules ordered bottom-to-top ``0..L-1``.
+        intero_head: Optional linear head predicting next-step interoceptive
+            signals from the topmost level's posterior when ``config.intero_dim > 0``.
     """
 
     model_type: ClassVar[str] = "pbn"
     config_cls: ClassVar[type] = PbnConfig
     config: PbnConfig = eqx.field(static=True)
     levels: Tuple[PbnLevel, ...]
+    intero_head: Optional[eqx.nn.Linear]
 
     def __init__(self, config: PbnConfig, *, key: PRNGKeyArray):
         if not isinstance(config, PbnConfig):
             raise TypeError(f"config must be a PbnConfig, got {type(config).__name__}")
         _validate_loss_names(config)
         self.config = config
-        self.levels = build_levels(config, key)
+        k_levels, k_intero = jr.split(key, 2)
+        self.levels = build_levels(config, k_levels)
+        if config.intero_dim > 0:
+            top_c = config.top_shape[0]
+            self.intero_head = eqx.nn.Linear(top_c, config.intero_dim, key=k_intero)
+        else:
+            self.intero_head = None
 
     # ------------------------------------------------------------------ #
-    # State initialisation
+    # State & eligibility-trace initialisation
     # ------------------------------------------------------------------ #
 
     def init_state(self, batch_size: Optional[int] = None) -> PbnState:
-        """Build an all-zero ``PbnState`` (unbatched, or with leading ``batch_size``)."""
+        """Build an initial ``PbnState`` (unbatched, or with leading ``batch_size``)."""
         state = self.zero_activities(self.config)
         if batch_size is None:
             return state
         return jax.tree_util.tree_map(
-            lambda z: jnp.zeros((batch_size,) + z.shape, dtype=z.dtype), state
+            lambda z: jnp.broadcast_to(z[None, ...], (batch_size,) + z.shape).copy(), state
         )
+
+    def zero_eligibility_state(self) -> PbnEligibilityTraces:
+        """Build zero-initialised e-prop / tPC-E eligibility traces for every traceable memory cell."""
+        traces: List[Optional[Tuple[Array, Array]]] = []
+        for level in self.levels:
+            if getattr(level.memory, "supports_trace", False):
+                shapes = level.memory.trace_param_shapes()
+                traces.append(tuple(jnp.zeros(shp, dtype=jnp.float32) for _, shp, _ in shapes))
+            else:
+                traces.append(None)
+        return tuple(traces)
+
+    def update_eligibility_state(
+        self,
+        traces: PbnEligibilityTraces,
+        trace_infos: Sequence[Optional[Tuple[Array, Array]]],
+    ) -> PbnEligibilityTraces:
+        r"""Advance per-level memory eligibility traces by one tick:
+
+        $$E_t^{(W)} = (1 - \bar{g}_t) \odot E_{t-1}^{(W)} + \bar{g}_t \otimes \bar{x}_t, \qquad
+          E_t^{(b)} = (1 - \bar{g}_t) \odot E_{t-1}^{(b)} + \bar{g}_t.$$
+        """
+        updated: List[Optional[Tuple[Array, Array]]] = []
+        for tr, info in zip(traces, trace_infos):
+            if tr is None or info is None:
+                updated.append(tr)
+            else:
+                g_bar, x_bar = jax.lax.stop_gradient(info[0]), jax.lax.stop_gradient(info[1])
+                e_w_prev, e_b_prev = tr
+                e_w = (1.0 - g_bar)[:, None] * e_w_prev + g_bar[:, None] * x_bar[None, :]
+                e_b = (1.0 - g_bar) * e_b_prev + g_bar
+                updated.append((e_w, e_b))
+        return tuple(updated)
+
+    # ------------------------------------------------------------------ #
+    # Fixed random stop-gradiented sensory error highways (PBN-native HEP)
+    # ------------------------------------------------------------------ #
+
+    def _highway_projection(self, level_idx: int, src_c: int, dst_c: int, dtype) -> Array:
+        """Regenerate deterministic fixed random matrix $V_{0 \\to l} \\in \\mathbb{R}^{C_{l+1} \\times C_0}$."""
+        base = jr.PRNGKey(int(self.config.highway_seed))
+        key = jr.fold_in(base, zlib.crc32(f"pbn_hw:{self.config.level_specs[level_idx].name}".encode()))
+        sigma = auto_highway_sigma(src_c)
+        return (sigma * jr.normal(key, (dst_c, src_c), dtype=dtype))
 
     # ------------------------------------------------------------------ #
     # Forward dynamics: single step & fused sequence scan
     # ------------------------------------------------------------------ #
 
-    def step(
+    def _step_internal(
         self,
         x_t: Array,
         state_prev: PbnState,
         *,
+        control_input: Optional[Array] = None,
+        memory_priors: Optional[Sequence[Optional[Tuple[Array, float]]]] = None,
+        dh_probes: Optional[Sequence[Optional[Array]]] = None,
         key: Optional[PRNGKeyArray] = None,
         inference: bool = False,
         batch_axis_name: Optional[str] = None,
-    ) -> Tuple[PbnState, PbnStepOutputs]:
-        """Run one autoregressive time step $t$ (unbatched input ``x_t``).
-
-        Args:
-            x_t: Sensory input at step $t$, shape ``config.input_shape``.
-            state_prev: Previous recurrent ``PbnState(priors, memories)``.
-            key: Optional PRNGKey for Monte Carlo dropout. Ignored when
-                ``inference=True``.
-            inference: If ``True``, disables dropout (deterministic forward pass).
-            batch_axis_name: Optional ``vmap`` axis name for ``PbnBatchNorm``.
-
-        Returns:
-            ``(state_next, outputs)`` where ``state_next`` holds the updated
-            priors (current decoder outputs) and memory states, and ``outputs``
-            is a ``PbnStepOutputs`` containing every distinct population signal.
-        """
+    ) -> Tuple[PbnState, PbnStepOutputs, Tuple[Optional[Tuple[Array, Array]], ...]]:
+        """Internal step also returning per-level memory `trace_infos` for e-prop."""
         cfg = self.config
         n_levels = cfg.n_levels
         if x_t.shape != cfg.input_shape:
@@ -167,13 +199,11 @@ class PredictiveBrainNetwork(eqx.Module, ModelBase):
             priors_used.append(prior_raw)
             prediction_errors.append(raw_bu - prior_raw)
 
-            # Cross-level bottom-up stop-gradient (only between levels, i > 0)
             bu_for_enc = (
                 jax.lax.stop_gradient(raw_bu)
                 if (i > 0 and cfg.get(spec, "stop_grad_bu_in"))
                 else raw_bu
             )
-            # Temporal stop-gradient through recurrent prior merge
             prior_for_merge = (
                 jax.lax.stop_gradient(prior_raw)
                 if cfg.get(spec, "stop_grad_prior_time")
@@ -190,7 +220,6 @@ class PredictiveBrainNetwork(eqx.Module, ModelBase):
             prior_merged.append(merged_i)
             encoder_outputs.append(enc_i)
 
-            # Stateful online SIGReg step (no-op for stateless / non-online regularisers)
             enc_reg_name = cfg.get(spec, "encoder_reg")
             reg_loss_i, sr_next_i = online_sigreg_step(
                 enc_reg_name,
@@ -206,12 +235,19 @@ class PredictiveBrainNetwork(eqx.Module, ModelBase):
 
             raw_bu = enc_i
 
+        # Optional 1-hop sensory error highway vector (strictly stop-gradiented!)
+        use_hw = cfg.highway_alpha > 0.0 and n_levels > 1
+        sensory_err_vec = jax.lax.stop_gradient(_spatial_mean(prediction_errors[0])) if use_hw else None
+
         # 2. Top-down pass: level L - 1 -> 0
         memory_outputs: List[Optional[Array]] = [None] * n_levels
         mem_next_list: List[Optional[Array]] = [None] * n_levels
         td_inputs: List[Optional[Array]] = [None] * n_levels
         posteriors: List[Optional[Array]] = [None] * n_levels
         decoder_outputs: List[Optional[Array]] = [None] * n_levels
+        mem_aux_losses: List[Optional[Array]] = [None] * n_levels
+        log_prec_next: List[Optional[Array]] = [None] * n_levels
+        trace_infos: List[Optional[Tuple[Array, Array]]] = [None] * n_levels
 
         for i in range(n_levels - 1, -1, -1):
             spec = cfg.level_specs[i]
@@ -238,10 +274,31 @@ class PredictiveBrainNetwork(eqx.Module, ModelBase):
                     else raw_td
                 )
 
-            mem_out_i, mem_next_i, post_i, dec_i = level.decode_step(
+            hw_nudge = None
+            if use_hw and i > 0:
+                v_mat = self._highway_projection(i, cfg.input_shape[0], spec.out_shape[0], enc_i.dtype)
+                nudge_vec = cfg.highway_alpha * jnp.tanh(v_mat @ sensory_err_vec)
+                hw_nudge = _broadcast_channel(nudge_vec, enc_i.ndim)
+
+            mem_prior_i = None if memory_priors is None else memory_priors[i]
+            dh_probe_i = None if dh_probes is None else dh_probes[i]
+
+            (
+                mem_out_i,
+                mem_next_i,
+                post_i,
+                dec_i,
+                aux_i,
+                lp_i,
+                tr_info_i,
+            ) = level.decode_step(
                 enc_i,
                 mem_prev_i,
                 td_in_i,
+                control_input=control_input,
+                highway_nudge=hw_nudge,
+                memory_prior=mem_prior_i,
+                dh_probe=dh_probe_i,
                 stop_grad_posterior_skip=sg_post_skip,
                 key=td_keys[i],
                 inference=inference,
@@ -252,11 +309,21 @@ class PredictiveBrainNetwork(eqx.Module, ModelBase):
             td_inputs[i] = td_in_i
             posteriors[i] = post_i
             decoder_outputs[i] = dec_i
+            mem_aux_losses[i] = aux_i
+            log_prec_next[i] = lp_i
+            trace_infos[i] = tr_info_i
+
+        intero_pred = (
+            self.intero_head(_spatial_mean(posteriors[-1]))
+            if self.intero_head is not None
+            else None
+        )
 
         state_next = PbnState(
             priors=tuple(decoder_outputs),
             memories=tuple(mem_next_list),
             sigreg_states=tuple(sigreg_states_next),
+            log_precisions=tuple(log_prec_next),
         )
         outputs = PbnStepOutputs(
             bu_inputs=tuple(bu_inputs),
@@ -269,6 +336,33 @@ class PredictiveBrainNetwork(eqx.Module, ModelBase):
             decoder_outputs=tuple(decoder_outputs),
             prediction_errors=tuple(prediction_errors),
             online_reg_losses=tuple(online_reg_losses),
+            memory_aux_losses=tuple(mem_aux_losses),
+            log_precisions=tuple(log_prec_next),
+            prior_log_precisions=state_prev.log_precisions,
+            intero_pred=intero_pred,
+        )
+        return state_next, outputs, tuple(trace_infos)
+
+    def step(
+        self,
+        x_t: Array,
+        state_prev: PbnState,
+        *,
+        control_input: Optional[Array] = None,
+        memory_priors: Optional[Sequence[Optional[Tuple[Array, float]]]] = None,
+        key: Optional[PRNGKeyArray] = None,
+        inference: bool = False,
+        batch_axis_name: Optional[str] = None,
+    ) -> Tuple[PbnState, PbnStepOutputs]:
+        """Run one autoregressive time step $t$ (unbatched input ``x_t``)."""
+        state_next, outputs, _ = self._step_internal(
+            x_t,
+            state_prev,
+            control_input=control_input,
+            memory_priors=memory_priors,
+            key=key,
+            inference=inference,
+            batch_axis_name=batch_axis_name,
         )
         return state_next, outputs
 
@@ -277,25 +371,12 @@ class PredictiveBrainNetwork(eqx.Module, ModelBase):
         x_seq: Array,
         state_init: Optional[PbnState] = None,
         *,
+        control_inputs: Optional[Array] = None,
         key: Optional[PRNGKeyArray] = None,
         inference: bool = False,
         batch_axis_name: Optional[str] = None,
     ) -> Tuple[PbnState, PbnSequenceOutputs]:
-        """Run the PBN over an unbatched sequence ``x_seq`` of shape ``(T, *input_shape)``.
-
-        Fuses all time steps into a single ``jax.lax.scan``.
-
-        Args:
-            x_seq: Input sequence of shape ``(T, *config.input_shape)``.
-            state_init: Optional initial ``PbnState`` (defaults to zeros).
-            key: Optional PRNGKey (split across time steps for MC dropout).
-            inference: If ``True``, disables dropout.
-            batch_axis_name: Optional ``vmap`` axis name for ``PbnBatchNorm``.
-
-        Returns:
-            ``(state_final, seq_outputs)`` where every field of ``seq_outputs``
-            has leading time axis ``T``.
-        """
+        """Run the PBN over an unbatched sequence ``x_seq`` of shape ``(T, *input_shape)``."""
         if x_seq.ndim != len(self.config.input_shape) + 1 or x_seq.shape[1:] != self.config.input_shape:
             raise ValueError(
                 f"x_seq must have shape (T, *{self.config.input_shape}), got {x_seq.shape}"
@@ -306,46 +387,59 @@ class PredictiveBrainNetwork(eqx.Module, ModelBase):
         if key is not None and not inference:
             step_keys = jr.split(key, t_steps)
             def scan_body(state, xs):
-                x_t, k_t = xs
+                x_t, c_t, k_t = xs
                 return self.step(
-                    x_t, state, key=k_t, inference=False, batch_axis_name=batch_axis_name
+                    x_t, state, control_input=c_t, key=k_t, inference=False, batch_axis_name=batch_axis_name
                 )
-            return jax.lax.scan(scan_body, state0, (x_seq, step_keys))
+            return jax.lax.scan(scan_body, state0, (x_seq, control_inputs, step_keys))
         else:
-            def scan_body(state, x_t):
+            def scan_body(state, xs):
+                x_t, c_t = xs
                 return self.step(
-                    x_t, state, key=None, inference=True, batch_axis_name=batch_axis_name
+                    x_t, state, control_input=c_t, key=None, inference=True, batch_axis_name=batch_axis_name
                 )
-            return jax.lax.scan(scan_body, state0, x_seq)
+            return jax.lax.scan(scan_body, state0, (x_seq, control_inputs))
 
     def predict(
         self,
         x_seq: Array,
         state_init: Optional[PbnState] = None,
         *,
+        control_inputs: Optional[Array] = None,
         key: Optional[PRNGKeyArray] = None,
         inference: bool = True,
         batch_axis_name: Optional[str] = None,
     ) -> Tuple[Tuple[Array, ...], Array]:
-        """Implement ``ModelBase.predict`` on a sequence ``x_seq`` of shape ``(T, *input_shape)``.
-
-        Returns:
-            ``(decoder_outputs, sensory_prediction)`` where ``decoder_outputs``
-            is the per-level tuple of top-down predictions and
-            ``sensory_prediction = decoder_outputs[0]`` is the lowest-level
-            next-frame prediction.
-        """
+        """Implement ``ModelBase.predict`` on a sequence ``x_seq`` of shape ``(T, *input_shape)``."""
         _, outputs = self.forward_sequence(
-            x_seq, state_init=state_init, key=key, inference=inference, batch_axis_name=batch_axis_name
+            x_seq,
+            state_init=state_init,
+            control_inputs=control_inputs,
+            key=key,
+            inference=inference,
+            batch_axis_name=batch_axis_name,
         )
         return outputs.decoder_outputs, outputs.decoder_outputs[0]
 
     # ------------------------------------------------------------------ #
-    # Local losses & weight decay
+    # Heteroscedastic Ambiguity & Local Losses
     # ------------------------------------------------------------------ #
 
+    def expected_ambiguity(self, outputs: PbnStepOutputs) -> Dict[str, Array]:
+        r"""Gaussian expected ambiguity (aleatoric conditional entropy) per level:
+
+        $$H[p(z_l \mid q_l)] = \frac{1}{2}\sum_i \left(\log(2\pi e) - \log \hat{\pi}_{l, i}\right).$$
+        """
+        const = math.log(2.0 * math.pi * math.e)
+        out: Dict[str, Array] = {}
+        for i, spec in enumerate(self.config.level_specs):
+            lp = jnp.broadcast_to(outputs.log_precisions[i], outputs.decoder_outputs[i].shape)
+            # Sum over feature dims (preserving any leading batch/time axes)
+            feat_axes = tuple(range(lp.ndim - len(spec.in_shape), lp.ndim))
+            out[spec.name] = 0.5 * jnp.sum(const - lp, axis=feat_axes)
+        return out
+
     def _weight_decay_loss(self) -> Array:
-        """Optional explicit L2 penalty on 2-D+ weight arrays when `config.weight_decay > 0`."""
         if self.config.weight_decay <= 0.0:
             return jnp.asarray(0.0, dtype=jnp.float32)
         leaves = jax.tree_util.tree_leaves(eqx.filter(self, eqx.is_array))
@@ -359,42 +453,27 @@ class PredictiveBrainNetwork(eqx.Module, ModelBase):
         outputs: PbnSequenceOutputs,
         *,
         score_initial_step: bool = False,
+        attention_gains: Optional[AttentionGains] = None,
+        intero_target: Optional[Array] = None,
         key: Optional[PRNGKeyArray] = None,
     ) -> Tuple[Array, Dict[str, Array]]:
         """Compute total loss and per-level diagnostics from ``PbnSequenceOutputs``
-        or single-tick ``PbnStepOutputs``.
-
-        Accepts batched sequence ``(B, T, ...)``, unbatched sequence ``(T, ...)``,
-        or unbatched single-tick ``(*input_shape,)`` outputs.
-
-        By default (``score_initial_step=False``), prior prediction losses align
-        step ``t - 1``'s decoder prediction ``outputs.priors[l][:, 1:]`` with
-        step ``t``'s bottom-up representation ``outputs.bu_inputs[l][:, 1:]``
-        (requires ``T >= 2``). Pass ``score_initial_step=True`` when continuing
-        from a warm recurrent ``state_init`` so step ``0`` is scored as well
-        (supports online ``T == 1`` learning).
-
-        Args:
-            outputs: ``PbnSequenceOutputs`` or ``PbnStepOutputs``.
-            score_initial_step: Whether to include step ``t = 0`` in prior loss.
-            key: Optional PRNGKey used to resample random slices in batched
-                ``encoder_reg="sigreg"``.
-
-        Returns:
-            ``(total_loss, metrics)`` where ``metrics`` maps ``"total"``,
-            ``"per_level"`` (shape ``(L,)``), ``"weight_decay"``, and per-level
-            entries ``"{level.name}/prior"``, ``"{level.name}/posterior"``,
-            ``"{level.name}/enc_reg"``, ``"{level.name}/total"``.
-        """
+        or single-tick ``PbnStepOutputs``."""
         cfg = self.config
         in_ndim = len(cfg.input_shape)
         got_ndim = outputs.bu_inputs[0].ndim
         if got_ndim == in_ndim:
-            # Unbatched single-tick `PbnStepOutputs` -> shape (1, 1, ...)
-            outputs = jax.tree_util.tree_map(lambda a: a[None, None, ...], outputs)
+            outputs = jax.tree_util.tree_map(
+                lambda a: a[None, None, ...] if a is not None else None, outputs
+            )
+            if intero_target is not None and intero_target.ndim == 1:
+                intero_target = intero_target[None, None, :]
         elif got_ndim == in_ndim + 1:
-            # Unbatched sequence `(T, ...)` -> shape (1, T, ...)
-            outputs = jax.tree_util.tree_map(lambda a: a[None, ...], outputs)
+            outputs = jax.tree_util.tree_map(
+                lambda a: a[None, ...] if a is not None else None, outputs
+            )
+            if intero_target is not None and intero_target.ndim == 2:
+                intero_target = intero_target[None, ...]
 
         t_steps = outputs.bu_inputs[0].shape[1]
         if not score_initial_step and t_steps < 2:
@@ -412,20 +491,30 @@ class PredictiveBrainNetwork(eqx.Module, ModelBase):
             post_loss_name = cfg.get(spec, "posterior_loss")
             enc_reg_name = cfg.get(spec, "encoder_reg")
             enc_reg_w = float(cfg.get(spec, "encoder_reg_weight"))
+            use_prec = bool(cfg.get(spec, "enable_precision"))
+            attn_i = 1.0 if (attention_gains is None or spec.name not in attention_gains) else attention_gains[spec.name]
 
-            # 1. Prior predictive loss: compares previous top-down prediction against new bottom-up input.
+            # 1. Prior predictive loss (supports heteroscedastic Gaussian VFE when enable_precision=True)
             if prior_loss_name != "none" and spec.prior_loss_weight > 0.0:
                 pred_prior = outputs.priors[i][:, t_slice]
                 target_bu = outputs.bu_inputs[i][:, t_slice]
                 if cfg.get(spec, "stop_grad_loss_target"):
                     target_bu = jax.lax.stop_gradient(target_bu)
-                l_prior = spec.prior_loss_weight * compute_pair_loss(
-                    prior_loss_name, pred_prior, target_bu, spec.opts_dict("prior_loss_options")
-                )
+                if use_prec and prior_loss_name in ("mse", "heteroscedastic_mse"):
+                    log_prec = outputs.prior_log_precisions[i][:, t_slice]
+                    prec = jnp.exp(log_prec)
+                    sq_err = (pred_prior - target_bu) ** 2
+                    l_prior = spec.prior_loss_weight * jnp.mean(
+                        0.5 * attn_i * (prec * sq_err - log_prec)
+                    )
+                else:
+                    l_prior = spec.prior_loss_weight * attn_i * compute_pair_loss(
+                        prior_loss_name, pred_prior, target_bu, spec.opts_dict("prior_loss_options")
+                    )
             else:
                 l_prior = jnp.asarray(0.0, dtype=outputs.bu_inputs[i].dtype)
 
-            # 2. Optional posterior fill-in loss: compares top-down signal vs memory output.
+            # 2. Optional posterior fill-in loss
             if post_loss_name != "none" and spec.posterior_loss_weight > 0.0:
                 td_sig = outputs.td_inputs[i]
                 mem_sig = outputs.memory_outputs[i]
@@ -437,7 +526,7 @@ class PredictiveBrainNetwork(eqx.Module, ModelBase):
             else:
                 l_post = jnp.asarray(0.0, dtype=outputs.bu_inputs[i].dtype)
 
-            # 3. Optional encoder activity / covariance / variance / SIGReg regularisation.
+            # 3. Encoder regularisation (Online SIGReg or stateless reg)
             if enc_reg_name != "none" and enc_reg_w > 0.0:
                 if is_online_sigreg(enc_reg_name):
                     l_reg = enc_reg_w * jnp.mean(outputs.online_reg_losses[i])
@@ -451,17 +540,44 @@ class PredictiveBrainNetwork(eqx.Module, ModelBase):
             else:
                 l_reg = jnp.asarray(0.0, dtype=outputs.bu_inputs[i].dtype)
 
-            level_total = l_prior + l_post + l_reg
+            # 4. Internal memory cell local auxiliary loss (e.g. TpchGraphMemoryCell local VFE)
+            l_mem_aux = jnp.mean(outputs.memory_aux_losses[i])
+
+            level_total = l_prior + l_post + l_reg + l_mem_aux
             per_level_totals.append(level_total)
             metrics[f"{spec.name}/prior"] = l_prior
             metrics[f"{spec.name}/posterior"] = l_post
             metrics[f"{spec.name}/enc_reg"] = l_reg
+            metrics[f"{spec.name}/mem_aux"] = l_mem_aux
             metrics[f"{spec.name}/total"] = level_total
+
+        # 5. Optional local interoceptive / homeostatic readout loss at top level
+        if self.intero_head is not None and intero_target is not None and outputs.intero_pred is not None:
+            obs_d = prod(cfg.input_shape)
+            l0_d = prod(cfg.level_specs[0].out_shape)
+            top_d = cfg.top_shape[0]
+            obs_p = auto_pbn_obs_precision(obs_d, l0_d)
+            i_prec = (
+                float(cfg.intero_precision)
+                if cfg.intero_precision is not None
+                else auto_pbn_intero_precision(cfg.intero_dim, obs_d, obs_p, top_d)
+            )
+            # Align intero_pred (t-1 -> t) when scoring sequence, or direct when single tick
+            if intero_target.shape[1] == outputs.intero_pred.shape[1]:
+                i_pred = outputs.intero_pred[:, t_slice]
+                i_tgt = intero_target[:, t_slice]
+            else:
+                i_pred = outputs.intero_pred[:, : intero_target.shape[1]]
+                i_tgt = intero_target
+            l_intero = 0.5 * i_prec * jnp.mean((i_pred - i_tgt) ** 2)
+        else:
+            l_intero = jnp.asarray(0.0, dtype=outputs.bu_inputs[0].dtype)
 
         per_level_arr = jnp.stack(per_level_totals)
         wd_loss = self._weight_decay_loss()
-        total_loss = jnp.sum(per_level_arr) + wd_loss
+        total_loss = jnp.sum(per_level_arr) + l_intero + wd_loss
         metrics["per_level"] = per_level_arr
+        metrics["intero"] = l_intero
         metrics["weight_decay"] = wd_loss
         metrics["total"] = total_loss
         return total_loss, metrics
@@ -477,33 +593,12 @@ class PredictiveBrainNetwork(eqx.Module, ModelBase):
         key: PRNGKeyArray,
         n_samples: int = 20,
         state_init: Optional[PbnState] = None,
+        control_inputs: Optional[Array] = None,
         mc_dropout: bool = True,
         return_samples: bool = False,
         batch_axis_name: Optional[str] = None,
     ) -> McDropoutPrediction:
-        """Estimate predictive mean and variance via Monte Carlo dropout.
-
-        Runs ``n_samples`` forward passes over ``x_seq`` (unbatched ``(T, *input_shape)``
-        or batched ``(B, T, *input_shape)``) with distinct dropout masks when
-        ``mc_dropout=True`` (or deterministic passes when ``mc_dropout=False``,
-        producing zero variance as in Figure 5's control condition).
-
-        Args:
-            x_seq: Input sequence of shape ``(T, *input_shape)`` or
-                ``(B, T, *input_shape)``.
-            key: PRNGKey split across ``n_samples`` stochastic passes.
-            n_samples: Number of Monte Carlo forward passes (must be >= 1).
-            state_init: Optional initial ``PbnState``.
-            mc_dropout: If ``True``, keep dropout active (``inference=False``);
-                if ``False``, disable dropout (deterministic control).
-            return_samples: If ``True``, include raw per-sample decoder
-                predictions in ``McDropoutPrediction.samples``.
-            batch_axis_name: Optional batch axis name when called inside an
-                outer ``vmap``.
-
-        Returns:
-            ``McDropoutPrediction`` with per-level predictive mean and variance.
-        """
+        """Estimate predictive mean and variance via Monte Carlo dropout."""
         if n_samples < 1:
             raise ValueError(f"n_samples must be >= 1, got {n_samples}")
         is_batched = x_seq.ndim == len(self.config.input_shape) + 2
@@ -521,17 +616,23 @@ class PredictiveBrainNetwork(eqx.Module, ModelBase):
             def one_sample(skey):
                 bkeys = jr.split(skey, batch_size)
                 _, outs = jax.vmap(
-                    lambda xb, st, kb: self.forward_sequence(
-                        xb, state_init=st, key=kb, inference=infer_flag, batch_axis_name="batch"
+                    lambda xb, st, cb, kb: self.forward_sequence(
+                        xb,
+                        state_init=st,
+                        control_inputs=cb,
+                        key=kb,
+                        inference=infer_flag,
+                        batch_axis_name="batch",
                     ),
                     axis_name="batch",
-                )(x_seq, state_init, bkeys)
+                )(x_seq, state_init, control_inputs, bkeys)
                 return outs.decoder_outputs, outs.encoder_outputs
         else:
             def one_sample(skey):
                 _, outs = self.forward_sequence(
                     x_seq,
                     state_init=state_init,
+                    control_inputs=control_inputs,
                     key=skey,
                     inference=infer_flag,
                     batch_axis_name=batch_axis_name,
@@ -540,35 +641,24 @@ class PredictiveBrainNetwork(eqx.Module, ModelBase):
 
         if not mc_dropout:
             dec_0, enc_0 = one_sample(sample_keys[0])
-            mean_preds = dec_0
-            var_preds = tuple(jnp.zeros_like(a) for a in dec_0)
-            mean_encs = enc_0
-            var_encs = tuple(jnp.zeros_like(a) for a in enc_0)
-            samples = (
-                tuple(jnp.broadcast_to(a[None, ...], (int(n_samples), *a.shape)) for a in dec_0)
-                if return_samples
-                else None
-            )
             return McDropoutPrediction(
-                mean_predictions=mean_preds,
-                var_predictions=var_preds,
-                mean_encoder_outputs=mean_encs,
-                var_encoder_outputs=var_encs,
-                samples=samples,
+                mean_predictions=dec_0,
+                var_predictions=tuple(jnp.zeros_like(a) for a in dec_0),
+                mean_encoder_outputs=enc_0,
+                var_encoder_outputs=tuple(jnp.zeros_like(a) for a in enc_0),
+                samples=(
+                    tuple(jnp.broadcast_to(a[None, ...], (int(n_samples), *a.shape)) for a in dec_0)
+                    if return_samples
+                    else None
+                ),
             )
 
         dec_samples, enc_samples = jax.vmap(one_sample)(sample_keys)
-
-        mean_preds = tuple(jnp.mean(s, axis=0) for s in dec_samples)
-        var_preds = tuple(jnp.var(s, axis=0) for s in dec_samples)
-        mean_encs = tuple(jnp.mean(s, axis=0) for s in enc_samples)
-        var_encs = tuple(jnp.var(s, axis=0) for s in enc_samples)
-
         return McDropoutPrediction(
-            mean_predictions=mean_preds,
-            var_predictions=var_preds,
-            mean_encoder_outputs=mean_encs,
-            var_encoder_outputs=var_encs,
+            mean_predictions=tuple(jnp.mean(s, axis=0) for s in dec_samples),
+            var_predictions=tuple(jnp.var(s, axis=0) for s in dec_samples),
+            mean_encoder_outputs=tuple(jnp.mean(s, axis=0) for s in enc_samples),
+            var_encoder_outputs=tuple(jnp.var(s, axis=0) for s in enc_samples),
             samples=dec_samples if return_samples else None,
         )
 
@@ -578,35 +668,45 @@ class PredictiveBrainNetwork(eqx.Module, ModelBase):
 
     @classmethod
     def from_config(cls, config: PbnConfig, *, key: PRNGKeyArray) -> "PredictiveBrainNetwork":
-        """Build a ``PredictiveBrainNetwork`` from a ``PbnConfig``."""
         return cls(config, key=key)
 
     @classmethod
     def zero_activities(cls, config: PbnConfig) -> PbnState:
-        """Build an unbatched all-zero ``PbnState`` skeleton from ``config``."""
+        """Build an unbatched initial ``PbnState`` skeleton from ``config``."""
         priors = tuple(jnp.zeros(spec.in_shape, dtype=jnp.float32) for spec in config.level_specs)
-        memories = tuple(
-            jnp.zeros(
-                memory_state_shape(
-                    config.get(spec, "memory_kind"),
+        memories = []
+        sigreg_states = []
+        log_precisions = []
+        for spec in config.level_specs:
+            mem_opts = spec.opts_dict("memory_options")
+            if config.action_dim > 0:
+                mem_opts.setdefault("action_dim", int(config.action_dim))
+            memories.append(
+                init_memory_state(config.get(spec, "memory_kind"), spec.out_shape, mem_opts)
+            )
+            sigreg_states.append(
+                zero_sigreg_state(
+                    config.get(spec, "encoder_reg"),
                     spec.out_shape,
-                    spec.opts_dict("memory_options"),
-                ),
-                dtype=jnp.float32,
+                    spec.opts_dict("encoder_reg_options"),
+                )
             )
-            for spec in config.level_specs
+            if config.get(spec, "enable_precision"):
+                p_shape, _ = resolve_precision_shape(
+                    spec.in_shape, config.get(spec, "precision_granularity")
+                )
+                log_precisions.append(
+                    jnp.full(p_shape, math.log(config.precision_init), dtype=jnp.float32)
+                )
+            else:
+                log_precisions.append(jnp.asarray(0.0, dtype=jnp.float32))
+        return PbnState(
+            priors=priors,
+            memories=tuple(memories),
+            sigreg_states=tuple(sigreg_states),
+            log_precisions=tuple(log_precisions),
         )
-        sigreg_states = tuple(
-            zero_sigreg_state(
-                config.get(spec, "encoder_reg"),
-                spec.out_shape,
-                spec.opts_dict("encoder_reg_options"),
-            )
-            for spec in config.level_specs
-        )
-        return PbnState(priors=priors, memories=memories, sigreg_states=sigreg_states)
 
     @classmethod
     def layer_labels(cls, config: PbnConfig) -> List[str]:
-        """Human-readable label per level matching ``metrics['per_level']``."""
         return list(config.names)

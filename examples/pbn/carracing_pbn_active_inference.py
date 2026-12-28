@@ -797,7 +797,7 @@ def run(args: argparse.Namespace, run_dir: Path) -> None:
             o_end = ro.obs_mean[-1]
             o_prev = ro.obs_mean[-2] if ro.obs_mean.shape[0] >= 2 else o_j
             i_end = ro.intero_mean[-1]
-            z_end = h_st.prev_z  # fallback latent context shape
+            z_end = ro.terminal_packed_latent if ro.terminal_packed_latent is not None else h_st.prev_z
             belief_end = _compact_belief(o_end, o_end, o_prev, i_end, z_end)
             _, phi_end = apply_running_feature_norm(
                 cp_st.norm, belief_end, update=False, decay=cpol_cfg.norm_decay, eps=cpol_cfg.norm_eps,

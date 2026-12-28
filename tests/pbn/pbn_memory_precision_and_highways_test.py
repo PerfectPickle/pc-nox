@@ -389,3 +389,87 @@ class TestPrecisionHighwaysInteroAndLocality:
         )
         diff = float(jnp.max(jnp.abs(out_prev_a.decoder_outputs[0] - out_prev_b.decoder_outputs[0])))
         assert diff > 1e-4, "control_input=u_{t-1} must immediately modulate prev_x -> x_t prediction"
+
+    def test_dpc_eprop_uses_eff_keep_and_preserves_3d_spatial_grads(self):
+        """1) DpcGatedCell trace_info carries 3-tuple (eff_keep, gate, x) honouring mod_gain.
+        2) On 3-D conv maps, tick 1 (zero prior trace) with e-prop enabled must match exact
+           live spatial autograd gradients of w_in/b_in rather than rank-1 mean-field overwrite."""
+        cfg = make_agentic_pbn_config(
+            (3, 8, 8),
+            stage_shapes=((8, 4, 4), (10,)),
+            memory_kind="dpc_cgc",
+            action_dim=2,
+            enable_eligibility_traces=True,
+            dropout_rate=0.0,
+        )
+        m_tr = PredictiveBrainNetwork(cfg, key=jr.PRNGKey(51))
+        cfg_no_tr = make_agentic_pbn_config(
+            (3, 8, 8),
+            stage_shapes=((8, 4, 4), (10,)),
+            memory_kind="dpc_cgc",
+            action_dim=2,
+            enable_eligibility_traces=False,
+            dropout_rate=0.0,
+        )
+        m_no = PredictiveBrainNetwork(cfg_no_tr, key=jr.PRNGKey(51))
+
+        # Check 3-tuple trace_info on DpcGatedCell
+        st0 = m_tr.init_state()
+        x0 = jr.normal(jr.PRNGKey(52), (3, 8, 8))
+        x1 = jr.normal(jr.PRNGKey(53), (3, 8, 8))
+        u0 = jnp.array([1.0, -0.5])
+        _, _, trace_infos = m_tr._step_internal(x0, st0, control_input=u0, inference=True)
+        assert len(trace_infos[0]) == 3
+
+        # On tick 1 (prior trace is 0), traced and untraced 3-D conv updates must match EXACTLY!
+        opt = optax.sgd(1e-2)
+        os_tr = opt.init(eqx.filter(m_tr, eqx.is_array))
+        os_no = opt.init(eqx.filter(m_no, eqx.is_array))
+        tick_tr = make_online_tick(opt)
+        tick_no = make_online_tick(opt)
+        ts_tr = init_online_tick_state(m_tr)
+        ts_no = init_online_tick_state(m_no)
+
+        m_tr, os_tr, ts_tr, _, _ = tick_tr(m_tr, os_tr, x0, ts_tr, control_input=u0, key=jr.PRNGKey(54))
+        m_no, os_no, ts_no, _, _ = tick_no(m_no, os_no, x0, ts_no, control_input=u0, key=jr.PRNGKey(54))
+        m_tr, os_tr, ts_tr, _, _ = tick_tr(m_tr, os_tr, x1, ts_tr, control_input=u0, key=jr.PRNGKey(55))
+        m_no, os_no, ts_no, _, _ = tick_no(m_no, os_no, x1, ts_no, control_input=u0, key=jr.PRNGKey(55))
+        assert jnp.allclose(m_tr.levels[0].memory.w_in, m_no.levels[0].memory.w_in, atol=1e-5)
+
+        # On tick 2 (prior trace is non-zero), e-prop adds strictly historical temporal credit
+        x2 = jr.normal(jr.PRNGKey(56), (3, 8, 8))
+        m_tr, os_tr, ts_tr, _, _ = tick_tr(m_tr, os_tr, x2, ts_tr, control_input=u0, key=jr.PRNGKey(57))
+        m_no, os_no, ts_no, _, _ = tick_no(m_no, os_no, x2, ts_no, control_input=u0, key=jr.PRNGKey(57))
+        diff_w = float(jnp.max(jnp.abs(m_tr.levels[0].memory.w_in - m_no.levels[0].memory.w_in)))
+        assert diff_w > 1e-6
+
+    def test_spatial_highway_grid_distinguishes_left_vs_right_error_with_zero_grad_leak(self):
+        """highway_grid_size=4 must distinguish spatially opposite sensory errors with identical
+        global RGB mean, while preserving exact zero cross-level gradient leakage."""
+        cfg = make_agentic_pbn_config(
+            (3, 8, 8),
+            stage_shapes=((8, 4, 4), (10,)),
+            memory_kind="dpc_cgc",
+            highway_alpha=0.2,
+            highway_grid_size=4,
+            dropout_rate=0.0,
+        )
+        m = PredictiveBrainNetwork(cfg, key=jr.PRNGKey(61))
+        st0 = m.init_state()
+        # Construct two images with identical global RGB mean (0.0) but opposite left/right spatial error
+        left_err = jnp.zeros((3, 8, 8)).at[:, :, :4].set(1.0).at[:, :, 4:].set(-1.0)
+        right_err = -left_err
+        nudge_l = m._compute_highway_nudge(1, left_err, (10,), jnp.float32)
+        nudge_r = m._compute_highway_nudge(1, right_err, (10,), jnp.float32)
+        assert float(jnp.max(jnp.abs(nudge_l - nudge_r))) > 1e-3
+
+        # Zero cross-level gradient leakage from level 1 loss into level 0
+        def l1_loss(model):
+            s1, _ = model.step(left_err, st0, inference=True)
+            _, out2 = model.step(right_err, s1, inference=True)
+            _, met = model.compute_losses(out2, score_initial_step=True)
+            return met["level_1/total"]
+
+        grads = eqx.filter_grad(l1_loss)(m)
+        assert _max_abs_grad(grads.levels[0]) == 0.0
+        assert _max_abs_grad(grads.levels[1]) > 0.0

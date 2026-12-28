@@ -64,6 +64,7 @@ from pc_nox.models.graph.multihorizon import (
     log_dt_embed_dim,
     log_dt_embedding,
     log_spaced_horizons,
+    pool_spatial_target,
 )
 from pc_nox.models.graph.policy import (
     DiscreteCEMState,
@@ -88,6 +89,57 @@ from .state import PbnState, PbnStepOutputs
 
 _HI = jax.lax.Precision.HIGHEST
 _TWO_PI_E = 2.0 * math.pi * math.e
+
+
+def extract_pbn_belief(
+    obs: Array,
+    y_hat_after: Array,
+    y_hat_prior: Array,
+    intero: Optional[Array] = None,
+    pbn_latent: Optional[Array] = None,
+    *,
+    rgb_pool_shape: Tuple[int, int] = (14, 14),
+    err_pool_shape: Tuple[int, int] = (7, 7),
+    latent_scale: float = 0.5,
+) -> Array:
+    r"""Extract a rich, drift-resistant canonical + multi-timescale PBN belief vector.
+
+    Designed for online continual Active Inference policies & critics on top of
+    `PredictiveBrainNetwork`:
+      * **3-D `(C, H, W)` visual observations:** Concatenates:
+          1. Color-preserving pooled observation / top-down frame at `rgb_pool_shape`
+             (retaining full RGB chromatic contrast — e.g. road vs. grass vs. curbs),
+          2. Pooled luminance 1-step temporal prediction error $o_t - \hat{o}_{t|t-1}$
+             (optical flow / velocity / surprise) at `err_pool_shape`,
+          3. Optional homeostatic `intero` vector,
+          4. Optional RMS-normalised PBN Online-SIGReg multi-timescale latent
+             `pbn_latent` (scaled by `latent_scale` for drift-free temporal context).
+      * **1-D `(D,)` observations:** Concatenates `[obs, obs - y_hat_prior, intero, rms(pbn_latent)]`.
+    """
+    obs_a = jnp.asarray(obs, dtype=jnp.float32)
+    prior_a = jnp.asarray(y_hat_prior, dtype=jnp.float32)
+    err_a = obs_a - prior_a
+
+    if obs_a.ndim == 3:
+        rgb_part = pool_spatial_target(obs_a, rgb_pool_shape).reshape(-1)
+        if err_a.shape[0] == 3:
+            gw = jnp.asarray([0.299, 0.587, 0.114], dtype=jnp.float32)
+            err_lum = jnp.tensordot(gw, err_a, axes=([0], [0]))[None, :, :]
+        else:
+            err_lum = jnp.mean(err_a, axis=0, keepdims=True)
+        err_part = pool_spatial_target(err_lum, err_pool_shape).reshape(-1)
+    else:
+        rgb_part = obs_a.reshape(-1)
+        err_part = err_a.reshape(-1)
+
+    parts = [rgb_part, err_part]
+    if intero is not None:
+        parts.append(jnp.asarray(intero, dtype=jnp.float32).reshape(-1))
+    if pbn_latent is not None:
+        z = jnp.asarray(pbn_latent, dtype=jnp.float32).reshape(-1)
+        z_rms = jnp.sqrt(jnp.mean(z * z) + jnp.asarray(1e-4, dtype=jnp.float32))
+        parts.append(float(latent_scale) * (z / z_rms))
+    return jnp.concatenate(parts, axis=0)
 
 
 # --------------------------------------------------------------------------- #

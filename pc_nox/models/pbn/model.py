@@ -89,8 +89,11 @@ class PredictiveBrainNetwork(eqx.Module, ModelBase):
         k_levels, k_intero = jr.split(key, 2)
         self.levels = build_levels(config, k_levels)
         if config.intero_dim > 0:
-            top_c = config.top_shape[0]
-            self.intero_head = eqx.nn.Linear(top_c, config.intero_dim, key=k_intero)
+            if config.intero_source == "multi_scale":
+                intero_in = sum(int(s.out_shape[0]) for s in config.level_specs)
+            else:
+                intero_in = config.top_shape[0]
+            self.intero_head = eqx.nn.Linear(intero_in, config.intero_dim, key=k_intero)
         else:
             self.intero_head = None
 
@@ -313,11 +316,20 @@ class PredictiveBrainNetwork(eqx.Module, ModelBase):
             log_prec_next[i] = lp_i
             trace_infos[i] = tr_info_i
 
-        intero_pred = (
-            self.intero_head(_spatial_mean(posteriors[-1]))
-            if self.intero_head is not None
-            else None
-        )
+        if self.intero_head is not None:
+            if cfg.intero_source == "multi_scale":
+                # Detached lower levels + live top level: preserves exact cross-level gradient
+                # locality while giving interoception both fine spatial cues and slow context.
+                intero_feat = jnp.concatenate(
+                    [jax.lax.stop_gradient(_spatial_mean(posteriors[i])) for i in range(n_levels - 1)]
+                    + [_spatial_mean(posteriors[-1])],
+                    axis=0,
+                )
+            else:
+                intero_feat = _spatial_mean(posteriors[-1])
+            intero_pred = self.intero_head(intero_feat)
+        else:
+            intero_pred = None
 
         state_next = PbnState(
             priors=tuple(decoder_outputs),

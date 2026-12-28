@@ -11,6 +11,7 @@ import jax
 import jax.numpy as jnp
 import jax.random as jr
 import numpy as np
+import optax
 import pytest
 
 from pc_nox.models.graph.bayesian_heads import (
@@ -20,9 +21,11 @@ from pc_nox.models.graph.bayesian_heads import (
 )
 from pc_nox.models.pbn import (
     PbnEFEWeights,
+    PbnMemoryHierarchyConfig,
     PredictiveBrainNetwork,
     build_pbn_system,
     compute_pbn_efe,
+    extract_pbn_belief,
     init_pbn_bayesian_controller,
     init_pbn_multihorizon,
     load_pbn_system_checkpoint,
@@ -272,3 +275,97 @@ class TestMultiHorizonAndActiveInference:
 
         assert run(0.0) == 0, "Greedy pragmatic controller should remain stuck in Dark Room"
         assert run(1.5) >= 12, "Active Inference controller with epistemic IG must escape Dark Room"
+
+    def test_extract_pbn_belief_shapes_and_finiteness(self):
+        img = jr.normal(jr.PRNGKey(51), (3, 42, 42))
+        y_prior = jr.normal(jr.PRNGKey(52), (3, 42, 42))
+        intero = jnp.array([0.2, 0.5, 0.9], dtype=jnp.float32)
+        z = jr.normal(jr.PRNGKey(53), (32,))
+
+        b_3d = extract_pbn_belief(
+            img, img, y_prior, intero, z, rgb_pool_shape=(14, 14), err_pool_shape=(7, 7)
+        )
+        assert b_3d.shape == (3 * 14 * 14 + 7 * 7 + 3 + 32,)
+        assert bool(jnp.all(jnp.isfinite(b_3d)))
+
+        v = jr.normal(jr.PRNGKey(54), (8,))
+        v_p = jr.normal(jr.PRNGKey(55), (8,))
+        b_1d = extract_pbn_belief(v, v, v_p, intero=intero, pbn_latent=z)
+        assert b_1d.shape == (8 + 8 + 3 + 32,)
+        assert bool(jnp.all(jnp.isfinite(b_1d)))
+
+    def test_hierarchy_train_eval_state_parity_under_transition_timing(self):
+        """Train (zero-LR opt_state) and eval (opt_state=None) paths in make_pbn_hierarchy_step
+        must produce bit-identical pbn_state, tier1_mse, y_hat_combined, and prev_z."""
+        sys = build_pbn_system(
+            6,
+            widths=[6, 8],
+            memory_kind="dpc_cgc",
+            action_dim=2,
+            intero_dim=2,
+            param_optim=optax.sgd(0.0),
+            hier_config=PbnMemoryHierarchyConfig(control_timing="transition"),
+            config_kwargs={"dropout_rate": 0.0},
+            key=jr.PRNGKey(61),
+        )
+        m_tr, opt_tr, h_tr = sys.model, sys.opt_state, sys.hier_state
+        m_ev, h_ev = sys.model, sys.hier_state
+
+        for t in range(6):
+            x_t = jr.normal(jr.PRNGKey(70 + t), (6,))
+            u_prev = jr.uniform(jr.PRNGKey(80 + t), (2,), minval=-1.0, maxval=1.0)
+            i_t = jr.normal(jr.PRNGKey(90 + t), (2,))
+            k_t = jr.PRNGKey(100 + t)
+            m_tr, opt_tr, h_tr, info_tr, _ = sys.step_fn(
+                m_tr, opt_tr, h_tr, x_t, control_input=u_prev, intero_target=i_t, key=k_t
+            )
+            m_ev, _, h_ev, info_ev, _ = sys.step_fn(
+                m_ev, None, h_ev, x_t, control_input=u_prev, intero_target=i_t, key=k_t
+            )
+            assert float(info_tr["tier1_mse"]) == pytest.approx(float(info_ev["tier1_mse"]), abs=1e-5)
+            assert jnp.allclose(info_tr["y_hat_combined"], info_ev["y_hat_combined"], atol=1e-5)
+            assert jnp.allclose(h_tr.prev_z, h_ev.prev_z, atol=1e-5)
+            for m_a, m_b in zip(h_tr.tick_state.pbn_state.memories, h_ev.tick_state.pbn_state.memories):
+                assert jnp.allclose(m_a, m_b, atol=1e-5)
+
+    def test_awr_pos_ignores_negative_advantage_and_amplifies_positive(self):
+        """Online B=1 Self-Imitation AWR ('awr_pos') must NOT clone negative-advantage
+        actions while smoothly shifting the continuous policy mean toward positive surprises."""
+        from pc_nox.models.graph.policy import (
+            BayesianContinuousHabitualPolicyConfig,
+            init_bayesian_continuous_habitual_policy,
+            update_bayesian_continuous_habitual_policy,
+        )
+
+        cfg = BayesianContinuousHabitualPolicyConfig(
+            horizons=(5,),
+            hidden_dim=16,
+            policy_lr=1e-2,
+            grad_accum=1,
+            kl_ema_coef=0.0,
+            kl_prior_coef=0.0,
+            entropy_coef=0.0,
+            update_mode="awr_pos",
+            awr_temperature=0.7,
+        )
+        st, opt, rcfg = init_bayesian_continuous_habitual_policy(
+            None, 2, feature_dim=8, config=cfg, key=jr.PRNGKey(111)
+        )
+        phi = jnp.ones((8,), dtype=jnp.float32) * 0.5
+        mu0, _ = st.policy.mean_and_std(phi)
+
+        # Negative raw advantage: policy mean must NOT move toward the bad action [-1.0, -1.0]
+        st_neg = update_bayesian_continuous_habitual_policy(
+            st, opt, phi, jnp.array([-1.0, -1.0]), jnp.array([-2.0]),
+            config=rcfg, value_preds_at_t=jnp.array([0.0]),
+        )
+        mu_neg, _ = st_neg.policy.mean_and_std(phi)
+        assert jnp.allclose(mu_neg, mu0, atol=1e-6)
+
+        # Positive raw advantage: policy mean MUST move toward the rewarding action [+1.0, +1.0]
+        st_pos = update_bayesian_continuous_habitual_policy(
+            st, opt, phi, jnp.array([1.0, 1.0]), jnp.array([2.0]),
+            config=rcfg, value_preds_at_t=jnp.array([0.0]),
+        )
+        mu_pos, _ = st_pos.policy.mean_and_std(phi)
+        assert float(jnp.mean(mu_pos - mu0)) > 1e-3

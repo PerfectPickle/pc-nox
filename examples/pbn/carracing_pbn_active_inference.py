@@ -118,11 +118,13 @@ from pc_nox.models.graph import (
     update_bayesian_continuous_habitual_policy,
     update_bayesian_habitual_policy,
 )
-from pc_nox.models.graph.policy import sequences_to_control
+from pc_nox.models.graph.bayesian_heads import predict_bayesian_linear_head
+from pc_nox.models.graph.policy import apply_running_feature_norm, sequences_to_control
 from pc_nox.models.pbn import (
     PbnEFEWeights,
     PbnMemoryHierarchyConfig,
     build_pbn_system,
+    extract_pbn_belief,
     init_pbn_bayesian_controller,
     init_pbn_multihorizon,
     plan_pbn_continuous_efe,
@@ -523,6 +525,7 @@ def run(args: argparse.Namespace, run_dir: Path) -> None:
             similarity=args.wmcahn_similarity,
         ),
         pam_replay_every=int(args.pam_replay_every),
+        control_timing="transition",  # RL convention: control_input=u_{t-1} caused x_{t-1} -> x_t
     )
 
     use_traces = bool(args.enable_eligibility_traces and args.memory_kind in ("dpc_cgc", "cgc"))
@@ -555,12 +558,15 @@ def run(args: argparse.Namespace, run_dir: Path) -> None:
     hcfg = sys_obj.hier_config
     latent_levels = sys_obj.latent_levels
 
-    # Canonical drift-free PC Sensory Belief (identical dimension & pooling as GraphModel script!)
-    belief_hw = (obs_size // 2, obs_size // 2) if obs_size > 28 else (obs_size, obs_size)
-    belief_err_hw = (belief_hw[0] // 2, belief_hw[1] // 2)
-    pc_belief_dim = belief_hw[0] * belief_hw[1] + belief_err_hw[0] * belief_err_hw[1] + 3
+    # Rich PBN sensory + multi-timescale Online-SIGReg latent belief:
+    # Full RGB color contrast (14x14x3 = 588-D) + luminance prediction error (7x7 = 49-D)
+    # + intero (3-D) + RMS-normalised PBN multi-timescale latent z_t (120-D) -> 760-D!
+    rgb_belief_hw = (14, 14)
+    err_belief_hw = (7, 7)
+    z_belief_dim = int(hier.prev_z.shape[0]) if args.use_latent_belief else 0
+    pc_belief_dim = 3 * rgb_belief_hw[0] * rgb_belief_hw[1] + err_belief_hw[0] * err_belief_hw[1] + 3 + z_belief_dim
 
-    # 2. Continual Active Inference Controller (Continuous Squashed-Gaussian + CEM, or Discrete)
+    # 2. Continual Active Inference Controller (Continuous Squashed-Gaussian AWR + System-2 CEM, or Discrete)
     value_horizons = (5, 20, 40)
     max_val_h = max(value_horizons)
     pol_state = pol_optim = pol_cfg = None
@@ -573,17 +579,21 @@ def run(args: argparse.Namespace, run_dir: Path) -> None:
             hidden_dim=int(args.policy_hidden_dim) if int(args.policy_hidden_dim) > 0 else None,
             action_low=PEDAL_LOW,
             action_high=PEDAL_HIGH,
-            init_mean_bias=(0.0, 0.25),
-            init_log_std=-0.50,
-            log_std_min=-1.0,
+            init_mean_bias=(0.0, 0.35),
+            init_log_std=-0.45,
+            log_std_min=-1.1,
             log_std_max=0.0,
             policy_lr=args.policy_lr,
+            grad_accum=int(args.policy_grad_accum),
+            ema_decay=0.995,
             kl_ema_coef=max(float(args.kl_ema_coef), 0.15),
             kl_prior_coef=0.020,
-            prior_raw_u=(0.0, 0.25),
+            prior_raw_u=(0.0, 0.35),
             prior_std=1.0,
             entropy_coef=float(args.cont_entropy_coef),
-            update_mode="reinforce",
+            update_mode=args.update_mode,
+            awr_temperature=float(args.awr_temperature),
+            awr_max_weight=10.0,
             natural_grad=True,
         )
         cpol_state, cpol_optim, cpol_cfg = init_bayesian_continuous_habitual_policy(
@@ -685,9 +695,9 @@ def run(args: argparse.Namespace, run_dir: Path) -> None:
     else:
         print("  DP-Cache + PAM       = OFF")
     print(
-        f"  pc_belief_dim        = {pc_belief_dim} (critic cov={active_pol_cfg.critic_config.cov_mode}, "
-        f"lam_w={active_pol_cfg.critic_config.prior_precision:.1f}, "
-        f"pol_hidden={args.policy_hidden_dim if args.continuous else None})"
+        f"  pc_belief_dim        = {pc_belief_dim} (RGB {rgb_belief_hw} + err {err_belief_hw} + intero(3) + z({z_belief_dim}); "
+        f"critic cov={active_pol_cfg.critic_config.cov_mode}, pol_hidden={args.policy_hidden_dim if args.continuous else None}, "
+        f"mode={args.update_mode if args.continuous else 'discrete'}, grad_accum={args.policy_grad_accum})"
     )
     if args.continuous:
         ctrl_desc = (
@@ -716,18 +726,21 @@ def run(args: argparse.Namespace, run_dir: Path) -> None:
         risk=1.0, ambiguity=0.0, mc_epistemic_ig=float(args.w_mc_ig), param_ig=0.0, discount=0.95
     )
 
-    def _compact_belief(o_j, y_after, y_prior, i_j):
-        if belief_hw != (obs_size, obs_size):
-            o_b = pool_spatial_target(o_j, belief_hw)
-            ya_b = pool_spatial_target(y_after, belief_hw)
-            yp_b = pool_spatial_target(y_prior, belief_hw)
-        else:
-            o_b, ya_b, yp_b = o_j, y_after, y_prior
-        return extract_pc_sensory_belief(o_b, ya_b, yp_b, i_j, err_pool_shape=belief_err_hw)
+    def _compact_belief(o_j, y_after, y_prior, i_j, z_vec=None):
+        return extract_pbn_belief(
+            o_j,
+            y_after,
+            y_prior,
+            i_j,
+            z_vec if args.use_latent_belief else None,
+            rgb_pool_shape=rgb_belief_hw,
+            err_pool_shape=err_belief_hw,
+            latent_scale=0.5,
+        )
 
     @eqx.filter_jit
-    def step_act_cont_policy(cp_st, o_j, y_after, y_prior, i_j, rng_k, noise_scale, update_norm: bool, eval_mode: bool):
-        belief = _compact_belief(o_j, y_after, y_prior, i_j)
+    def step_act_cont_policy(cp_st, o_j, y_after, y_prior, i_j, z_vec, rng_k, noise_scale, update_norm: bool, eval_mode: bool):
+        belief = _compact_belief(o_j, y_after, y_prior, i_j, z_vec)
         return act_bayesian_continuous_habitual_policy(
             cp_st,
             features=belief,
@@ -754,13 +767,44 @@ def run(args: argparse.Namespace, run_dir: Path) -> None:
             behavior_std=beh_std,
         )
 
+    # Differentiable Active Inference visual road-ahead patch (matches estimate_on_track hood window)
+    hood_y0, hood_y1 = int(round(obs_size * 52 / 84)), int(round(obs_size * 64 / 84))
+    hood_x0, hood_x1 = int(round(obs_size * 34 / 84)), int(round(obs_size * 50 / 84))
+    far_y0, far_y1 = int(round(obs_size * 28 / 84)), int(round(obs_size * 50 / 84))
+
     @eqx.filter_jit
-    def step_act_cont_efe(m, h_st, o_j, prev_cem_mean, habit_mean_act, has_prev, rng_k):
-        """Warm-started System-2 continuous `plan_pbn_continuous_efe` around habitual mean."""
-        def risk_intero_cont(ro):
-            # Pragmatic preference on imagined interoception [progress, speed_norm, on_track]
-            i = ro.intero_mean  # (H, 3)
-            return -(0.55 * i[:, 0] + 0.05 * i[:, 1] + 0.40 * i[:, 2])
+    def step_act_cont_efe(m, h_st, cp_st, o_j, prev_cem_mean, habit_mean_act, has_prev, rng_k):
+        """Warm-started System-2 continuous `plan_pbn_continuous_efe` fusing PBN's multi-scale
+        imagined interoception, imagined visual road-ahead preference, and Bayesian critic bootstrap."""
+        def risk_visual_and_intero(ro):
+            # Coupled forward-progress Active Inference preference:
+            # rewards tile progress + on-track speed (eliminating the "parked on road" Dark Room!)
+            # while penalising green grass under the hood & lookahead corridor so CEM steers cleanly.
+            i = ro.intero_mean  # (H, 3) = [reward/5, speed/50, on_track]
+            obs_rgb = ro.obs_mean + 0.5  # (H, 3, S, S) in [0, 1]
+            hood = obs_rgb[:, :, hood_y0:hood_y1, hood_x0:hood_x1]
+            far = obs_rgb[:, :, far_y0:far_y1, hood_x0:hood_x1]
+            hood_grass = jax.nn.sigmoid(14.0 * (hood[:, 1] - jnp.maximum(hood[:, 0], hood[:, 2]) - 0.06))
+            far_grass = jax.nn.sigmoid(14.0 * (far[:, 1] - jnp.maximum(far[:, 0], far[:, 2]) - 0.06))
+            vis_on_track = 0.65 * (1.0 - jnp.mean(hood_grass, axis=(1, 2))) + 0.35 * (1.0 - jnp.mean(far_grass, axis=(1, 2)))
+            on_trk = 0.50 * jnp.clip(i[:, 2], 0.0, 1.0) + 0.50 * vis_on_track
+            speed_norm = jnp.clip(i[:, 1], 0.0, 1.2)
+            util = 1.00 * i[:, 0] + 0.85 * speed_norm * on_trk + 0.35 * on_trk
+            return -util
+
+        def term_critic_cost(ro):
+            # Evaluate Bayesian multi-horizon critic at terminal imagined frame (Design A5 hybrid!)
+            o_end = ro.obs_mean[-1]
+            o_prev = ro.obs_mean[-2] if ro.obs_mean.shape[0] >= 2 else o_j
+            i_end = ro.intero_mean[-1]
+            z_end = h_st.prev_z  # fallback latent context shape
+            belief_end = _compact_belief(o_end, o_end, o_prev, i_end, z_end)
+            _, phi_end = apply_running_feature_norm(
+                cp_st.norm, belief_end, update=False, decay=cpol_cfg.norm_decay, eps=cpol_cfg.norm_eps,
+            )
+            v_end = predict_bayesian_linear_head(cp_st.critic, phi_end, cp_st.critic_config).mean
+            hw = jnp.asarray(cp_st.horizon_weights, dtype=v_end.dtype)
+            return -0.25 * jnp.sum(hw * v_end)
 
         hab_tile = jnp.broadcast_to(habit_mean_act[None, :], (args.efe_horizon, CONT_ACTION_DIM))
         shifted = jnp.concatenate([prev_cem_mean[1:], habit_mean_act[None, :]], axis=0)
@@ -779,7 +823,8 @@ def run(args: argparse.Namespace, run_dir: Path) -> None:
             n_iters=args.efe_cem_iters,
             init_mean=init_mean,
             init_std=cont_cem_std_j,
-            risk_fn=risk_intero_cont,
+            risk_fn=risk_visual_and_intero,
+            terminal_value_fn=term_critic_cost,
             weights=efe_weights_cont,
             hier_state=h_st if args.use_3tier else None,
             hier_config=hcfg if args.use_3tier else None,
@@ -807,8 +852,8 @@ def run(args: argparse.Namespace, run_dir: Path) -> None:
         return roll.obs_mean
 
     @eqx.filter_jit
-    def step_act_policy(p_st, o_j, y_after, y_prior, i_j, rng_k, eps, update_norm: bool, eval_mode: bool):
-        belief = _compact_belief(o_j, y_after, y_prior, i_j)
+    def step_act_policy(p_st, o_j, y_after, y_prior, i_j, z_vec, rng_k, eps, update_norm: bool, eval_mode: bool):
+        belief = _compact_belief(o_j, y_after, y_prior, i_j, z_vec)
         p_out, phi, logits, probs, vals, act_train = act_bayesian_habitual_policy(
             p_st,
             features=belief,
@@ -839,10 +884,10 @@ def run(args: argparse.Namespace, run_dir: Path) -> None:
 
     @eqx.filter_jit
     def step_act_habit_and_gate(
-        p_st, meta_st, inter_st, o_j, y_after, y_prior, intero_j,
+        p_st, meta_st, inter_st, o_j, y_after, y_prior, intero_j, z_vec,
         surp_z, curr_realised_efe, rng_k, eps, efe_weight, update_norm: bool, eval_mode: bool,
     ):
-        belief = _compact_belief(o_j, y_after, y_prior, intero_j)
+        belief = _compact_belief(o_j, y_after, y_prior, intero_j, z_vec)
         p_st, phi, habit_logits, _, v_cur, _ = act_bayesian_habitual_policy(
             p_st, features=belief, config=pol_cfg, key=rng_k, update_norm=update_norm, greedy=True,
         )
@@ -1075,7 +1120,7 @@ def run(args: argparse.Namespace, run_dir: Path) -> None:
                 )
                 if args.continuous:
                     _, _, mean_pedal, _, _, _, act_pedal = step_act_cont_policy(
-                        cpol_state, o_j, info["y_hat_after"], info["y_hat_combined"], i_j,
+                        cpol_state, o_j, info["y_hat_after"], info["y_hat_combined"], i_j, h_eval.prev_z,
                         ka, jnp.asarray(0.0, dtype=jnp.float32), False, True,
                     )
                     mean_car = pedal_to_car_action(mean_pedal)
@@ -1083,7 +1128,7 @@ def run(args: argparse.Namespace, run_dir: Path) -> None:
                     w_blend = efe_w_eval * float(args.cont_efe_blend)
                     if args.controller == "efe" and w_blend > 1e-3:
                         cont_cem_eval, best_cont_seq = step_act_cont_efe(
-                            model, h_eval, o_j, cont_cem_eval, mean_car,
+                            model, h_eval, cpol_state, o_j, cont_cem_eval, mean_car,
                             jnp.asarray(st_i > 0), ka,
                         )
                         cem_pedal0 = car_action_to_pedal(best_cont_seq[0])
@@ -1106,7 +1151,7 @@ def run(args: argparse.Namespace, run_dir: Path) -> None:
                             do_delib, fast_a, fast_p, fast_seq,
                         ) = step_act_habit_and_gate(
                             pol_state, meta_eval, inter_eval,
-                            o_j, info["y_hat_after"], info["y_hat_combined"], i_j,
+                            o_j, info["y_hat_after"], info["y_hat_combined"], i_j, h_eval.prev_z,
                             info["surprise_z"], realised_efe,
                             ka, jnp.asarray(0.0), efe_w_eval, False, True,
                         )
@@ -1127,7 +1172,7 @@ def run(args: argparse.Namespace, run_dir: Path) -> None:
                         best_seq = jnp.full((imag_h,), a_j, dtype=jnp.int32)
                     else:
                         _, _, _, probs, _, a_j = step_act_policy(
-                            pol_state, o_j, info["y_hat_after"], info["y_hat_combined"], i_j,
+                            pol_state, o_j, info["y_hat_after"], info["y_hat_combined"], i_j, h_eval.prev_z,
                             ka, jnp.asarray(0.0), False, True,
                         )
                         best_seq = jnp.full((imag_h,), a_j, dtype=jnp.int32)
@@ -1410,7 +1455,7 @@ def run(args: argparse.Namespace, run_dir: Path) -> None:
                 # Step 2: Action selection (Continuous Squashed-Gaussian + CEM, or Discrete EFE/Policy/Bank)
                 if args.continuous:
                     cpol_state, phi, mean_pedal, raw_u, pol_std, v_cur, act_pedal = step_act_cont_policy(
-                        cpol_state, o_j, info["y_hat_after"], info["y_hat_combined"], i_j,
+                        cpol_state, o_j, info["y_hat_after"], info["y_hat_combined"], i_j, hier.prev_z,
                         ka, cont_noise_j, True, False,
                     )
                     mean_car = pedal_to_car_action(mean_pedal)
@@ -1419,7 +1464,7 @@ def run(args: argparse.Namespace, run_dir: Path) -> None:
                     w_blend = efe_w * float(args.cont_efe_blend)
                     if args.controller == "efe" and w_blend > 1e-3:
                         cont_cem_mean, best_cont_seq = step_act_cont_efe(
-                            model, hier, o_j, cont_cem_mean, mean_car,
+                            model, hier, cpol_state, o_j, cont_cem_mean, mean_car,
                             jnp.asarray(st_i > 0), ka,
                         )
                         cem_pedal0 = car_action_to_pedal(best_cont_seq[0])
@@ -1451,7 +1496,7 @@ def run(args: argparse.Namespace, run_dir: Path) -> None:
                             do_delib, fast_a, fast_p, _,
                         ) = step_act_habit_and_gate(
                             pol_state, meta_state, inter_state,
-                            o_j, info["y_hat_after"], info["y_hat_combined"], i_j,
+                            o_j, info["y_hat_after"], info["y_hat_combined"], i_j, hier.prev_z,
                             info["surprise_z"], realised_efe,
                             ka, explore_eps_j, efe_w, True, False,
                         )
@@ -1478,7 +1523,7 @@ def run(args: argparse.Namespace, run_dir: Path) -> None:
                         ep_vals.append(np.zeros((len(value_horizons),), dtype=jnp.float32))
                     else:
                         pol_state, phi, _, probs, v_cur, a_j = step_act_policy(
-                            pol_state, o_j, info["y_hat_after"], info["y_hat_combined"], i_j,
+                            pol_state, o_j, info["y_hat_after"], info["y_hat_combined"], i_j, hier.prev_z,
                             ka, explore_eps_j, True, False,
                         )
                         a = int(a_j)
@@ -1524,14 +1569,14 @@ def run(args: argparse.Namespace, run_dir: Path) -> None:
                     if truncated and args.continuous:
                         _, _, _, _, _, v_end, _ = step_act_cont_policy(
                             cpol_state,
-                            jnp.asarray(o_np), info_end["y_hat_after"], info_end["y_hat_combined"], jnp.asarray(i_np),
+                            jnp.asarray(o_np), info_end["y_hat_after"], info_end["y_hat_combined"], jnp.asarray(i_np), hier.prev_z,
                             ka, jnp.asarray(0.0, dtype=jnp.float32), False, True,
                         )
                         ep_vals.append(np.asarray(v_end))
                     elif truncated and args.controller != "bank":
                         _, _, _, _, v_end, _ = step_act_policy(
                             pol_state,
-                            jnp.asarray(o_np), info_end["y_hat_after"], info_end["y_hat_combined"], jnp.asarray(i_np),
+                            jnp.asarray(o_np), info_end["y_hat_after"], info_end["y_hat_combined"], jnp.asarray(i_np), hier.prev_z,
                             ka, jnp.asarray(0.0), False, True,
                         )
                         ep_vals.append(np.asarray(v_end))
@@ -1633,10 +1678,18 @@ def parse_args(argv: Optional[List[str]] = None) -> argparse.Namespace:
                    help="Disable stop-gradiented sensory error highways (highway_alpha=0.1)")
     p.add_argument("--w-mc-ig", type=float, default=0.0,
                    help="MC-dropout epistemic BALD IG weight during System-2 EFE imagination (default: 0.0)")
-    p.add_argument("--policy-hidden-dim", type=int, default=0,
-                   help="Optional residual MLP hidden width for continuous Squashed-Gaussian policy head (default: 0)")
-    p.add_argument("--cont-efe-blend", type=float, default=0.20,
-                   help="System-2 continuous plan_pbn_continuous_efe action blend weight (default: 0.20)")
+    p.add_argument("--policy-hidden-dim", type=int, default=64,
+                   help="Residual RMSNorm+SiLU MLP hidden width for continuous Squashed-Gaussian policy head (default: 64)")
+    p.add_argument("--no-latent-belief", dest="use_latent_belief", action="store_false",
+                   help="Omit RMS-normalised PBN Online-SIGReg latent z_t from policy belief")
+    p.add_argument("--update-mode", choices=("awr_pos", "awr", "reinforce"), default="awr_pos",
+                   help="Online continuous policy update rule: 'awr_pos' (positive-advantage Self-Imitation AWR, default), 'awr', or 'reinforce'")
+    p.add_argument("--awr-temperature", type=float, default=0.7,
+                   help="Temperature tau for Advantage-Weighted Regression (default: 0.7)")
+    p.add_argument("--policy-grad-accum", type=int, default=4,
+                   help="Online micro-accumulation steps for continuous policy updates (default: 4, zero replay buffer)")
+    p.add_argument("--cont-efe-blend", type=float, default=0.25,
+                   help="System-2 continuous plan_pbn_continuous_efe action blend weight (default: 0.25)")
     p.add_argument("--cont-entropy-coef", type=float, default=0.005,
                    help="Differential Gaussian entropy bonus for continuous policy (default: 0.005)")
     p.add_argument("--eval-every", type=int, default=100, help="Evaluate & render/save video every N episodes (0=off)")
@@ -1671,7 +1724,7 @@ def parse_args(argv: Optional[List[str]] = None) -> argparse.Namespace:
     p.add_argument("--w-param-ig", type=float, default=0.05, help="Bayesian Parameter IG weight when --controller bank")
     p.add_argument("--max-horizon", type=int, default=16, help="Longest explicit visual multi-horizon forecast lag")
     p.add_argument("--wm-lr", type=float, default=5.0e-4, help="Online PBN world-model AdamW learning rate (default: 5e-4)")
-    p.add_argument("--policy-lr", type=float, default=3.0e-4, help="Habitual policy AdamW learning rate")
+    p.add_argument("--policy-lr", type=float, default=5.0e-4, help="Habitual policy AdamW learning rate (default: 5e-4)")
     p.add_argument("--kl-ema-coef", type=float, default=0.10, help="Active Inference KL-to-EMA trust-region weight")
     p.add_argument("--entropy-coef", type=float, default=0.015, help="Shannon entropy bonus for discrete policy")
     p.add_argument("--freeze-wm-after", type=int, default=-1, help="Optionally freeze PBN weights after N eps (-1=never)")

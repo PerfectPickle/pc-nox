@@ -167,6 +167,10 @@ class PbnMemoryHierarchyConfig:
     max_memory_state_key_dim: int = 128
     action_key_conditioning: bool = True
     action_key_scale: Optional[float] = None
+    # Causal action timing convention:
+    #   "prev_step"  (default): control_input at tick t is u_t taken at x_t
+    #   "transition" (RL loop): control_input at tick t is u_{t-1} that caused x_{t-1} -> x_t
+    control_timing: str = "prev_step"
     # Orthogonal composable extensions (analytically calibrated when config is None)
     timescale_hint: float = 32.0
     enable_dp_pam: bool = True
@@ -738,9 +742,18 @@ def make_pbn_hierarchy_step(
     return_outputs: bool = False,
 ):
     """Build a single JIT-compiled $B=1, T=1$ online step executing PBN's 3-tier memory hierarchy."""
+    if config.control_timing not in ("prev_step", "transition"):
+        raise ValueError(
+            f"control_timing must be 'prev_step' or 'transition', got {config.control_timing!r}"
+        )
     levels = tuple(int(i) for i in latent_levels)
     tick_fn = (
-        make_online_tick(param_optim, return_outputs=True)
+        make_online_tick(
+            param_optim,
+            return_outputs=True,
+            return_prev_outputs=True,
+            control_timing=config.control_timing,
+        )
         if param_optim is not None
         else None
     )
@@ -761,20 +774,128 @@ def make_pbn_hierarchy_step(
         obs_shape = model.config.input_shape
         x_flat = jnp.reshape(x_t, (-1,))
         prev_ctrl = hier_state.tick_state.prev_control
+        u_zero = (
+            None
+            if model.config.action_dim == 0
+            else jnp.zeros((model.config.action_dim,), dtype=x_t.dtype)
+        )
+        ctrl_in = (
+            None
+            if model.config.action_dim == 0
+            else (
+                u_zero
+                if control_input is None
+                else jax.lax.stop_gradient(jnp.reshape(control_input, (model.config.action_dim,)))
+            )
+        )
+        if config.control_timing == "transition":
+            u_trans = ctrl_in
+            u_curr = u_zero
+        else:
+            u_trans = prev_ctrl
+            u_curr = ctrl_in
+
         k_tick, k_t3, k_rep = (
             jr.split(key, 3) if key is not None else (None, None, jr.PRNGKey(0))
         )
 
-        # 1. Build causal de-aliased memory key from (z_{t-1}, h_{t-1}, u_{t-1})
+        # 1. Tier-1 PBN online perception + optional local-gradient / e-prop weight update.
+        #    Both train (opt_state != None) and eval (opt_state is None) execute the exact same
+        #    2-step transition (prev_x, state_in, u_trans) -> (state_mid, out_prev) followed by
+        #    live perception (x_t, state_for_curr, u_curr) -> out_curr, so tick_state.pbn_state
+        #    ALWAYS represents the state right before x_t (zero double-feeding in imagination!).
+        mem_priors_in = hier_state.next_memory_priors if config.inject_memory_priors else None
+        if tick_fn is not None and opt_state is not None:
+            model_cand, opt_state_cand, tick_state_next, pbn_metrics, (out_curr, out_prev) = tick_fn(
+                model,
+                opt_state,
+                x_t,
+                hier_state.tick_state,
+                control_input=control_input,
+                attention_gains=attention_gains,
+                intero_target=intero_target,
+                memory_priors=mem_priors_in,
+                key=k_tick,
+            )
+        else:
+            # Inference-only / frozen Tier-1 mode (bit-identical state semantics to make_online_tick)
+            state_in = jax.lax.stop_gradient(hier_state.tick_state.pbn_state)
+            prev_x = jax.lax.stop_gradient(hier_state.tick_state.prev_x)
+            k_prev_e, k_curr_e, k_loss_e = (
+                jr.split(k_tick, 3) if k_tick is not None else (None, None, None)
+            )
+            state_mid, out_prev = model.step(
+                prev_x,
+                state_in,
+                control_input=u_trans,
+                memory_priors=mem_priors_in,
+                key=k_prev_e,
+                inference=True,
+            )
+            state_for_curr = jax.tree_util.tree_map(
+                lambda a, b: jnp.where(has_prev, a, b),
+                state_mid,
+                state_in,
+            )
+            _, out_curr = model.step(
+                x_t,
+                state_for_curr,
+                control_input=u_curr,
+                memory_priors=mem_priors_in,
+                key=k_curr_e,
+                inference=True,
+            )
+            combined_out = out_curr._replace(
+                encoder_outputs=out_prev.encoder_outputs,
+                memory_outputs=out_prev.memory_outputs,
+                td_inputs=out_prev.td_inputs,
+                posteriors=out_prev.posteriors,
+                online_reg_losses=out_prev.online_reg_losses,
+                memory_aux_losses=out_prev.memory_aux_losses,
+                intero_pred=out_prev.intero_pred,
+            )
+            _, pbn_metrics_raw = model.compute_losses(
+                combined_out,
+                score_initial_step=True,
+                attention_gains=attention_gains,
+                intero_target=intero_target,
+                key=k_loss_e,
+            )
+            pbn_metrics = jax.tree_util.tree_map(
+                lambda v: jnp.where(has_prev, v, jnp.zeros_like(v)), pbn_metrics_raw
+            )
+            model_cand = model
+            opt_state_cand = opt_state
+            pbn_state_next = jax.tree_util.tree_map(
+                lambda a, b: jnp.where(has_prev, jax.lax.stop_gradient(a), b),
+                state_mid,
+                state_in,
+            )
+            tick_state_next = OnlineTickState(
+                pbn_state=pbn_state_next,
+                prev_x=jax.lax.stop_gradient(x_t),
+                has_prev=jnp.asarray(True),
+                prev_control=ctrl_in,
+                eligibility_traces=hier_state.tick_state.eligibility_traces,
+            )
+
+        # 2. Build causal de-aliased memory key from (z_{t-1}, h_{t-1}, u_{t-1})
         mem_key_prev = build_pbn_memory_key(
-            hier_state.prev_z, prev_ctrl, model, config, h_vec=hier_state.prev_h
+            hier_state.prev_z, u_trans, model, config, h_vec=hier_state.prev_h
         )
 
-        # 2. Evaluate Tier-1 PBN prediction (produced at t-1)
-        y_hat_t1 = hier_state.prev_pred_x
+        # 3. Evaluate strictly causal Tier-1 PBN prediction of x_t (produced from pre-update model + x_{t-1}, u_{t-1})
+        if config.control_timing == "transition":
+            y_hat_t1 = jnp.where(
+                has_prev,
+                jax.lax.stop_gradient(out_prev.decoder_outputs[0]),
+                hier_state.prev_pred_x,
+            )
+        else:
+            y_hat_t1 = hier_state.prev_pred_x
         tier1_mse = jnp.mean((x_t - y_hat_t1) ** 2)
 
-        # 3. Query Tier-2 (Titans/HOPE CMS) & decode via RLS readout
+        # 4. Query Tier-2 (Titans/HOPE CMS) & decode via RLS readout
         t2_res = query_titans_hope_memory(hier_state.titans, mem_key_prev, config.titans_config)
         t2_can_decode = hier_state.obs_readout.enabled & (hier_state.obs_readout.steps >= 2)
         y_hat_t2 = jnp.where(
@@ -784,7 +905,7 @@ def make_pbn_hierarchy_step(
         )
         tier2_mse = jnp.mean((x_t - y_hat_t2) ** 2)
 
-        # 3b. Optional Tier-2.5 Product-Key Sparse Semantic Memory+
+        # 4b. Optional Tier-2.5 Product-Key Sparse Semantic Memory+
         use_pk = config.enable_product_key and (hier_state.product_key is not None)
         pk_res = None
         tier25_mse = jnp.asarray(0.0, dtype=jnp.float32)
@@ -797,7 +918,7 @@ def make_pbn_hierarchy_step(
             )
             tier25_mse = jnp.mean((x_t - y_hat_t25) ** 2)
 
-        # 4. Query Tier-3 (W-MCAHN) using lower-tier residual surprise
+        # 5. Query Tier-3 (W-MCAHN) using lower-tier residual surprise
         t2_active_ready = jnp.asarray(config.enable_titans_hope) & t2_res.ready & t2_can_decode
         best_lower_mse = jnp.minimum(
             tier1_mse,
@@ -823,7 +944,7 @@ def make_pbn_hierarchy_step(
             )
         tier3_mse = jnp.mean((x_t - y_hat_t3) ** 2)
 
-        # 5. Strictly causal confidence- & online-trust-arbitrated prediction routing
+        # 6. Strictly causal confidence- & online-trust-arbitrated prediction routing
         t2_beats_t1 = (
             t2_active_ready
             & has_prev
@@ -855,50 +976,6 @@ def make_pbn_hierarchy_step(
         )
         y_hat_combined = jnp.where(use_t3, y_hat_t3, jnp.where(use_t2, y_hat_t2, y_hat_t1))
         combined_mse = jnp.where(use_t3, tier3_mse, jnp.where(use_t2, tier2_mse, tier1_mse))
-
-        # 6. Tier-1 PBN online perception + local-gradient / e-prop weight update
-        mem_priors_in = hier_state.next_memory_priors if config.inject_memory_priors else None
-        if tick_fn is not None and opt_state is not None:
-            model_cand, opt_state_cand, tick_state_next, pbn_metrics, out_curr = tick_fn(
-                model,
-                opt_state,
-                x_t,
-                hier_state.tick_state,
-                control_input=control_input,
-                attention_gains=attention_gains,
-                intero_target=intero_target,
-                memory_priors=mem_priors_in,
-                key=k_tick,
-            )
-        else:
-            # Inference-only / frozen Tier-1 mode
-            s_next, out_curr = model.step(
-                x_t,
-                hier_state.tick_state.pbn_state,
-                control_input=control_input,
-                memory_priors=mem_priors_in,
-                key=k_tick,
-                inference=True,
-            )
-            _, pbn_metrics = model.compute_losses(out_curr, score_initial_step=True, intero_target=intero_target)
-            model_cand = model
-            opt_state_cand = opt_state
-            next_ctrl = (
-                None
-                if model.config.action_dim == 0
-                else (
-                    jnp.zeros((model.config.action_dim,), dtype=x_t.dtype)
-                    if control_input is None
-                    else jnp.reshape(control_input, (model.config.action_dim,))
-                )
-            )
-            tick_state_next = OnlineTickState(
-                pbn_state=jax.lax.stop_gradient(s_next),
-                prev_x=jax.lax.stop_gradient(x_t),
-                has_prev=jnp.asarray(True),
-                prev_control=next_ctrl,
-                eligibility_traces=hier_state.tick_state.eligibility_traces,
-            )
 
         # 6b. Optional Layer-Stratified Hierarchical Novelty & ART Vigilance Guard
         next_strat = hier_state.stratified_novelty
@@ -1071,9 +1148,9 @@ def make_pbn_hierarchy_step(
         )
         t3_hits_next = hier_state.tier3_hit_count + t3_hit.astype(jnp.int32)
 
-        # 11. Pre-query updated memories for next step (z_curr, h_curr, u_t) -> memory_priors
+        # 11. Pre-query updated memories for next step (z_curr, h_curr, u_curr) -> memory_priors
         mem_key_curr = build_pbn_memory_key(
-            z_curr, control_input, model_next, config, h_vec=h_curr
+            z_curr, u_curr, model_next, config, h_vec=h_curr
         )
         next_t2 = query_titans_hope_memory(titans_next, mem_key_curr, config.titans_config)
         next_t3 = query_whitened_sequence_memory(wm_state, mem_key_curr, config.wmcahn_config, key=k_t3)

@@ -37,8 +37,10 @@ Embeds `pc_nox.memory.titans_hope.TitansHopeMemoryState` (multi-frequency CMS `(
   where optional top-down `attention_gains` $\gamma_l$ modulate per-level/per-unit salience.
 - **Stop-Gradiented Sensory Error Highways (`highway_alpha > 0`):**
   PBN analogue of Highway Error Propagation (HEP): projects the detached sensory prediction error $e_0^{(t)} = \operatorname{sg}(x_t - \hat{x}_t)$ through fixed variance-preserving random projections $V_l \sim \mathcal{N}(0, 1/d_0)$ into upper-level posteriors $q_l^{(t)} \leftarrow q_l^{(t)} + \alpha_{\text{hw}} \tanh(V_l \bar{e}_0^{(t)})$, grounding deep levels ($L \ge 4$) in sensory surprise with **exact zero cross-level gradient leakage**.
-- **Interoceptive Readout (`intero_dim > 0`):**
-  Linear homeostatic head from the top posterior $q_{L-1}^{(t)}$ calibrated via `auto_pbn_intero_precision` to balance low-dimensional homeostatic targets against exteroceptive sensory errors.
+- **Multi-Scale Detached Interoceptive Readout (`intero_dim > 0`, `intero_source="multi_scale"`):**
+  Linear homeostatic head calibrated via `auto_pbn_intero_precision`. Under `intero_source="multi_scale"` (default in `make_agentic_pbn_config`), it concatenates spatially averaged detached posteriors from lower levels $\operatorname{sg}(\bar{q}_{0..L-2}^{(t)})$ with the top posterior $\bar{q}_{L-1}^{(t)}$ — giving homeostatic predictions immediate fine spatial cues (e.g. road-under-hood fraction) plus slow context with **zero cross-level gradient leakage**.
+- **Checkerboard-Free Conv Upsampling & Auto Channel Precision:**
+  Spatial 3-D conv decoders default to `conv_decoder_kind="conv_upsample"` (nearest-neighbour upsampling + stride-1 conv, eliminating 2×2 `ConvTranspose2d` checkerboards and cutting CarRacing RGB MSE by 43%), and `precision_granularity="auto"` resolves to `"channel"` for 3-D feature maps (4.5× fewer parameters than per-pixel `"unit"` precision).
 
 ---
 
@@ -54,6 +56,8 @@ Key stability & analytical calibration invariants:
 - **Pre-Injection Packing + Non-Expansive RMS Guard:** Tier-2/Tier-3 pack pre-injection `memory_outputs[l]` (plus `memories[l]` in the query key for temporal de-aliasing of `A -> B -> C -> B -> D`), and `PbnLevel.decode_step` enforces an RMS norm guard on injected `memory_priors` so $\|q_{\text{blended}}\|_2 \le \|q\|_2$ (preventing feedback amplification).
 - **SIGReg-Matched Whitening Ridge (`whiten_ridge=0.5`) & Threshold:** Because Online SIGReg already produces unit-variance isotropic keys, `whiten_ridge=0.5` provides Bayesian shrinkage toward $\Sigma_0 = I$ during early 1-shot passes ($N < D_k$), paired with:
   $$\tau_{\text{PBN}}(D_k) = \operatorname{clip}\!\left(0.30 + \frac{1.0}{\sqrt{D_k}},\; 0.40,\; 0.62\right)$$
+- **RL Transition Action Timing (`control_timing="transition"`) & Train/Eval Parity:**
+  Both `make_online_tick` and `PbnMemoryHierarchyConfig` support `control_timing="prev_step"` (default, where `control_input` at tick $t$ is $u_t$ taken at $x_t$) and `control_timing="transition"` (standard RL / Active Inference convention where `control_input` arriving alongside $x_t$ is $u_{t-1}$ that caused $x_{t-1} \to x_t$). The frozen/eval (`opt_state=None`) path in `make_pbn_hierarchy_step` uses the exact same 2-step `state_mid` carry as `make_online_tick`, guaranteeing bit-identical `pbn_state`, `tier1_mse`, and zero double-feeding during `rollout_pbn_imagination`.
 - **1-Flag Optional Extensions:** `enable_product_key=True` (Tier-2.5 $\mathcal{O}(\sqrt{N})$ sparse semantic memory) and `enable_stratified_novelty=True` (bottom-vs-top ART vigilance plasticity guard).
 
 ---
@@ -65,7 +69,7 @@ Key stability & analytical calibration invariants:
 - **Expected Free Energy (`compute_pbn_efe`):**
   $$G(\pi) = \sum_{h=0}^{H-1} \gamma^h \Big[ w_{\text{risk}} \operatorname{Risk}_h + w_{\text{amb}} \operatorname{Ambiguity}_h - w_{\text{mc}} \operatorname{IG}_{\text{MC}, h} - w_{\text{param}} \operatorname{IG}_{\text{param}, h} \Big] + G_{\text{term}}(z_H)$$
   where $\operatorname{IG}_{\text{MC}, h} = \frac{1}{2}\operatorname{mean}\!\left[\log\!\left(1 + \operatorname{Var}_{\text{MC}}[\hat{x}_h] / (\hat{\sigma}_{\text{alea}, h}^2 + \epsilon)\right)\right]$ directly leverages PBN's native Gal & Ghahramani MC dropout uncertainty.
-- **Planners & Controllers:** `plan_pbn_discrete_efe` (exact policy enumeration + warm-started `DiscreteCEMState`), `plan_pbn_continuous_efe` (bounded pure-JAX CEM), and `PbnBayesianActionController` (zero-rollout $\mathcal{O}(A \cdot |\mathcal{H}|)$ continual Bayesian EFE controller).
+- **Planners, Belief Extraction & Continual Controllers:** `extract_pbn_belief` (drift-resistant full-RGB + luminance prediction error + interoception + RMS-normalised Online-SIGReg latent belief), `plan_pbn_discrete_efe` (exact enumeration + warm-started `DiscreteCEMState`), `plan_pbn_continuous_efe` (bounded pure-JAX CEM with vector `init_std`), `PbnBayesianActionController` (zero-rollout $\mathcal{O}(A \cdot |\mathcal{H}|)$ continual Bayesian EFE controller), and Online $B=1$ Self-Imitation AWR (`update_mode="awr_pos"` in `BayesianContinuousHabitualPolicyConfig`, gating out negative-advantage self-cloning on correlated online episodes).
 
 ---
 
@@ -97,3 +101,4 @@ Key stability & analytical calibration invariants:
 | **3 Multi-Horizon Forecasting** ($h=8$ MSE & OOD IG) | Persistence: `1.8952` | `PbnMultiHorizonState`: **`0.0038`** (`OOD IG 10.6×`) | **499× lower $h=8$ MSE** |
 | **4A Action-Conditioned EFE Control** (dist to target `(+1,+1)`) | Random: `1.873` | Discrete EFE: `1.219` / **Continuous CEM**: **`0.292`** | **6.4× closer** to goal |
 | **4B Dark-Room Escape** (`PbnBayesianActionController`) | Pragmatic (`w_ig=0`): `0/25` (`+2.5`) | Active Inference (`w_ig=1.5`): **`24/25` (`+23.5`)** | Escapes Dark Room on tick 1 |
+| **5 CarRacing-v3 Online $B=1$ GPU** (`examples/pbn/carracing_pbn_active_inference.py`, 100 eps, `178K` params vs `GraphModel` `510K–600K`) | Ep 50 `avg20`: `+128..+213`<br>Ep 100 `avg20`: `+180..+316`<br>1-step RGB MSE: `0.030–0.045` (`11.5–12.7 st/s`) | Ep 50 `avg20`: **`+351.2`** (`EVAL +360.9`)<br>Ep 100 `avg20`: **`+461.0`** (peak `+465.8`, `EVAL +396.5`, single ep `+703.3`)<br>1-step RGB MSE: **`0.0026–0.0031`** (`13.4–13.8 st/s`) | **~10× lower RGB MSE**, faster ep-50/100 climb, **3× fewer params**, faster GPU throughput |

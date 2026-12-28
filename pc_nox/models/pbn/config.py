@@ -273,6 +273,7 @@ class PbnConfig:
     action_dim: int = 0
     intero_dim: int = 0
     intero_precision: Optional[float] = None
+    intero_source: str = "top"
     enable_precision: bool = False
     precision_granularity: str = "channel"
     precision_min: float = 0.05
@@ -317,6 +318,8 @@ class PbnConfig:
             errs.append(f"intero_dim must be a non-negative int, got {self.intero_dim!r}")
         if self.intero_precision is not None and (not math.isfinite(self.intero_precision) or self.intero_precision <= 0.0):
             errs.append(f"intero_precision must be None or finite > 0, got {self.intero_precision!r}")
+        if self.intero_source not in ("top", "multi_scale"):
+            errs.append(f"intero_source must be 'top' or 'multi_scale', got {self.intero_source!r}")
         if self.precision_granularity not in ("unit", "channel", "scalar"):
             errs.append(f"precision_granularity must be 'unit', 'channel', or 'scalar', got {self.precision_granularity!r}")
         if not (math.isfinite(self.precision_min) and math.isfinite(self.precision_max) and 0.0 < self.precision_min < self.precision_max):

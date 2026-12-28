@@ -162,6 +162,8 @@ def make_online_tick(
     param_optim: optax.GradientTransformation,
     *,
     return_outputs: bool = False,
+    return_prev_outputs: bool = False,
+    control_timing: str = "prev_step",
 ):
     """Build a JIT-compiled true $B=1, T=1$ online single-tick learning step.
 
@@ -169,8 +171,18 @@ def make_online_tick(
       * Optional ``control_input`` (actions) and ``intero_target`` (homeostatic signals),
       * Optional top-down ``attention_gains`` and external ``memory_priors``,
       * Exact local e-prop / tPC-E eligibility trace updates when
-        ``model.config.enable_eligibility_traces=True`` (zero BPTT!).
+        ``model.config.enable_eligibility_traces=True`` (zero BPTT!),
+      * ``control_timing="prev_step"`` (default): ``control_input`` at tick $t$ is
+        action $u_t$ taken at $x_t$ (so cached ``prev_control`` $= u_{t-1}$ drove
+        $x_{t-1} \\to x_t$).
+      * ``control_timing="transition"`` (standard RL / Active Inference loop):
+        ``control_input`` at tick $t$ is action $u_{t-1}$ that just caused
+        $x_{t-1} \\to x_t$ (arriving alongside $x_t$ before $u_t$ is chosen).
     """
+    if control_timing not in ("prev_step", "transition"):
+        raise ValueError(
+            f"control_timing must be 'prev_step' or 'transition', got {control_timing!r}"
+        )
 
     @eqx.filter_jit
     def online_tick(
@@ -192,6 +204,27 @@ def make_online_tick(
             if tick_state.prev_control is None
             else jax.lax.stop_gradient(tick_state.prev_control)
         )
+        u_zero = (
+            None
+            if model.config.action_dim == 0
+            else jnp.zeros((model.config.action_dim,), dtype=x_t.dtype)
+        )
+        ctrl_in = (
+            None
+            if model.config.action_dim == 0
+            else (
+                u_zero
+                if control_input is None
+                else jax.lax.stop_gradient(jnp.reshape(control_input, (model.config.action_dim,)))
+            )
+        )
+        if control_timing == "transition":
+            u_trans = ctrl_in
+            u_curr = u_zero
+        else:
+            u_trans = prev_ctrl
+            u_curr = ctrl_in
+
         has_prev = tick_state.has_prev
         use_traces = bool(model.config.enable_eligibility_traces and tick_state.eligibility_traces is not None)
 
@@ -210,17 +243,22 @@ def make_online_tick(
             state_mid, out_prev, trace_infos = m._step_internal(
                 prev_x,
                 state_in,
-                control_input=prev_ctrl,
+                control_input=u_trans,
                 memory_priors=memory_priors,
                 dh_probes=probes,
                 key=k_prev,
                 inference=False,
                 batch_axis_name=None,
             )
+            state_for_curr = jax.tree_util.tree_map(
+                lambda a, b: jnp.where(has_prev, a, b),
+                state_mid,
+                state_in,
+            )
             _, out_curr, _ = m._step_internal(
                 x_t,
-                state_mid,
-                control_input=control_input,
+                state_for_curr,
+                control_input=u_curr,
                 memory_priors=memory_priors,
                 key=k_curr,
                 inference=True,
@@ -246,7 +284,12 @@ def make_online_tick(
             gated_metrics = jax.tree_util.tree_map(
                 lambda v: jnp.where(has_prev, v, jnp.zeros_like(v)), metrics
             )
-            return gated_loss, (state_mid, gated_metrics, out_curr if return_outputs else None, trace_infos)
+            out_ret = (
+                (out_curr, out_prev)
+                if (return_outputs and return_prev_outputs)
+                else (out_curr if return_outputs else None)
+            )
+            return gated_loss, (state_mid, gated_metrics, out_ret, trace_infos)
 
         (_, (state_mid, metrics, out_curr, trace_infos)), (grads, dh_grads) = eqx.filter_value_and_grad(
             loss_fn, has_aux=True
@@ -294,15 +337,7 @@ def make_online_tick(
             state_mid,
             state_in,
         )
-        next_prev_ctrl = (
-            None
-            if model.config.action_dim == 0
-            else (
-                jnp.zeros((model.config.action_dim,), dtype=x_t.dtype)
-                if control_input is None
-                else jax.lax.stop_gradient(jnp.reshape(control_input, (model.config.action_dim,)))
-            )
-        )
+        next_prev_ctrl = ctrl_in
         tick_state_next = OnlineTickState(
             pbn_state=pbn_state_next,
             prev_x=jax.lax.stop_gradient(x_t),

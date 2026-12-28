@@ -2024,6 +2024,20 @@ def update_bayesian_continuous_habitual_policy(
             0.0,
             float(config.awr_max_weight),
         )
+    elif config.update_mode == "awr_pos":
+        # Online B=1 Self-Imitation AWR: strictly zero imitation when raw advantage <= 0
+        # (prevents temporally-correlated off-track episodes from being self-cloned) and
+        # smooth C^0 exponential amplification expm1(adv / (scale * tau)) for positive surprises.
+        adv_pos_norm = jnp.maximum(adv_c, 0.0) / (jnp.maximum(new_scale, floor) + 1e-8)
+        pg_weight = jnp.where(
+            adv_c > 0.0,
+            jnp.clip(
+                jnp.expm1(jnp.clip(adv_pos_norm, 0.0, 3.0) / max(float(config.awr_temperature), 1e-4)),
+                0.0,
+                float(config.awr_max_weight),
+            ),
+            jnp.asarray(0.0, dtype=phi.dtype),
+        )
     else:
         pg_weight = is_ratio * adv_norm
 

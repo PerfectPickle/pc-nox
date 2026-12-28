@@ -328,3 +328,64 @@ class TestPrecisionHighwaysInteroAndLocality:
         assert jnp.allclose(out_before.decoder_outputs[0], out_after.decoder_outputs[0], atol=1e-5)
         assert jnp.allclose(out_before.intero_pred, out_after.intero_pred, atol=1e-5)
         assert jnp.allclose(out_before.log_precisions[0], out_after.log_precisions[0], atol=1e-5)
+
+    def test_multi_scale_intero_head_preserves_gradient_locality(self):
+        """Multi-scale intero_head reads detached posteriors from all levels so
+        interoceptive loss updates ONLY intero_head (zero cross-level gradient leakage)."""
+        cfg = make_agentic_pbn_config(
+            (3, 12, 12),
+            stage_shapes=((8, 6, 6), (8,), (6,)),
+            memory_kind="dpc_cgc",
+            intero_dim=3,
+            intero_source="multi_scale",
+            dropout_rate=0.0,
+        )
+        model = PredictiveBrainNetwork(cfg, key=jr.PRNGKey(31))
+        st = model.init_state()
+        x = jr.normal(jr.PRNGKey(32), (3, 12, 12))
+        intero_tgt = jnp.array([0.4, 0.8, 1.0], dtype=jnp.float32)
+
+        def intero_only_loss(m):
+            _, out = m.step(x, st, inference=True)
+            assert out.intero_pred is not None and out.intero_pred.shape == (3,)
+            return jnp.mean((out.intero_pred - intero_tgt) ** 2)
+
+        grads = eqx.filter_grad(intero_only_loss)(model)
+        # intero_head must receive nonzero gradient
+        ih_grad_norm = sum(
+            float(jnp.linalg.norm(g))
+            for g in jax.tree_util.tree_leaves(eqx.filter(grads.intero_head, eqx.is_array))
+        )
+        assert ih_grad_norm > 0.0
+        # Lower levels (0, 1) are strictly detached -> EXACT zero gradient!
+        for lvl_idx in range(cfg.n_levels - 1):
+            lvl_grad_norm = sum(
+                float(jnp.linalg.norm(g))
+                for g in jax.tree_util.tree_leaves(eqx.filter(grads.levels[lvl_idx], eqx.is_array))
+            )
+            assert lvl_grad_norm == pytest.approx(0.0, abs=1e-7)
+
+    def test_online_tick_transition_control_timing(self):
+        """Under control_timing='transition', control_input=u_{t-1} passed alongside x_t
+        must directly drive the prev_x -> x_t transition prediction at step t (zero lag)."""
+        cfg = make_agentic_pbn_config(
+            6, widths=[6, 8], memory_kind="dpc_cgc", action_dim=2, dropout_rate=0.0
+        )
+        model = PredictiveBrainNetwork(cfg, key=jr.PRNGKey(41))
+        opt = optax.sgd(0.0)
+        os_ = opt.init(eqx.filter(model, eqx.is_array))
+        tick_fn = make_online_tick(opt, return_outputs=True, return_prev_outputs=True, control_timing="transition")
+        ts = init_online_tick_state(model)
+
+        x0 = jr.normal(jr.PRNGKey(42), (6,))
+        x1 = jr.normal(jr.PRNGKey(43), (6,))
+        model, os_, ts, _, _ = tick_fn(model, os_, x0, ts, control_input=jnp.zeros(2), key=jr.PRNGKey(44))
+
+        _, _, _, _, (_, out_prev_a) = tick_fn(
+            model, os_, x1, ts, control_input=jnp.array([1.0, -1.0]), key=jr.PRNGKey(45)
+        )
+        _, _, _, _, (_, out_prev_b) = tick_fn(
+            model, os_, x1, ts, control_input=jnp.array([-1.0, 1.0]), key=jr.PRNGKey(45)
+        )
+        diff = float(jnp.max(jnp.abs(out_prev_a.decoder_outputs[0] - out_prev_b.decoder_outputs[0])))
+        assert diff > 1e-4, "control_input=u_{t-1} must immediately modulate prev_x -> x_t prediction"

@@ -178,6 +178,12 @@ plan = plan_pbn_discrete_efe(
 )
 ```
 
+For an end-to-end online $B=1, T=1$ GPU continuous Active Inference benchmark (apples-to-apples counterpart to `examples/graph/carracing_tpch_active_inference.py`), run:
+
+```bash
+python examples/pbn/carracing_pbn_active_inference.py --episodes 100 --eval-every 50
+```
+
 ---
 
 ## Modularity & Extensibility

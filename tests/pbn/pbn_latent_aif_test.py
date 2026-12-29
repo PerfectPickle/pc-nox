@@ -192,8 +192,9 @@ class TestAmortisedDistillationAndLatentBelief:
         assert float(p_after[2]) > float(p_before[2]) + 0.15
 
         # 2. Continuous EFE distillation shifts policy mean toward target continuous action
+        #    and respects efe_advantage <= 0 gating + grad_accum > 1 without corrupting opt_state
         c_cfg = BayesianContinuousHabitualPolicyConfig(
-            action_low=(-1.0, -1.0), action_high=(1.0, 1.0), hidden_dim=16, policy_lr=3e-2, kl_ema_coef=0.02
+            action_low=(-1.0, -1.0), action_high=(1.0, 1.0), hidden_dim=16, policy_lr=3e-2, kl_ema_coef=0.02, grad_accum=4
         )
         c_st, c_opt, c_rcfg = init_bayesian_continuous_habitual_policy(
             None, 2, feature_dim=12, config=c_cfg, key=jr.PRNGKey(32)
@@ -201,8 +202,16 @@ class TestAmortisedDistillationAndLatentBelief:
         target_act = jnp.array([0.75, -0.60], dtype=jnp.float32)
         mu0, _ = c_st.policy.mean_and_std(phi)
         a0 = c_st.policy.squash(mu0)
-        for _ in range(20):
-            c_st, _ = distill_efe_to_continuous_habit(c_st, c_opt, phi, target_act, config=c_rcfg)
+        # Non-positive advantage leaves policy completely unchanged
+        c_st_gated, _ = distill_efe_to_continuous_habit(
+            c_st, c_opt, phi, target_act, config=c_rcfg, efe_advantage=jnp.asarray(0.0)
+        )
+        mu_g, _ = c_st_gated.policy.mean_and_std(phi)
+        assert jnp.allclose(mu_g, mu0, atol=1e-6)
+        for _ in range(30):
+            c_st, _ = distill_efe_to_continuous_habit(
+                c_st, c_opt, phi, target_act, config=c_rcfg, efe_advantage=jnp.asarray(1.0)
+            )
         mu1, _ = c_st.policy.mean_and_std(phi)
         a1 = c_st.policy.squash(mu1)
         assert float(jnp.linalg.norm(a1 - target_act)) < float(jnp.linalg.norm(a0 - target_act)) * 0.5

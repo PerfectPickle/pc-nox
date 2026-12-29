@@ -129,6 +129,7 @@ from pc_nox.models.pbn import (
     PbnReplayConfig,
     build_pbn_system,
     compute_pbn_attention_gains,
+    compute_pbn_latent_efe,
     distill_efe_to_continuous_habit,
     distill_efe_to_discrete_habit,
     extract_pbn_belief,
@@ -144,6 +145,7 @@ from pc_nox.models.pbn import (
     predict_pbn_multihorizon,
     reset_pbn_hierarchy_episode,
     rollout_pbn_imagination,
+    rollout_pbn_latent_imagination,
     save_pbn_system_checkpoint,
     select_pbn_bayesian_action,
     update_pbn_bayesian_controller,
@@ -529,7 +531,7 @@ def run(args: argparse.Namespace, run_dir: Path) -> None:
         optax.adamw(float(args.wm_lr), weight_decay=1e-5),
     )
 
-    eff_mem_scope = "top_dense" if args.memory_scope == "auto" else str(args.memory_scope)
+    eff_mem_scope = "all" if args.memory_scope == "auto" else str(args.memory_scope)
     base_hcfg = PbnMemoryHierarchyConfig()
     custom_hcfg = replace(
         base_hcfg,
@@ -544,12 +546,15 @@ def run(args: argparse.Namespace, run_dir: Path) -> None:
         decode_mode=str(args.decode_mode),
         enable_continual_anchor=bool(args.use_continual_anchor),
         continual_anchor_config=PbnContinualAnchorConfig(
+            ema_decay=0.998,
             anchor_strength=float(args.anchor_strength),
+            warmup_steps=int(args.anchor_warmup),
         ),
         enable_tier1_replay=bool(args.use_tier1_replay),
         replay_config=PbnReplayConfig(
             mode=str(args.replay_mode),
             replay_every=int(args.replay_every),
+            replay_lr_scale=float(args.replay_lr_scale),
         ),
         auto_refresh_every=int(args.auto_refresh_every),
     )
@@ -802,7 +807,7 @@ def run(args: argparse.Namespace, run_dir: Path) -> None:
         risk=1.0,
         ambiguity=float(args.w_ambiguity),
         epistemic_ig=float(args.w_epistemic_ig),
-        param_ig=0.05,
+        param_ig=float(args.w_latent_param_ig),
         mh_shortcut_weight=float(args.w_mh_shortcut),
         discount=0.95,
     )
@@ -834,15 +839,19 @@ def run(args: argparse.Namespace, run_dir: Path) -> None:
         )
 
     @eqx.filter_jit
-    def step_distill_cont_habit(cp_st, phi, tgt_pedal):
+    def step_distill_cont_habit(cp_st, phi, tgt_pedal, efe_adv):
         return distill_efe_to_continuous_habit(
-            cp_st, cpol_optim, phi, tgt_pedal, config=cpol_cfg, distill_weight=float(args.efe_distill_weight)
+            cp_st, cpol_optim, phi, tgt_pedal, config=cpol_cfg,
+            distill_weight=float(args.efe_distill_weight),
+            efe_advantage=efe_adv,
         )
 
     @eqx.filter_jit
-    def step_distill_disc_habit(p_st, phi, tgt_probs):
+    def step_distill_disc_habit(p_st, phi, tgt_probs, efe_adv):
         return distill_efe_to_discrete_habit(
-            p_st, pol_optim, phi, tgt_probs, config=pol_cfg, distill_weight=float(args.efe_distill_weight)
+            p_st, pol_optim, phi, tgt_probs, config=pol_cfg,
+            distill_weight=float(args.efe_distill_weight),
+            efe_advantage=efe_adv,
         )
 
     @eqx.filter_jit
@@ -898,24 +907,52 @@ def run(args: argparse.Namespace, run_dir: Path) -> None:
         return tuple(att_d[n] for n in model.config.names)
 
     def _mh_intero_risk(fc_dict):
-        # Average negative predicted future interoceptive utility across explicit multi-horizon heads
+        # Score BOTH predicted (3, 7, 7) visual road-ahead corridor AND interoception across MH heads!
         costs = []
         for fc in fc_dict.values():
+            rgb7 = jnp.reshape(fc.mean[: 3 * 7 * 7], (3, 7, 7)) + 0.5
+            hood7 = rgb7[:, 4:6, 2:5]
+            far7 = rgb7[:, 2:4, 2:5]
+            hood_g = jax.nn.sigmoid(14.0 * (hood7[1] - jnp.maximum(hood7[0], hood7[2]) - 0.06))
+            far_g = jax.nn.sigmoid(14.0 * (far7[1] - jnp.maximum(far7[0], far7[2]) - 0.06))
+            vis_on_t = 0.65 * (1.0 - jnp.mean(hood_g)) + 0.35 * (1.0 - jnp.mean(far_g))
             i_mh = fc.mean[-3:]  # last 3 dims of 150-D target are intero [progress, speed, on_track]
-            on_t = jnp.clip(i_mh[2], 0.0, 1.0)
+            on_t = 0.50 * jnp.clip(i_mh[2], 0.0, 1.0) + 0.50 * vis_on_t
             spd_n = jnp.clip(i_mh[1], 0.0, 1.2)
             costs.append(-(1.0 * i_mh[0] + 0.85 * spd_n * on_t + 0.35 * on_t))
         return jnp.mean(jnp.stack(costs))
 
     @eqx.filter_jit
-    def step_act_cont_latent_efe(m, h_st, ens, mh, prev_cem_mean, habit_mean_act, has_prev, rng_k):
+    def step_act_cont_latent_efe(m, h_st, cp_st, ens, mh, o_j, prev_cem_mean, habit_mean_act, has_prev, rng_k):
         """Fast latent-space System-2 continuous Active Inference planner fusing
-        epistemic ensemble disagreement, aleatoric ambiguity, and explicit MH shortcut."""
+        latent interoception, explicit (3, 7, 7) visual road-ahead MH shortcut,
+        and Bayesian multi-horizon critic terminal bootstrapping."""
         def risk_latent_intero(ro):
             i = ro.intero_mean  # (H, 3)
             on_trk = jnp.clip(i[:, 2], 0.0, 1.0)
             speed_norm = jnp.clip(i[:, 1], 0.0, 1.2)
             return -(1.00 * i[:, 0] + 0.85 * speed_norm * on_trk + 0.35 * on_trk)
+
+        def term_latent_critic_cost(ro):
+            z_end = ro.latent_mean[-1]
+            i_end = ro.intero_mean[-1]
+            if args.belief_mode == "latent":
+                belief_end = extract_pbn_latent_belief(
+                    z_end, obs_err=jnp.zeros_like(o_j), intero=i_end, err_pool_shape=err_belief_hw
+                )
+            else:
+                # Reconstruct terminal 14x14 RGB cheaply from MH h=1 head (zero conv decoder pass!)
+                fc_h = predict_pbn_multihorizon(mh, z_end)
+                first_h = mh.horizons[0]
+                rgb7 = jnp.reshape(fc_h[first_h].mean[: 3 * 7 * 7], (3, 7, 7))
+                rgb14 = jnp.repeat(jnp.repeat(rgb7, 2, axis=1), 2, axis=2)  # (3, 14, 14)
+                belief_end = _compact_belief(rgb14, rgb14, rgb14, i_end, z_end)
+            _, phi_end = apply_running_feature_norm(
+                cp_st.norm, belief_end, update=False, decay=cpol_cfg.norm_decay, eps=cpol_cfg.norm_eps,
+            )
+            v_end = predict_bayesian_linear_head(cp_st.critic, phi_end, cp_st.critic_config).mean
+            hw = jnp.asarray(cp_st.horizon_weights, dtype=v_end.dtype)
+            return -0.25 * jnp.sum(hw * v_end)
 
         hab_tile = jnp.broadcast_to(habit_mean_act[None, :], (args.efe_horizon, CONT_ACTION_DIM))
         shifted = jnp.concatenate([prev_cem_mean[1:], habit_mean_act[None, :]], axis=0)
@@ -932,6 +969,7 @@ def run(args: argparse.Namespace, run_dir: Path) -> None:
             init_mean=init_mean,
             init_std=cont_cem_std_j,
             risk_fn=risk_latent_intero,
+            terminal_value_fn=term_latent_critic_cost,
             multihorizon_state=mh,
             mh_risk_fn=_mh_intero_risk,
             weights=latent_efe_weights,
@@ -940,7 +978,27 @@ def run(args: argparse.Namespace, run_dir: Path) -> None:
             model_for_key=m if args.use_3tier else None,
             key=rng_k,
         )
-        return plan.plan_mean, plan.best_sequence
+        # Baseline EFE of the System-1 habitual action for advantage-gated distillation
+        hab_ro = rollout_pbn_latent_imagination(
+            ens,
+            h_st.prev_z,
+            horizon=args.efe_horizon,
+            control_seq=hab_tile,
+            hier_state=h_st if args.use_3tier else None,
+            hier_config=hcfg if args.use_3tier else None,
+            model_for_key=m if args.use_3tier else None,
+        )
+        hab_efe = compute_pbn_latent_efe(
+            hab_ro,
+            risk_fn=risk_latent_intero,
+            terminal_value_fn=term_latent_critic_cost,
+            multihorizon_state=mh,
+            mh_risk_fn=_mh_intero_risk,
+            mh_action_summary=habit_mean_act,
+            weights=latent_efe_weights,
+        )
+        efe_adv = jax.nn.relu(hab_efe.total_efe - plan.best_efe.total_efe)
+        return plan.plan_mean, plan.best_sequence, efe_adv
 
     @eqx.filter_jit
     def step_act_cont_efe(m, h_st, cp_st, o_j, prev_cem_mean, habit_mean_act, has_prev, rng_k):
@@ -1325,8 +1383,8 @@ def run(args: argparse.Namespace, run_dir: Path) -> None:
                     w_blend = efe_w_eval * float(args.cont_efe_blend)
                     if args.controller == "efe" and w_blend > 1e-3:
                         if args.imagination_mode == "latent" and latent_ens is not None:
-                            cont_cem_eval, best_cont_seq = step_act_cont_latent_efe(
-                                model, h_eval, latent_ens, mh_eval, cont_cem_eval, mean_car,
+                            cont_cem_eval, best_cont_seq, _ = step_act_cont_latent_efe(
+                                model, h_eval, cpol_state, latent_ens, mh_eval, o_j, cont_cem_eval, mean_car,
                                 jnp.asarray(st_i > 0), ka,
                             )
                         else:
@@ -1677,8 +1735,8 @@ def run(args: argparse.Namespace, run_dir: Path) -> None:
                     w_blend = efe_w * float(args.cont_efe_blend)
                     if args.controller == "efe" and w_blend > 1e-3:
                         if args.imagination_mode == "latent" and latent_ens is not None:
-                            cont_cem_mean, best_cont_seq = step_act_cont_latent_efe(
-                                model, hier, latent_ens, mh_state, cont_cem_mean, mean_car,
+                            cont_cem_mean, best_cont_seq, efe_adv = step_act_cont_latent_efe(
+                                model, hier, cpol_state, latent_ens, mh_state, o_j, cont_cem_mean, mean_car,
                                 jnp.asarray(st_i > 0), ka,
                             )
                         else:
@@ -1686,9 +1744,10 @@ def run(args: argparse.Namespace, run_dir: Path) -> None:
                                 model, hier, cpol_state, o_j, cont_cem_mean, mean_car,
                                 jnp.asarray(st_i > 0), ka,
                             )
+                            efe_adv = jnp.asarray(0.5, dtype=jnp.float32)
                         cem_pedal0 = car_action_to_pedal(best_cont_seq[0])
-                        if float(args.efe_distill_weight) > 0.0:
-                            cpol_state, _ = step_distill_cont_habit(cpol_state, phi, cem_pedal0)
+                        if float(args.efe_distill_weight) > 0.0 and ep >= 25:
+                            cpol_state, _ = step_distill_cont_habit(cpol_state, phi, cem_pedal0, efe_adv)
                         pedal_exec = jnp.clip((1.0 - w_blend) * act_pedal + w_blend * cem_pedal0, -1.0, 1.0)
                         act_j = pedal_to_car_action(pedal_exec)
                         raw_u_exec = jnp.arctanh(jnp.clip(pedal_exec, -0.95, 0.95))
@@ -1726,8 +1785,10 @@ def run(args: argparse.Namespace, run_dir: Path) -> None:
                                 model, hier, latent_ens, mh_state, o_j, cem_state, meta_state, inter_state,
                                 hab_l, hab_p, info["surprise_z"], ka, explore_eps_j, efe_w, False,
                             )
-                            if float(args.efe_distill_weight) > 0.0:
-                                pol_state, _ = step_distill_disc_habit(pol_state, phi, probs)
+                            if float(args.efe_distill_weight) > 0.0 and ep >= 25:
+                                pol_state, _ = step_distill_disc_habit(
+                                    pol_state, phi, probs, jnp.asarray(1.0, dtype=jnp.float32)
+                                )
                             ep_delib_cnt += 1
                             if int(mode_j) == 2:
                                 ep_m1_cnt += 1
@@ -1900,31 +1961,38 @@ def parse_args(argv: Optional[List[str]] = None) -> argparse.Namespace:
                    help="Prior/observation merge rule (default: pass_through; use kalman_precision or precision_error_gate with --enable-precision)")
     p.add_argument("--enable-internal-attention", action="store_true",
                    help="Enable internal surprise + top-down road-ahead goal-gradient forward attention gains")
-    p.add_argument("--imagination-mode", choices=("latent", "pixel"), default="latent",
-                   help="System-2 EFE imagination space: 'latent' (fast bootstrapped ensemble + MH shortcut, default) or 'pixel' (MC-dropout pixel rollout)")
+    p.add_argument("--imagination-mode", choices=("pixel", "latent"), default="pixel",
+                   help="System-2 EFE imagination space: 'pixel' (42x42 visual road-ahead MC rollout, default for CarRacing) or 'latent' (fast bootstrapped ensemble + MH shortcut)")
     p.add_argument("--belief-mode", choices=("hybrid", "latent"), default="hybrid",
                    help="Policy belief features: 'hybrid' (RGB+err+intero+z, default) or 'latent' (compact resolution-invariant PBN latent belief)")
     p.add_argument("--ensemble-members", type=int, default=4, help="Latent dynamics ensemble size E (default: 4)")
     p.add_argument("--ensemble-hidden-dim", type=int, default=96, help="Latent dynamics ensemble hidden width (default: 96)")
     p.add_argument("--ensemble-lr", type=float, default=1e-3, help="Latent dynamics ensemble online AdamW lr (default: 1e-3)")
-    p.add_argument("--w-ambiguity", type=float, default=0.05, help="Aleatoric ambiguity weight in EFE (default: 0.05)")
-    p.add_argument("--w-epistemic-ig", type=float, default=0.05, help="Epistemic ensemble BALD IG weight in latent EFE (default: 0.05)")
+    p.add_argument("--w-ambiguity", type=float, default=0.0, help="Aleatoric ambiguity weight in EFE (default: 0.0 for CarRacing; >0 avoids noisy TVs)")
+    p.add_argument("--w-epistemic-ig", type=float, default=0.0, help="Epistemic ensemble BALD IG weight in latent EFE (default: 0.0 for CarRacing; >0 for sparse exploration)")
+    p.add_argument("--w-latent-param-ig", type=float, default=0.0, help="Multi-horizon Bayesian parameter IG weight in latent EFE (default: 0.0 for CarRacing)")
     p.add_argument("--w-mh-shortcut", type=float, default=0.25, help="Explicit PbnMultiHorizonState shortcut weight in latent EFE (default: 0.25)")
-    p.add_argument("--efe-distill-weight", type=float, default=0.10,
-                   help="Amortised System-2 EFE -> System-1 habit distillation weight (0=off, default: 0.10)")
-    p.add_argument("--memory-scope", choices=("auto", "top_dense", "all"), default="auto",
-                   help="Levels stored in Tier-2/2.5/3 memory (default: auto -> top_dense for 3-D visual PBN)")
-    p.add_argument("--decode-mode", choices=("auto", "native_decoder", "rls"), default="auto",
-                   help="Tier-2/2.5/3 sensory decode path (default: auto -> native top-down PBN decoder for high-D visual frames)")
-    p.add_argument("--no-continual-anchor", dest="use_continual_anchor", action="store_false", default=True,
-                   help="Disable Tier-1 slow-EMA synaptic importance continual anchor")
-    p.add_argument("--anchor-strength", type=float, default=0.05, help="Tier-1 continual anchor pull strength lambda (default: 0.05)")
-    p.add_argument("--no-tier1-replay", dest="use_tier1_replay", action="store_false", default=True,
-                   help="Disable closed-loop CLS replay into Tier-1 PBN")
-    p.add_argument("--replay-mode", choices=("generative_latent", "keyframe"), default="generative_latent",
-                   help="Tier-1 CLS replay mode (default: generative_latent)")
-    p.add_argument("--replay-every", type=int, default=12, help="Tier-1 CLS replay period in steps (default: 12)")
-    p.add_argument("--auto-refresh-every", type=int, default=250, help="Periodic Tier-3 drift refresh interval in steps (0=off, default: 250)")
+    p.add_argument("--efe-distill-weight", type=float, default=0.0,
+                   help="Opt-in advantage-gated amortised System-2 EFE -> System-1 habit distillation weight (default: 0.0 for continuous AWR)")
+    p.add_argument("--memory-scope", choices=("auto", "all", "top_dense"), default="auto",
+                   help="Levels stored in Tier-2/2.5/3 memory (default: auto -> 'all' multi-scale (0,2,4) for CarRacing)")
+    p.add_argument("--decode-mode", choices=("rls", "auto", "native_decoder"), default="rls",
+                   help="Tier-2/2.5/3 sensory decode path (default: rls; use 'auto'/'native_decoder' for top-down visual recall)")
+    p.add_argument("--enable-continual-anchor", dest="use_continual_anchor", action="store_true", default=False,
+                   help="Enable Tier-1 slow-EMA synaptic importance continual anchor (recommended with --domain-randomize / continual tasks)")
+    p.add_argument("--no-continual-anchor", dest="use_continual_anchor", action="store_false",
+                   help="Disable Tier-1 slow-EMA continual anchor (default)")
+    p.add_argument("--anchor-strength", type=float, default=0.015, help="Tier-1 continual anchor pull strength lambda (default: 0.015)")
+    p.add_argument("--anchor-warmup", type=int, default=4000, help="Steps before continual anchor activates (default: 4000)")
+    p.add_argument("--enable-tier1-replay", dest="use_tier1_replay", action="store_true", default=False,
+                   help="Enable closed-loop CLS replay into Tier-1 PBN (recommended for continual regime-switching tasks)")
+    p.add_argument("--no-tier1-replay", dest="use_tier1_replay", action="store_false",
+                   help="Disable closed-loop CLS replay into Tier-1 PBN (default)")
+    p.add_argument("--replay-mode", choices=("keyframe", "generative_latent"), default="keyframe",
+                   help="Tier-1 CLS replay mode (default: keyframe for crisp U-Net visual rehearsal)")
+    p.add_argument("--replay-every", type=int, default=24, help="Tier-1 CLS replay period in steps (default: 24)")
+    p.add_argument("--replay-lr-scale", type=float, default=0.25, help="Tier-1 CLS replay gradient scale (default: 0.25)")
+    p.add_argument("--auto-refresh-every", type=int, default=0, help="Periodic Tier-3 drift refresh interval in steps (0=off, default: 0)")
     p.add_argument("--conv-decoder", choices=("conv_upsample", "conv_transpose"), default="conv_upsample",
                    help="Spatial conv decoder block (default: conv_upsample for checkerboard-free visual predictions)")
     p.add_argument("--no-highways", dest="use_highways", action="store_false",

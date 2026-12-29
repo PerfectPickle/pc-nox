@@ -511,6 +511,9 @@ def decode_pbn_memory_latent(
     z_vec: Array,
     latent_levels: Sequence[int],
     config: PbnMemoryHierarchyConfig,
+    *,
+    base_skips: Optional[Sequence[Optional[Array]]] = None,
+    top_td: Optional[Array] = None,
 ) -> Tuple[Array, Array]:
     """Decode a recalled packed latent `z_vec` into observation space.
 
@@ -519,16 +522,35 @@ def decode_pbn_memory_latent(
         uses the fast online Bayesian RLS readout (`can_decode = readout.steps >= 2`).
       * When `decode_mode == "native_decoder"` (or `"auto"` on high-D observations
         where `readout.enabled=False`): unpacks `z_vec` and cascades through
-        `model.decode_from_latents(...)`, enabling Tier-2/Tier-2.5/Tier-3 visual
-        decoding at arbitrary resolution with zero raw-pixel caches!
+        `model.decode_from_latents(..., base_skips=base_skips, top_td=top_td)`,
+        preserving U-Net lower-level spatial skips when decoding compact top-dense
+        memories into high-resolution sensory space!
     """
     use_native = (config.decode_mode == "native_decoder") or (
         config.decode_mode == "auto" and not readout.enabled
     )
     if use_native:
         unpacked = unpack_pbn_context(z_vec, model, latent_levels, jnp.asarray(1.0, dtype=z_vec.dtype), config)
-        lat_tuple = tuple(None if p is None else p[0] for p in unpacked)
-        y_hat = jax.lax.stop_gradient(model.decode_from_latents(lat_tuple, inference=True))
+        specs = model.config.level_specs
+        total_flat = sum(int(math.prod(specs[i].out_shape)) for i in latent_levels)
+        lat_list = []
+        for i, p in enumerate(unpacked):
+            if p is None:
+                lat_list.append(None)
+                continue
+            val = p[0]
+            shp = specs[i].out_shape
+            is_pooled_spatial = (len(shp) > 1) and _should_pool_level(shp, config, total_flat)
+            if is_pooled_spatial and base_skips is not None and i < len(base_skips) and base_skips[i] is not None:
+                # Preserve exact spatial map from `base_skips[i]` while shifting per-channel mean to recalled memory
+                spatial_axes = tuple(range(1, len(shp)))
+                base_mean = jnp.mean(base_skips[i], axis=spatial_axes, keepdims=True)
+                lat_list.append(base_skips[i] + (val - base_mean))
+            else:
+                lat_list.append(val)
+        y_hat = jax.lax.stop_gradient(
+            model.decode_from_latents(tuple(lat_list), base_skips=base_skips, top_td=top_td, inference=True)
+        )
         return y_hat, jnp.asarray(True)
     can_dec = jnp.asarray(readout.enabled) & (readout.steps >= jnp.asarray(2, dtype=jnp.int32))
     y_hat = predict_pbn_obs_readout(readout, z_vec, model.config.input_shape)
@@ -1070,8 +1092,13 @@ def make_pbn_hierarchy_step(
         tier1_mse = jnp.mean((x_t - y_hat_t1) ** 2)
 
         # 4. Decode Tier-2 (Titans/HOPE CMS) & Tier-2.5 (Product-Key) via RLS or native PBN decoder
+        #    Pass pre-step U-Net `base_skips=out_prev.memory_outputs` & `top_td=out_prev.td_inputs[-1]`
+        #    so top-dense visual memory recalls stay 100% consistent with PBN's U-Net skip distribution!
+        prev_skips = tuple(jax.lax.stop_gradient(m) for m in out_prev.memory_outputs)
+        prev_top_td = jax.lax.stop_gradient(out_prev.td_inputs[-1])
         y_hat_t2_raw, t2_can_decode = decode_pbn_memory_latent(
-            model, hier_state.obs_readout, t2_res.value, levels, config
+            model, hier_state.obs_readout, t2_res.value, levels, config,
+            base_skips=prev_skips, top_td=prev_top_td,
         )
         y_hat_t2 = jnp.where(t2_can_decode, y_hat_t2_raw, y_hat_t1)
         tier2_mse = jnp.mean((x_t - y_hat_t2) ** 2)
@@ -1080,7 +1107,8 @@ def make_pbn_hierarchy_step(
         y_hat_t25 = y_hat_t1
         if use_pk and pk_res is not None:
             y_hat_t25_raw, _ = decode_pbn_memory_latent(
-                model, hier_state.obs_readout, pk_res.value, levels, config
+                model, hier_state.obs_readout, pk_res.value, levels, config,
+                base_skips=prev_skips, top_td=prev_top_td,
             )
             y_hat_t25 = jnp.where(t2_can_decode, y_hat_t25_raw, y_hat_t1)
             tier25_mse = jnp.mean((x_t - y_hat_t25) ** 2)
@@ -1107,7 +1135,8 @@ def make_pbn_hierarchy_step(
             )
         else:
             y_hat_t3_raw, _ = decode_pbn_memory_latent(
-                model, hier_state.obs_readout, t3_res.value, levels, config
+                model, hier_state.obs_readout, t3_res.value, levels, config,
+                base_skips=prev_skips, top_td=prev_top_td,
             )
             y_hat_t3 = jnp.where(t2_can_decode, y_hat_t3_raw, y_hat_t1)
         tier3_mse = jnp.mean((x_t - y_hat_t3) ** 2)

@@ -947,12 +947,18 @@ def distill_efe_to_discrete_habit(
     *,
     config: BayesianHabitualPolicyConfig = BayesianHabitualPolicyConfig(),
     distill_weight: float = 1.0,
+    efe_advantage: Optional[Array] = None,
+    step_lr: Optional[float] = None,
 ) -> Tuple[BayesianHabitualPolicyState, Array]:
     r"""Amortise System-2 discrete EFE posterior $q_{\text{EFE}}(a_0)$ into System-1
     `BayesianHabitualPolicyState` via forward KL + EMA trust region:
 
-    $$\mathcal{L}(\theta) = w_{\text{dist}} \operatorname{KL}\!\big(q_{\text{EFE}} \,\|\, \pi_\theta(\cdot \mid \phi)\big)
+    $$\mathcal{L}(\theta) = w_{\text{eff}} \operatorname{KL}\!\big(q_{\text{EFE}} \,\|\, \pi_\theta(\cdot \mid \phi)\big)
       + \lambda_{\text{KL}} \operatorname{KL}\!\big(\pi_{\text{ema}}(\cdot \mid \phi) \,\|\, \pi_\theta(\cdot \mid \phi)\big).$$
+
+    When `efe_advantage` ($\text{EFE}_{\text{habit}} - \text{EFE}_{\text{plan}}$) is
+    provided, distillation is gated by $\operatorname{clip}(\operatorname{relu}(\Delta G), 0, 2)$
+    so System-2 only amortises plans that strictly improve upon System-1.
     """
     phi_sg = jax.lax.stop_gradient(jnp.asarray(phi, dtype=jnp.float32))
     q_tgt = jax.lax.stop_gradient(jnp.asarray(target_action_probs, dtype=jnp.float32))
@@ -960,20 +966,52 @@ def distill_efe_to_discrete_habit(
     q_tgt = q_tgt / jnp.sum(q_tgt)
     ema_probs = jax.lax.stop_gradient(jax.nn.softmax(pol_state.policy_ema.logits_from_features(phi_sg)))
 
+    adv_gate = (
+        jnp.asarray(1.0, dtype=jnp.float32)
+        if efe_advantage is None
+        else jnp.clip(jax.nn.relu(jnp.asarray(efe_advantage, dtype=jnp.float32)), 0.0, 2.0)
+    )
+    eff_w = float(distill_weight) * adv_gate
+
     def loss_fn(pol):
         log_p = jax.nn.log_softmax(pol.logits_from_features(phi_sg))
         kl_efe = jnp.sum(q_tgt * (jnp.log(q_tgt) - log_p))
         kl_ema = jnp.sum(ema_probs * (jnp.log(jnp.maximum(ema_probs, 1e-8)) - log_p))
-        return float(distill_weight) * kl_efe + float(config.kl_ema_coef) * kl_ema, kl_efe
+        return eff_w * kl_efe + float(config.kl_ema_coef) * kl_ema, kl_efe
 
     (_, kl_val), grads = eqx.filter_value_and_grad(loss_fn, has_aux=True)(pol_state.policy)
-    params = eqx.filter(pol_state.policy, eqx.is_array)
-    updates, opt_next = pol_optim.update(grads, pol_state.opt_state, params)
-    pol_next = eqx.apply_updates(pol_state.policy, updates)
+    if step_lr is not None:
+        lr = float(step_lr)
+        g_norm = jnp.sqrt(
+            sum(jnp.sum(g * g) for g in jax.tree_util.tree_leaves(eqx.filter(grads, eqx.is_array))) + 1e-8
+        )
+        sc = lr * jnp.minimum(1.0, float(config.grad_clip) / g_norm)
+        pol_cand = jax.tree_util.tree_map(
+            lambda p, g: (p - sc * g) if (eqx.is_inexact_array(p) and g is not None) else p,
+            pol_state.policy,
+            grads,
+        )
+        opt_cand = pol_state.opt_state
+    else:
+        params = eqx.filter(pol_state.policy, eqx.is_array)
+        updates, opt_cand = pol_optim.update(grads, pol_state.opt_state, params)
+        pol_cand = eqx.apply_updates(pol_state.policy, updates)
+
+    do_upd = adv_gate > 1e-6
+    pol_next = jax.tree_util.tree_map(
+        lambda a, b: jnp.where(do_upd, a, b) if eqx.is_array(a) else a,
+        pol_cand,
+        pol_state.policy,
+    )
+    opt_next = jax.tree_util.tree_map(
+        lambda a, b: jnp.where(do_upd, a, b) if eqx.is_array(a) else a,
+        opt_cand,
+        pol_state.opt_state,
+    )
 
     d = float(config.ema_decay)
     ema_next = jax.tree_util.tree_map(
-        lambda e, p: (d * e + (1.0 - d) * p) if eqx.is_inexact_array(e) else e,
+        lambda e, p: jnp.where(do_upd, d * e + (1.0 - d) * p, e) if eqx.is_inexact_array(e) else e,
         pol_state.policy_ema,
         pol_next,
     )
@@ -993,10 +1031,18 @@ def distill_efe_to_continuous_habit(
     *,
     config: BayesianContinuousHabitualPolicyConfig = BayesianContinuousHabitualPolicyConfig(),
     distill_weight: float = 0.5,
+    efe_advantage: Optional[Array] = None,
+    step_lr: Optional[float] = None,
 ) -> Tuple[BayesianContinuousHabitualPolicyState, Array]:
     r"""Amortise System-2 continuous CEM/EFE action into System-1
     `BayesianContinuousHabitualPolicyState` in pre-squash Gaussian space with
-    EMA trust-region anchoring."""
+    EMA trust-region anchoring.
+
+    When `efe_advantage` ($\text{EFE}_{\text{habit}} - \text{EFE}_{\text{plan}}$) is
+    provided, distillation is gated by $\operatorname{clip}(\operatorname{relu}(\Delta G), 0, 2)$.
+    When `config.grad_accum > 1` or `step_lr` is provided, applies a decoupled
+    clipped update so `optax.MultiSteps` micro-accumulation state is never corrupted.
+    """
     phi_sg = jax.lax.stop_gradient(jnp.asarray(phi, dtype=jnp.float32))
     lo = jnp.asarray(cpol_state.policy.action_low, dtype=jnp.float32)
     hi = jnp.asarray(cpol_state.policy.action_high, dtype=jnp.float32)
@@ -1009,6 +1055,13 @@ def distill_efe_to_continuous_habit(
     ema_mu = jax.lax.stop_gradient(ema_mu)
     ema_std = jax.lax.stop_gradient(ema_std)
 
+    adv_gate = (
+        jnp.asarray(1.0, dtype=jnp.float32)
+        if efe_advantage is None
+        else jnp.clip(jax.nn.relu(jnp.asarray(efe_advantage, dtype=jnp.float32)), 0.0, 2.0)
+    )
+    eff_w = float(distill_weight) * adv_gate
+
     def loss_fn(pol):
         mu, std = pol.mean_and_std(phi_sg)
         mse_raw = 0.5 * jnp.mean(((mu - target_raw_u) / jnp.maximum(std, 0.1)) ** 2)
@@ -1017,16 +1070,42 @@ def distill_efe_to_continuous_habit(
             + (ema_std ** 2 + (ema_mu - mu) ** 2) / (2.0 * (std ** 2) + 1e-6)
             - 0.5
         )
-        return float(distill_weight) * mse_raw + float(config.kl_ema_coef) * kl_ema, mse_raw
+        return eff_w * mse_raw + float(config.kl_ema_coef) * kl_ema, mse_raw
 
     (_, dist_loss), grads = eqx.filter_value_and_grad(loss_fn, has_aux=True)(cpol_state.policy)
-    params = eqx.filter(cpol_state.policy, eqx.is_array)
-    updates, opt_next = cpol_optim.update(grads, cpol_state.opt_state, params)
-    pol_next = eqx.apply_updates(cpol_state.policy, updates)
+    use_decoupled = (step_lr is not None) or (int(getattr(config, "grad_accum", 1)) > 1)
+    if use_decoupled:
+        lr = float(config.policy_lr if step_lr is None else step_lr)
+        g_norm = jnp.sqrt(
+            sum(jnp.sum(g * g) for g in jax.tree_util.tree_leaves(eqx.filter(grads, eqx.is_array))) + 1e-8
+        )
+        sc = lr * jnp.minimum(1.0, float(config.grad_clip) / g_norm)
+        pol_cand = jax.tree_util.tree_map(
+            lambda p, g: (p - sc * g) if (eqx.is_inexact_array(p) and g is not None) else p,
+            cpol_state.policy,
+            grads,
+        )
+        opt_cand = cpol_state.opt_state
+    else:
+        params = eqx.filter(cpol_state.policy, eqx.is_array)
+        updates, opt_cand = cpol_optim.update(grads, cpol_state.opt_state, params)
+        pol_cand = eqx.apply_updates(cpol_state.policy, updates)
+
+    do_upd = adv_gate > 1e-6
+    pol_next = jax.tree_util.tree_map(
+        lambda a, b: jnp.where(do_upd, a, b) if eqx.is_array(a) else a,
+        pol_cand,
+        cpol_state.policy,
+    )
+    opt_next = jax.tree_util.tree_map(
+        lambda a, b: jnp.where(do_upd, a, b) if eqx.is_array(a) else a,
+        opt_cand,
+        cpol_state.opt_state,
+    )
 
     d = float(config.ema_decay)
     ema_next = jax.tree_util.tree_map(
-        lambda e, p: (d * e + (1.0 - d) * p) if eqx.is_inexact_array(e) else e,
+        lambda e, p: jnp.where(do_upd, d * e + (1.0 - d) * p, e) if eqx.is_inexact_array(e) else e,
         cpol_state.policy_ema,
         pol_next,
     )

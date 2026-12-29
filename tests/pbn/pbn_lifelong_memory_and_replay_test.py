@@ -195,3 +195,31 @@ class TestLifelongAnchorAndGenerativeReplay:
         assert loaded.hier_state.continual_anchor is not None
         assert loaded.hier_state.replay_buffer is not None
         assert jnp.allclose(loaded.hier_state.replay_buffer.prev_items, hs.replay_buffer.prev_items)
+
+    def test_skip_consistent_native_decode_matches_forward_decoder_exactly(self):
+        from pc_nox.models.pbn import decode_pbn_memory_latent, pack_pbn_context
+
+        sys = build_pbn_system(
+            (3, 16, 16),
+            stage_shapes=((8, 8, 8), (12, 4, 4), (16,)),
+            memory_scope="all",
+            decode_mode="auto",
+            config_kwargs={"dropout_rate": 0.0},
+            key=jr.PRNGKey(88),
+        )
+        m = sys.model
+        st0 = m.init_state()
+        x = jr.normal(jr.PRNGKey(89), (3, 16, 16))
+        _, out = m.step(x, st0, inference=True)
+        z_exact = pack_pbn_context(out, m, sys.latent_levels, sys.hier_config)
+        y_rec, can_dec = decode_pbn_memory_latent(
+            m,
+            sys.hier_state.obs_readout,
+            z_exact,
+            sys.latent_levels,
+            sys.hier_config,
+            base_skips=out.memory_outputs,
+            top_td=out.td_inputs[-1],
+        )
+        assert bool(can_dec)
+        assert jnp.allclose(y_rec, out.decoder_outputs[0], atol=1e-5)

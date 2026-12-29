@@ -1,0 +1,1038 @@
+r"""pbn/latent_aif.py
+
+Latent-Space Ensemble Imagination, Epistemic/Aleatoric Disentangled Expected
+Free Energy (EFE), Multi-Horizon Shortcut Fusion, Amortised Active Inference
+(EFE -> Habit Distillation), and Latent-First PBN Belief Extraction.
+
+Designed to overcome the key bottlenecks of pixel-space MC-dropout rollouts in
+general-purpose online learning agents:
+  1. **Zero Pixel-Blur Compounding (`PbnLatentDynamicsEnsemble`):**
+     Rolls out candidate policies entirely inside PBN's compact, isotropic
+     Online-SIGReg latent space `(z_dim,)` (5--10x faster and sharper over long
+     horizons $H = 5\text{--}16$).
+  2. **True Epistemic vs. Aleatoric Disentanglement (Escaping the Noisy TV):**
+     An online-trained $E$-member bootstrapped residual MLP ensemble predicts
+     both next latent $\hat{z}'^{(e)}$, interoception $\hat{\iota}'^{(e)}$, and
+     heteroscedastic aleatoric variance $\hat{\sigma}_{\text{alea}}^{2,(e)}$:
+       * Unvisited `(z, u)` regions -> high ensemble disagreement $\operatorname{Var}_e[\hat{z}'^{(e)}]$
+         -> high BALD epistemic IG.
+       * Visited stochastic regions ("noisy TV") -> members agree on the mean
+         while inflating $\hat{\sigma}_{\text{alea}}^2$ -> low epistemic IG and
+         high ambiguity penalty!
+  3. **Multi-Horizon Shortcut Fusion (`PbnMultiHorizonState` inside EFE):**
+     Evaluates `predict_pbn_multihorizon` at the terminal imagined latent $z_H$
+     to supply compounding-free far-horizon pragmatic risk and Bayesian `param_ig`.
+  4. **Amortised Active Inference (`distill_efe_to_discrete_habit` &
+     `distill_efe_to_continuous_habit`):**
+     Distills System-2 EFE posteriors $q_{\text{EFE}}(a_0)$ directly into
+     System-1 habitual policies with an EMA KL trust region.
+"""
+
+from __future__ import annotations
+
+from dataclasses import dataclass
+import math
+from typing import Any, Callable, Dict, Mapping, NamedTuple, Optional, Sequence, Tuple
+
+import equinox as eqx
+import jax
+import jax.numpy as jnp
+import jax.random as jr
+import optax
+from jaxtyping import Array, PRNGKeyArray
+
+from pc_nox.memory.product_key import query_product_key_memory
+from pc_nox.memory.titans_hope import query_titans_hope_memory
+from pc_nox.memory.whitened_sequence import query_whitened_sequence_memory
+from pc_nox.models.graph.bayesian_heads import (
+    BayesianHeadConfig,
+    BayesianLinearHeadState,
+    predict_bayesian_linear_head,
+)
+from pc_nox.models.graph.multihorizon import pool_spatial_target
+from pc_nox.models.graph.policy import (
+    BayesianContinuousHabitualPolicyConfig,
+    BayesianContinuousHabitualPolicyState,
+    BayesianHabitualPolicyConfig,
+    BayesianHabitualPolicyState,
+    DiscreteCEMState,
+    enumerate_discrete_sequences,
+    init_discrete_cem_state,
+    sequences_to_control,
+    shift_discrete_cem_state,
+)
+
+from .agentic import PbnMultiHorizonState, predict_pbn_multihorizon
+from .memory_hierarchy import (
+    PbnMemoryHierarchyConfig,
+    PbnMemoryHierarchyState,
+    build_pbn_memory_key,
+)
+
+_HI = jax.lax.Precision.HIGHEST
+_TWO_PI_E = 2.0 * math.pi * math.e
+
+
+# --------------------------------------------------------------------------- #
+# 1. Latent-First PBN Belief Extraction
+# --------------------------------------------------------------------------- #
+
+def extract_pbn_latent_belief(
+    pbn_latent: Array,
+    *,
+    obs_err: Optional[Array] = None,
+    log_prec: Optional[Array] = None,
+    intero: Optional[Array] = None,
+    err_pool_shape: Tuple[int, int] = (4, 4),
+    latent_scale: float = 1.0,
+) -> Array:
+    r"""Extract a compact, resolution-invariant, PBN-native belief vector.
+
+    Unlike `extract_pbn_belief` (which passes large downsampled RGB patches to
+    the policy), `extract_pbn_latent_belief` centres the policy on PBN's learned
+    multi-timescale Online-SIGReg latents:
+      1. RMS-normalised `pbn_latent` (scaled by `latent_scale`),
+      2. Optional compact pooled luminance sensory prediction error (`err_pool_shape`,
+         default `4x4` = 16-D for 3-D frames, or direct vector for 1-D),
+      3. Optional precision/uncertainty summary (`[mean(log_prec), std(log_prec)]`),
+      4. Optional homeostatic `intero` vector.
+    """
+    z = jnp.asarray(pbn_latent, dtype=jnp.float32).reshape(-1)
+    z_rms = jnp.sqrt(jnp.mean(z * z) + jnp.asarray(1e-4, dtype=jnp.float32))
+    parts = [float(latent_scale) * (z / z_rms)]
+
+    if obs_err is not None:
+        e = jnp.asarray(obs_err, dtype=jnp.float32)
+        if e.ndim == 3:
+            if e.shape[0] == 3:
+                gw = jnp.asarray([0.299, 0.587, 0.114], dtype=jnp.float32)
+                e_lum = jnp.tensordot(gw, e, axes=([0], [0]))[None, :, :]
+            else:
+                e_lum = jnp.mean(e, axis=0, keepdims=True)
+            e_part = pool_spatial_target(e_lum, err_pool_shape).reshape(-1)
+        else:
+            e_part = e.reshape(-1)
+        parts.append(e_part)
+
+    if log_prec is not None:
+        lp = jnp.asarray(log_prec, dtype=jnp.float32).reshape(-1)
+        parts.append(jnp.stack([jnp.mean(lp), jnp.std(lp)], axis=0))
+
+    if intero is not None:
+        parts.append(jnp.asarray(intero, dtype=jnp.float32).reshape(-1))
+
+    return jnp.concatenate(parts, axis=0)
+
+
+# --------------------------------------------------------------------------- #
+# 2. Online E-Member Latent Dynamics & Interoception Ensemble
+# --------------------------------------------------------------------------- #
+
+@dataclass(frozen=True)
+class PbnLatentEnsembleConfig:
+    """Configuration for `PbnLatentDynamicsEnsemble`.
+
+    Attributes:
+        n_members: Number of independent ensemble members $E \\ge 2$ (default 4).
+        hidden_dim: Hidden width of each member's residual RMSNorm+SiLU MLP.
+        lr: Online AdamW learning rate.
+        weight_decay: L2 weight decay for ensemble regularisation.
+        grad_clip: Global gradient clip norm per online tick.
+        intero_loss_weight: Relative weight on interoceptive prediction MSE.
+        var_min: Lower bound on predicted heteroscedastic aleatoric variance.
+        var_max: Upper bound on predicted heteroscedastic aleatoric variance.
+        var_init: Initial aleatoric variance at step 0.
+        bootstrap_prob: Bernoulli bootstrap mask probability per member per tick
+            (diversifies members online so epistemic disagreement stays calibrated).
+        residual_latent: If True, predicts $\\hat{z}' = z + \\Delta z(z, u)$.
+    """
+
+    n_members: int = 4
+    hidden_dim: int = 64
+    lr: float = 3e-3
+    weight_decay: float = 1e-4
+    grad_clip: float = 2.0
+    intero_loss_weight: float = 2.0
+    var_min: float = 1e-3
+    var_max: float = 4.0
+    var_init: float = 0.05
+    bootstrap_prob: float = 0.85
+    residual_latent: bool = True
+
+    def __post_init__(self):
+        if self.n_members < 2:
+            raise ValueError(f"n_members must be >= 2 for epistemic disagreement, got {self.n_members}")
+        if self.hidden_dim < 4:
+            raise ValueError(f"hidden_dim must be >= 4, got {self.hidden_dim}")
+        if not (0.0 < self.var_min < self.var_init < self.var_max):
+            raise ValueError(
+                f"must satisfy 0 < var_min < var_init < var_max, "
+                f"got ({self.var_min}, {self.var_init}, {self.var_max})"
+            )
+        if not (0.1 <= self.bootstrap_prob <= 1.0):
+            raise ValueError(f"bootstrap_prob must be in [0.1, 1.0], got {self.bootstrap_prob}")
+
+
+class _LatentDynamicsMember(eqx.Module):
+    """Single residual MLP ensemble member predicting `(z_next, log_var, intero_next)`."""
+
+    w1: Array
+    b1: Array
+    w2: Array
+    b2: Array
+    w_dz: Array
+    b_dz: Array
+    w_lv: Array
+    b_lv: Array
+    w_int: Optional[Array]
+    b_int: Optional[Array]
+    log_var_min: float = eqx.field(static=True)
+    log_var_max: float = eqx.field(static=True)
+    residual_latent: bool = eqx.field(static=True)
+
+    def __init__(
+        self,
+        z_dim: int,
+        action_dim: int,
+        intero_dim: int,
+        hidden_dim: int,
+        *,
+        var_min: float,
+        var_max: float,
+        var_init: float,
+        residual_latent: bool,
+        key: PRNGKeyArray,
+    ):
+        in_d = int(z_dim) + int(action_dim)
+        h_d = int(hidden_dim)
+        k1, k2, k3, k4, k5 = jr.split(key, 5)
+        s1 = 1.0 / math.sqrt(max(in_d, 1))
+        s2 = 1.0 / math.sqrt(max(h_d, 1))
+        self.w1 = jr.normal(k1, (h_d, in_d), dtype=jnp.float32) * s1
+        self.b1 = jnp.zeros((h_d,), dtype=jnp.float32)
+        self.w2 = jr.normal(k2, (h_d, h_d), dtype=jnp.float32) * s2
+        self.b2 = jnp.zeros((h_d,), dtype=jnp.float32)
+        # Small randomised output weights -> diverse prior functions on unvisited states!
+        self.w_dz = jr.normal(k3, (z_dim, h_d), dtype=jnp.float32) * (0.25 * s2)
+        self.b_dz = jnp.zeros((z_dim,), dtype=jnp.float32)
+
+        lv_min = math.log(var_min)
+        lv_max = math.log(var_max)
+        lv_init = math.log(var_init)
+        frac = min(max((lv_init - lv_min) / (lv_max - lv_min), 1e-5), 1.0 - 1e-5)
+        lv_bias = math.log(frac / (1.0 - frac))
+        self.w_lv = jr.normal(k4, (z_dim, h_d), dtype=jnp.float32) * (0.05 * s2)
+        self.b_lv = jnp.full((z_dim,), lv_bias, dtype=jnp.float32)
+
+        if intero_dim > 0:
+            self.w_int = jr.normal(k5, (intero_dim, h_d), dtype=jnp.float32) * (0.15 * s2)
+            self.b_int = jnp.zeros((intero_dim,), dtype=jnp.float32)
+        else:
+            self.w_int = None
+            self.b_int = None
+        self.log_var_min = float(lv_min)
+        self.log_var_max = float(lv_max)
+        self.residual_latent = bool(residual_latent)
+
+    def __call__(self, z: Array, u: Optional[Array]) -> Tuple[Array, Array, Array]:
+        inp = jnp.concatenate([z, u], axis=0) if (u is not None and u.size > 0) else z
+        h = jnp.matmul(self.w1, inp, precision=_HI) + self.b1
+        h = h * jax.lax.rsqrt(jnp.mean(h * h) + jnp.asarray(1e-5, dtype=z.dtype))
+        h = jax.nn.silu(h)
+        h2 = jnp.matmul(self.w2, h, precision=_HI) + self.b2
+        h2 = h2 * jax.lax.rsqrt(jnp.mean(h2 * h2) + jnp.asarray(1e-5, dtype=z.dtype))
+        h = h + jax.nn.silu(h2)
+
+        dz = jnp.matmul(self.w_dz, h, precision=_HI) + self.b_dz
+        z_next = (z + dz) if self.residual_latent else dz
+        lv_raw = jnp.matmul(self.w_lv, h, precision=_HI) + self.b_lv
+        log_var = self.log_var_min + (self.log_var_max - self.log_var_min) * jax.nn.sigmoid(lv_raw)
+        if self.w_int is not None and self.b_int is not None:
+            intero_pred = jnp.matmul(self.w_int, h, precision=_HI) + self.b_int
+        else:
+            intero_pred = jnp.zeros((0,), dtype=z.dtype)
+        return z_next, log_var, intero_pred
+
+
+class PbnLatentDynamicsEnsemble(eqx.Module):
+    """Vectorised $E$-member online latent dynamics + interoception ensemble (pure JAX PyTree)."""
+
+    members: _LatentDynamicsMember  # batched along axis 0 with leading size E
+    opt_state: Any
+    steps: Array                    # () int32
+    z_dim: int = eqx.field(static=True)
+    action_dim: int = eqx.field(static=True)
+    intero_dim: int = eqx.field(static=True)
+    config: PbnLatentEnsembleConfig = eqx.field(static=True)
+
+
+def _make_ensemble_optim(config: PbnLatentEnsembleConfig) -> optax.GradientTransformation:
+    return optax.chain(
+        optax.clip_by_global_norm(float(config.grad_clip)),
+        optax.adamw(float(config.lr), weight_decay=float(config.weight_decay)),
+    )
+
+
+def init_pbn_latent_ensemble(
+    z_dim: int,
+    action_dim: int = 0,
+    intero_dim: int = 0,
+    *,
+    config: PbnLatentEnsembleConfig = PbnLatentEnsembleConfig(),
+    key: PRNGKeyArray = jr.PRNGKey(0),
+) -> PbnLatentDynamicsEnsemble:
+    """Initialise an $E$-member `PbnLatentDynamicsEnsemble` with diverse random priors."""
+    keys = jr.split(key, int(config.n_members))
+
+    def _build_one(k):
+        return _LatentDynamicsMember(
+            int(z_dim),
+            int(action_dim),
+            int(intero_dim),
+            int(config.hidden_dim),
+            var_min=config.var_min,
+            var_max=config.var_max,
+            var_init=config.var_init,
+            residual_latent=config.residual_latent,
+            key=k,
+        )
+
+    members = jax.vmap(_build_one)(keys)
+    optim = _make_ensemble_optim(config)
+    opt_state = optim.init(eqx.filter(members, eqx.is_array))
+    return PbnLatentDynamicsEnsemble(
+        members=members,
+        opt_state=opt_state,
+        steps=jnp.asarray(0, dtype=jnp.int32),
+        z_dim=int(z_dim),
+        action_dim=int(action_dim),
+        intero_dim=int(intero_dim),
+        config=config,
+    )
+
+
+def predict_pbn_latent_ensemble(
+    ens: PbnLatentDynamicsEnsemble,
+    z: Array,
+    control: Optional[Array] = None,
+) -> Tuple[Array, Array, Array]:
+    """Evaluate all $E$ members in parallel -> `(z_next_E, alea_var_E, intero_E)`."""
+    z_in = jnp.reshape(jnp.asarray(z, dtype=jnp.float32), (ens.z_dim,))
+    if ens.action_dim > 0:
+        u_in = (
+            jnp.zeros((ens.action_dim,), dtype=jnp.float32)
+            if control is None
+            else jnp.reshape(jnp.asarray(control, dtype=jnp.float32), (ens.action_dim,))
+        )
+    else:
+        u_in = None
+
+    z_e, lv_e, int_e = jax.vmap(lambda mem: mem(z_in, u_in))(ens.members)
+    return z_e, jnp.exp(lv_e), int_e
+
+
+def update_pbn_latent_ensemble(
+    ens: PbnLatentDynamicsEnsemble,
+    z_prev: Array,
+    z_curr: Array,
+    *,
+    control: Optional[Array] = None,
+    intero_target: Optional[Array] = None,
+    should_update: Any = True,
+    key: PRNGKeyArray = jr.PRNGKey(0),
+) -> Tuple[PbnLatentDynamicsEnsemble, Dict[str, Array]]:
+    """Online $B=1, T=1$ bootstrapped heteroscedastic NLL update on `(z_prev, u) -> (z_curr, intero)`."""
+    zp = jax.lax.stop_gradient(jnp.reshape(jnp.asarray(z_prev, dtype=jnp.float32), (ens.z_dim,)))
+    zc = jax.lax.stop_gradient(jnp.reshape(jnp.asarray(z_curr, dtype=jnp.float32), (ens.z_dim,)))
+    if ens.action_dim > 0:
+        u_in = (
+            jnp.zeros((ens.action_dim,), dtype=jnp.float32)
+            if control is None
+            else jax.lax.stop_gradient(jnp.reshape(jnp.asarray(control, dtype=jnp.float32), (ens.action_dim,)))
+        )
+    else:
+        u_in = None
+
+    has_int = ens.intero_dim > 0 and intero_target is not None
+    i_tgt = (
+        jax.lax.stop_gradient(jnp.reshape(jnp.asarray(intero_target, dtype=jnp.float32), (ens.intero_dim,)))
+        if has_int
+        else None
+    )
+
+    e_cnt = int(ens.config.n_members)
+    mask_raw = jr.bernoulli(key, float(ens.config.bootstrap_prob), shape=(e_cnt,)).astype(jnp.float32)
+    # Guarantee at least one member updates even on rare all-zero draws
+    boot_w = jnp.where(jnp.sum(mask_raw) > 0.5, mask_raw, jnp.ones((e_cnt,), dtype=jnp.float32))
+
+    def loss_fn(members):
+        z_pred, lv_pred, int_pred = jax.vmap(lambda m: m(zp, u_in))(members)
+        var_pred = jnp.exp(lv_pred)
+        sq_err = (z_pred - zc[None, :]) ** 2
+        nll_per_e = 0.5 * jnp.mean(sq_err / var_pred + lv_pred, axis=-1)  # (E,)
+        if has_int:
+            int_mse_e = jnp.mean((int_pred - i_tgt[None, :]) ** 2, axis=-1)
+            tot_e = nll_per_e + float(ens.config.intero_loss_weight) * int_mse_e
+        else:
+            int_mse_e = jnp.zeros((e_cnt,), dtype=jnp.float32)
+            tot_e = nll_per_e
+        loss = jnp.sum(boot_w * tot_e) / jnp.maximum(jnp.sum(boot_w), 1.0)
+        mean_pred = jnp.mean(z_pred, axis=0)
+        ep_var = jnp.mean(jnp.var(z_pred, axis=0))
+        al_var = jnp.mean(var_pred)
+        return loss, (
+            jnp.mean((mean_pred - zc) ** 2),
+            jnp.mean(int_mse_e),
+            ep_var,
+            al_var,
+        )
+
+    (loss_val, (lat_mse, int_mse, ep_var, al_var)), grads = eqx.filter_value_and_grad(
+        loss_fn, has_aux=True
+    )(ens.members)
+
+    optim = _make_ensemble_optim(ens.config)
+    params = eqx.filter(ens.members, eqx.is_array)
+    updates, opt_cand = optim.update(grads, ens.opt_state, params)
+    members_cand = eqx.apply_updates(ens.members, updates)
+
+    gate = jnp.asarray(should_update, dtype=jnp.bool_)
+    members_next = jax.tree_util.tree_map(
+        lambda a, b: jnp.where(gate, a, b) if eqx.is_array(a) else a,
+        members_cand,
+        ens.members,
+    )
+    opt_next = jax.tree_util.tree_map(
+        lambda a, b: jnp.where(gate, a, b) if eqx.is_array(a) else a,
+        opt_cand,
+        ens.opt_state,
+    )
+    ens_next = PbnLatentDynamicsEnsemble(
+        members=members_next,
+        opt_state=opt_next,
+        steps=ens.steps + gate.astype(jnp.int32),
+        z_dim=ens.z_dim,
+        action_dim=ens.action_dim,
+        intero_dim=ens.intero_dim,
+        config=ens.config,
+    )
+    info = {
+        "ens_loss": jnp.where(gate, loss_val, jnp.asarray(0.0, dtype=jnp.float32)),
+        "ens_lat_mse": jnp.where(gate, lat_mse, jnp.asarray(0.0, dtype=jnp.float32)),
+        "ens_intero_mse": jnp.where(gate, int_mse, jnp.asarray(0.0, dtype=jnp.float32)),
+        "ens_epistemic_var": ep_var,
+        "ens_aleatoric_var": al_var,
+    }
+    return ens_next, info
+
+
+# --------------------------------------------------------------------------- #
+# 3. Fast Latent-Space Imagination Rollout & Full-Spectrum EFE
+# --------------------------------------------------------------------------- #
+
+class PbnLatentRollout(NamedTuple):
+    """Multi-member latent-space open-loop imagination rollout (zero pixel blur)."""
+
+    latent_particles: Array           # (E, H, z_dim)
+    latent_mean: Array                # (H, z_dim)
+    latent_epistemic_var: Array       # (H, z_dim) ensemble disagreement
+    latent_aleatoric_var: Array       # (H, z_dim) mean predicted aleatoric variance
+    intero_particles: Optional[Array] = None  # (E, H, intero_dim)
+    intero_mean: Optional[Array] = None       # (H, intero_dim)
+    intero_epistemic_var: Optional[Array] = None  # (H, intero_dim)
+
+
+def rollout_pbn_latent_imagination(
+    ens: PbnLatentDynamicsEnsemble,
+    z_init: Array,
+    *,
+    horizon: int,
+    control_seq: Optional[Array] = None,
+    hier_state: Optional[PbnMemoryHierarchyState] = None,
+    hier_config: Optional[PbnMemoryHierarchyConfig] = None,
+    model_for_key=None,
+) -> PbnLatentRollout:
+    """Fast $E$-particle open-loop imagination rollout strictly inside PBN's latent space.
+
+    Optionally fuses trusted Tier-2 / Tier-2.5 / Tier-3 memory recalls in latent
+    space when `hier_state` + `hier_config` + `model_for_key` are supplied.
+    """
+    h_int = int(horizon)
+    if h_int < 1:
+        raise ValueError(f"horizon must be >= 1, got {horizon}")
+    z0 = jnp.reshape(jnp.asarray(z_init, dtype=jnp.float32), (ens.z_dim,))
+    e_cnt = int(ens.config.n_members)
+    z_e0 = jnp.broadcast_to(z0[None, :], (e_cnt, ens.z_dim))
+
+    if control_seq is None:
+        ctrl_arr = (
+            jnp.zeros((h_int, ens.action_dim), dtype=jnp.float32)
+            if ens.action_dim > 0
+            else jnp.zeros((h_int, 0), dtype=jnp.float32)
+        )
+    else:
+        ctrl_arr = jnp.asarray(control_seq, dtype=jnp.float32)
+
+    use_hier = (
+        (hier_state is not None)
+        and (hier_config is not None)
+        and (model_for_key is not None)
+        and (hier_state.prev_z.shape[0] == ens.z_dim)
+    )
+    if use_hier:
+        t3_warmup = hier_state.tier3_hit_count < jnp.asarray(2, dtype=jnp.int32)
+        t3_base_ok = t3_warmup | (hier_state.tier3_hit_err_ewma <= hier_state.tier1_on_t3_err_ewma * 1.05)
+        t2_ok = jnp.asarray(hier_config.enable_titans_hope) & (
+            hier_state.tier2_lat_err_ewma <= hier_state.tier1_lat_err_ewma * 1.05
+        )
+        use_pk = bool(hier_config.enable_product_key and hier_state.product_key is not None)
+        t25_ok = (
+            (hier_state.product_key.steps >= jnp.asarray(2, dtype=jnp.int32))
+            & (hier_state.tier25_lat_err_ewma <= hier_state.tier1_lat_err_ewma * 1.05)
+            if use_pk
+            else jnp.asarray(False)
+        )
+        h_vec0 = hier_state.prev_h
+    else:
+        t3_base_ok = jnp.asarray(False)
+        t2_ok = jnp.asarray(False)
+        use_pk = False
+        t25_ok = jnp.asarray(False)
+        h_vec0 = None
+
+    def scan_body(z_e_prev, u_step):
+        u_in = u_step if ens.action_dim > 0 else None
+        z_next_e, lv_e, int_e = jax.vmap(lambda mem, ze: mem(ze, u_in))(ens.members, z_e_prev)
+        alea_e = jnp.exp(lv_e)
+
+        if use_hier:
+            z_mean_prev = jnp.mean(z_e_prev, axis=0)
+            mkey = build_pbn_memory_key(z_mean_prev, u_in, model_for_key, hier_config, h_vec=h_vec0)
+            t3 = query_whitened_sequence_memory(hier_state.wmcahn, mkey, hier_config.wmcahn_config)
+            t2 = query_titans_hope_memory(hier_state.titans, mkey, hier_config.titans_config)
+            pk = (
+                query_product_key_memory(hier_state.product_key, mkey, hier_config.product_key_config)
+                if use_pk
+                else None
+            )
+            u_t3 = jnp.asarray(hier_config.enable_wmcahn) & t3.hit & (
+                t3_base_ok if hier_config.adaptive_tier3_trust else jnp.asarray(True)
+            )
+            u_t25 = (~u_t3) & t25_ok
+            u_t2 = (~u_t3) & (~u_t25) & t2_ok & t2.ready
+            z_rec = jnp.where(u_t3, t3.value, jnp.where(u_t25, pk.value if pk is not None else t2.value, t2.value))
+            b_val = jnp.where(u_t3, 0.35, jnp.where(u_t25 | u_t2, 0.20, 0.0))
+            z_next_e = (1.0 - b_val) * z_next_e + b_val * z_rec[None, :]
+
+        return z_next_e, (z_next_e, alea_e, int_e)
+
+    _, (z_traj, alea_traj, int_traj) = jax.lax.scan(scan_body, z_e0, ctrl_arr)
+    # Transpose (H, E, D) -> (E, H, D)
+    z_p = jnp.swapaxes(z_traj, 0, 1)
+    alea_p = jnp.swapaxes(alea_traj, 0, 1)
+    int_p = jnp.swapaxes(int_traj, 0, 1)
+
+    z_mean = jnp.mean(z_p, axis=0)
+    z_ep_var = jnp.var(z_p, axis=0)
+    z_al_mean = jnp.mean(alea_p, axis=0)
+
+    has_int = ens.intero_dim > 0
+    return PbnLatentRollout(
+        latent_particles=z_p,
+        latent_mean=z_mean,
+        latent_epistemic_var=z_ep_var,
+        latent_aleatoric_var=z_al_mean,
+        intero_particles=int_p if has_int else None,
+        intero_mean=jnp.mean(int_p, axis=0) if has_int else None,
+        intero_epistemic_var=jnp.var(int_p, axis=0) if has_int else None,
+    )
+
+
+@dataclass(frozen=True)
+class PbnLatentEFEWeights:
+    """Weights for full-spectrum latent Active Inference EFE."""
+
+    risk: float = 1.0
+    ambiguity: float = 0.25
+    epistemic_ig: float = 1.0
+    param_ig: float = 1.0
+    mh_shortcut_weight: float = 0.5
+    discount: float = 0.95
+    aleatoric_eps: float = 1e-4
+
+
+class PbnLatentEFEBreakdown(NamedTuple):
+    """Interpretable latent-space Active Inference EFE decomposition."""
+
+    total_efe: Array
+    risk: Array
+    ambiguity: Array
+    epistemic_ig: Array
+    param_ig: Array
+    mh_cost: Array
+    terminal_cost: Array
+
+
+def compute_pbn_latent_efe(
+    rollout: PbnLatentRollout,
+    *,
+    latent_preference: Optional[Array] = None,
+    latent_pref_precision: float = 1.0,
+    intero_preference: Optional[Array] = None,
+    intero_pref_precision: float = 1.0,
+    bayesian_reward_head: Optional[Tuple[BayesianLinearHeadState, BayesianHeadConfig]] = None,
+    risk_fn: Optional[Callable[[PbnLatentRollout], Array]] = None,
+    terminal_value_fn: Optional[Callable[[PbnLatentRollout], Array]] = None,
+    multihorizon_state: Optional[PbnMultiHorizonState] = None,
+    mh_risk_fn: Optional[Callable[[Dict[int, Any]], Array]] = None,
+    mh_action_summary: Optional[Array] = None,
+    weights: PbnLatentEFEWeights = PbnLatentEFEWeights(),
+) -> PbnLatentEFEBreakdown:
+    r"""Compute disentangled latent-space Expected Free Energy $G(\pi)$:
+
+    $$G(\pi) = \sum_{h=0}^{H-1} \gamma^h \Big[
+        w_{\text{risk}}\operatorname{Risk}_h
+        + w_{\text{amb}}\operatorname{Ambiguity}_h
+        - w_{\text{ep}}\operatorname{IG}_{\text{ep}, h}
+        - w_{\text{param}}\operatorname{IG}_{\text{param}, h}
+      \Big] + w_{\text{mh}} G_{\text{mh}}(z_H) + G_{\text{term}}(z_H).$$
+
+    Crucially, $\operatorname{IG}_{\text{ep}, h} = \frac{1}{2}\operatorname{mean}\!\big[
+    \log(1 + \operatorname{Var}_e[\hat{z}_h^{(e)}] / (\hat{\sigma}_{\text{alea}, h}^2 + \epsilon))\big]$
+    measures **true reducible epistemic uncertainty** (ensemble disagreement
+    normalised by learned aleatoric variance), naturally preferring novel
+    informative regions while avoiding stochastic "noisy TV" traps!
+    """
+    h_int = int(rollout.latent_mean.shape[0])
+    dtype = rollout.latent_mean.dtype
+    gammas = jnp.asarray([float(weights.discount) ** h for h in range(h_int)], dtype=dtype)
+
+    risk_steps = jnp.zeros((h_int,), dtype=dtype)
+    if latent_preference is not None:
+        lpref = jnp.asarray(latent_preference, dtype=dtype)
+        lsq = (rollout.latent_mean - lpref[None, :]) ** 2 + rollout.latent_epistemic_var
+        risk_steps = risk_steps + 0.5 * float(latent_pref_precision) * jnp.mean(lsq, axis=-1)
+    if intero_preference is not None and rollout.intero_mean is not None:
+        ipref = jnp.asarray(intero_preference, dtype=dtype)
+        isq = (rollout.intero_mean - ipref[None, :]) ** 2 + rollout.intero_epistemic_var
+        risk_steps = risk_steps + 0.5 * float(intero_pref_precision) * jnp.mean(isq, axis=-1)
+    if risk_fn is not None:
+        risk_steps = risk_steps + jnp.asarray(risk_fn(rollout), dtype=dtype)
+
+    alea_safe = jnp.maximum(rollout.latent_aleatoric_var, jnp.asarray(weights.aleatoric_eps, dtype=dtype))
+    amb_steps = 0.5 * jnp.mean(jnp.log(_TWO_PI_E * alea_safe), axis=-1)
+    ep_ig_steps = 0.5 * jnp.mean(jnp.log1p(rollout.latent_epistemic_var / alea_safe), axis=-1)
+
+    param_ig_steps = jnp.zeros((h_int,), dtype=dtype)
+    if bayesian_reward_head is not None:
+        b_state, b_cfg = bayesian_reward_head
+        preds = jax.vmap(lambda z: predict_bayesian_linear_head(b_state, z, b_cfg))(rollout.latent_mean)
+        risk_steps = risk_steps - jnp.mean(preds.mean, axis=-1)
+        param_ig_steps = param_ig_steps + preds.param_ig
+
+    # Optional Direct Multi-Horizon Shortcut Fusion at terminal imagined latent z_H
+    mh_cost = jnp.asarray(0.0, dtype=dtype)
+    mh_param_ig = jnp.asarray(0.0, dtype=dtype)
+    if multihorizon_state is not None:
+        z_end = rollout.latent_mean[-1]
+        act_map = (
+            {h: mh_action_summary for h in multihorizon_state.horizons}
+            if mh_action_summary is not None
+            else None
+        )
+        fc_dict = predict_pbn_multihorizon(multihorizon_state, z_end, action_summaries=act_map)
+        mh_param_ig = jnp.mean(jnp.stack([fc_dict[h].param_ig for h in multihorizon_state.horizons]))
+        if mh_risk_fn is not None:
+            mh_cost = jnp.asarray(mh_risk_fn(fc_dict), dtype=dtype)
+
+    risk_tot = jnp.sum(gammas * risk_steps)
+    amb_tot = jnp.sum(gammas * amb_steps)
+    ep_ig_tot = jnp.sum(gammas * ep_ig_steps)
+    param_ig_tot = jnp.sum(gammas * param_ig_steps) + (float(weights.discount) ** h_int) * mh_param_ig
+    mh_term = (float(weights.discount) ** h_int) * float(weights.mh_shortcut_weight) * mh_cost
+    term_cost = (
+        jnp.asarray(0.0, dtype=dtype)
+        if terminal_value_fn is None
+        else (float(weights.discount) ** h_int) * jnp.asarray(terminal_value_fn(rollout), dtype=dtype)
+    )
+
+    total = (
+        float(weights.risk) * risk_tot
+        + float(weights.ambiguity) * amb_tot
+        - float(weights.epistemic_ig) * ep_ig_tot
+        - float(weights.param_ig) * param_ig_tot
+        + mh_term
+        + term_cost
+    )
+    return PbnLatentEFEBreakdown(
+        total_efe=total,
+        risk=risk_tot,
+        ambiguity=amb_tot,
+        epistemic_ig=ep_ig_tot,
+        param_ig=param_ig_tot,
+        mh_cost=mh_term,
+        terminal_cost=term_cost,
+    )
+
+
+class PbnLatentDiscretePlanResult(NamedTuple):
+    """Output of `plan_pbn_latent_discrete_efe`."""
+
+    action: Array
+    action_probs: Array
+    best_sequence: Array
+    best_efe: PbnLatentEFEBreakdown
+    cem_state: Optional[DiscreteCEMState] = None
+    action_efe: Optional[Array] = None
+
+
+def plan_pbn_latent_discrete_efe(
+    ens: PbnLatentDynamicsEnsemble,
+    z_init: Array,
+    *,
+    num_actions: int,
+    horizon: int = 5,
+    action_repeat: int = 1,
+    extra_control: Optional[Array] = None,
+    beta: float = 4.0,
+    max_exact_policies: int = 64,
+    n_cem_samples: int = 48,
+    n_cem_elites: int = 10,
+    n_cem_iters: int = 2,
+    cem_state: Optional[DiscreteCEMState] = None,
+    deterministic: bool = True,
+    habit_logits: Optional[Array] = None,
+    latent_preference: Optional[Array] = None,
+    latent_pref_precision: float = 1.0,
+    intero_preference: Optional[Array] = None,
+    intero_pref_precision: float = 1.0,
+    bayesian_reward_head: Optional[Tuple[BayesianLinearHeadState, BayesianHeadConfig]] = None,
+    risk_fn: Optional[Callable[[PbnLatentRollout], Array]] = None,
+    terminal_value_fn: Optional[Callable[[PbnLatentRollout], Array]] = None,
+    multihorizon_state: Optional[PbnMultiHorizonState] = None,
+    mh_risk_fn: Optional[Callable[[Dict[int, Any]], Array]] = None,
+    weights: PbnLatentEFEWeights = PbnLatentEFEWeights(),
+    hier_state: Optional[PbnMemoryHierarchyState] = None,
+    hier_config: Optional[PbnMemoryHierarchyConfig] = None,
+    model_for_key=None,
+    key: PRNGKeyArray = jr.PRNGKey(0),
+) -> PbnLatentDiscretePlanResult:
+    """Fast latent-space discrete Active Inference EFE planner (exact or warm-CEM)."""
+    n_act = int(num_actions)
+    h_int = int(horizon)
+    ar = max(1, int(action_repeat))
+
+    def eval_sequences(action_seqs: Array) -> PbnLatentEFEBreakdown:
+        ctrl_seqs = sequences_to_control(
+            action_seqs, n_act, action_repeat=ar, extra_control=extra_control
+        )
+
+        def eval_one(c_seq):
+            ro = rollout_pbn_latent_imagination(
+                ens,
+                z_init,
+                horizon=h_int * ar,
+                control_seq=c_seq,
+                hier_state=hier_state,
+                hier_config=hier_config,
+                model_for_key=model_for_key,
+            )
+            u_sum = jnp.mean(c_seq, axis=0) if multihorizon_state is not None else None
+            return compute_pbn_latent_efe(
+                ro,
+                latent_preference=latent_preference,
+                latent_pref_precision=latent_pref_precision,
+                intero_preference=intero_preference,
+                intero_pref_precision=intero_pref_precision,
+                bayesian_reward_head=bayesian_reward_head,
+                risk_fn=risk_fn,
+                terminal_value_fn=terminal_value_fn,
+                multihorizon_state=multihorizon_state,
+                mh_risk_fn=mh_risk_fn,
+                mh_action_summary=u_sum,
+                weights=weights,
+            )
+
+        return jax.vmap(eval_one)(ctrl_seqs)
+
+    use_exact = (n_act ** h_int) <= int(max_exact_policies)
+    k_plan, k_act = jr.split(key)
+
+    if use_exact:
+        seqs = enumerate_discrete_sequences(n_act, h_int)
+        efes = eval_sequences(seqs)
+        next_cem = cem_state
+    else:
+        st_cem = (
+            shift_discrete_cem_state(cem_state)
+            if cem_state is not None
+            else init_discrete_cem_state(n_act, h_int)
+        )
+        probs = st_cem.proposal_probs
+        iter_keys = jr.split(k_plan, max(1, int(n_cem_iters)))
+        seqs = jnp.zeros((int(n_cem_samples), h_int), dtype=jnp.int32)
+        efes = None
+        for i in range(max(1, int(n_cem_iters))):
+            logits = jnp.log(jnp.maximum(probs, 1e-6))
+            step_keys = jr.split(iter_keys[i], h_int)
+            sampled = jax.vmap(
+                lambda k_h, l_h: jr.categorical(k_h, l_h, shape=(int(n_cem_samples),))
+            )(step_keys, logits).T
+            seqs = jnp.where(st_cem.initialized, sampled.at[0].set(st_cem.prev_best_seq), sampled)
+            efes = eval_sequences(seqs)
+            elite_idx = jnp.argsort(efes.total_efe)[: min(int(n_cem_elites), int(n_cem_samples))]
+            elites = seqs[elite_idx]
+            elite_oh = jax.nn.one_hot(elites, n_act, dtype=jnp.float32)
+            probs = 0.5 * probs + 0.5 * jnp.mean(elite_oh, axis=0)
+            probs = jnp.clip(probs, 0.02, 1.0)
+            probs = probs / jnp.sum(probs, axis=-1, keepdims=True)
+        best_i = jnp.argmin(efes.total_efe)
+        next_cem = DiscreteCEMState(
+            proposal_probs=probs,
+            prev_best_seq=seqs[best_i],
+            initialized=jnp.asarray(True),
+        )
+
+    log_q_pi = -float(beta) * efes.total_efe
+    if habit_logits is not None:
+        hl = jnp.asarray(habit_logits, dtype=log_q_pi.dtype)
+        log_q_pi = log_q_pi + hl[seqs[:, 0]]
+    q_pi = jax.nn.softmax(log_q_pi)
+    first_oh = jax.nn.one_hot(seqs[:, 0], n_act, dtype=q_pi.dtype)
+    q_a0 = jnp.matmul(q_pi, first_oh, precision=_HI)
+    q_a0 = q_a0 / jnp.maximum(jnp.sum(q_a0), 1e-8)
+
+    mean_efe = jnp.mean(efes.total_efe)
+    act_counts = jnp.sum(first_oh, axis=0)
+    act_sums = jnp.matmul(efes.total_efe, first_oh, precision=_HI)
+    action_efe = jnp.where(act_counts > 0.0, act_sums / jnp.maximum(act_counts, 1.0), mean_efe)
+
+    best_idx = jnp.argmin(efes.total_efe)
+    chosen = (
+        jnp.argmax(q_a0).astype(jnp.int32)
+        if deterministic
+        else jr.categorical(k_act, jnp.log(jnp.maximum(q_a0, 1e-8))).astype(jnp.int32)
+    )
+    return PbnLatentDiscretePlanResult(
+        action=chosen,
+        action_probs=q_a0,
+        best_sequence=seqs[best_idx],
+        best_efe=jax.tree_util.tree_map(lambda a: a[best_idx], efes),
+        cem_state=next_cem,
+        action_efe=action_efe,
+    )
+
+
+class PbnLatentContinuousPlanResult(NamedTuple):
+    """Output of `plan_pbn_latent_continuous_efe`."""
+
+    action: Array
+    plan_mean: Array
+    plan_std: Array
+    best_sequence: Array
+    best_efe: PbnLatentEFEBreakdown
+
+
+def plan_pbn_latent_continuous_efe(
+    ens: PbnLatentDynamicsEnsemble,
+    z_init: Array,
+    *,
+    horizon: int = 6,
+    action_low: Any = -1.0,
+    action_high: Any = 1.0,
+    n_samples: int = 64,
+    n_elites: int = 12,
+    n_iters: int = 3,
+    init_mean: Optional[Array] = None,
+    init_std: Any = 0.5,
+    beta_elite: float = 4.0,
+    latent_preference: Optional[Array] = None,
+    latent_pref_precision: float = 1.0,
+    intero_preference: Optional[Array] = None,
+    intero_pref_precision: float = 1.0,
+    bayesian_reward_head: Optional[Tuple[BayesianLinearHeadState, BayesianHeadConfig]] = None,
+    risk_fn: Optional[Callable[[PbnLatentRollout], Array]] = None,
+    terminal_value_fn: Optional[Callable[[PbnLatentRollout], Array]] = None,
+    multihorizon_state: Optional[PbnMultiHorizonState] = None,
+    mh_risk_fn: Optional[Callable[[Dict[int, Any]], Array]] = None,
+    weights: PbnLatentEFEWeights = PbnLatentEFEWeights(),
+    hier_state: Optional[PbnMemoryHierarchyState] = None,
+    hier_config: Optional[PbnMemoryHierarchyConfig] = None,
+    model_for_key=None,
+    key: PRNGKeyArray = jr.PRNGKey(0),
+) -> PbnLatentContinuousPlanResult:
+    """Fast latent-space continuous CEM / MPPI-weighted Active Inference EFE planner."""
+    act_dim = int(ens.action_dim)
+    if act_dim <= 0:
+        raise ValueError("plan_pbn_latent_continuous_efe requires ens.action_dim > 0")
+    h_int = int(horizon)
+    low = jnp.asarray(action_low, dtype=jnp.float32)
+    high = jnp.asarray(action_high, dtype=jnp.float32)
+    mean = (
+        jnp.zeros((h_int, act_dim), dtype=jnp.float32)
+        if init_mean is None
+        else jnp.broadcast_to(jnp.asarray(init_mean, dtype=jnp.float32), (h_int, act_dim))
+    )
+    std = jnp.broadcast_to(jnp.asarray(init_std, dtype=jnp.float32), (h_int, act_dim))
+
+    def eval_batch(c_seqs: Array) -> PbnLatentEFEBreakdown:
+        def eval_one(c_seq):
+            ro = rollout_pbn_latent_imagination(
+                ens,
+                z_init,
+                horizon=h_int,
+                control_seq=c_seq,
+                hier_state=hier_state,
+                hier_config=hier_config,
+                model_for_key=model_for_key,
+            )
+            u_sum = jnp.mean(c_seq, axis=0) if multihorizon_state is not None else None
+            return compute_pbn_latent_efe(
+                ro,
+                latent_preference=latent_preference,
+                latent_pref_precision=latent_pref_precision,
+                intero_preference=intero_preference,
+                intero_pref_precision=intero_pref_precision,
+                bayesian_reward_head=bayesian_reward_head,
+                risk_fn=risk_fn,
+                terminal_value_fn=terminal_value_fn,
+                multihorizon_state=multihorizon_state,
+                mh_risk_fn=mh_risk_fn,
+                mh_action_summary=u_sum,
+                weights=weights,
+            )
+
+        return jax.vmap(eval_one)(c_seqs)
+
+    iter_keys = jr.split(key, max(1, int(n_iters)))
+    best_seq = mean
+    best_efe = None
+    n_el = min(int(n_elites), int(n_samples))
+    for i in range(max(1, int(n_iters))):
+        eps = jr.normal(iter_keys[i], (int(n_samples), h_int, act_dim), dtype=jnp.float32)
+        cand = jnp.clip(mean[None, :, :] + std[None, :, :] * eps, low, high)
+        cand = cand.at[0].set(jnp.clip(mean, low, high))
+        efes = eval_batch(cand)
+        elite_idx = jnp.argsort(efes.total_efe)[:n_el]
+        elites = cand[elite_idx]
+        elite_g = efes.total_efe[elite_idx]
+        # Importance-weighted MPPI-style CEM update (focuses sharper on lowest-EFE elites)
+        w_el = jax.nn.softmax(-float(beta_elite) * (elite_g - jnp.min(elite_g)))
+        w_mean = jnp.sum(w_el[:, None, None] * elites, axis=0)
+        w_var = jnp.sum(w_el[:, None, None] * ((elites - w_mean[None, :, :]) ** 2), axis=0)
+        mean = 0.25 * mean + 0.75 * w_mean
+        std = jnp.maximum(0.25 * std + 0.75 * jnp.sqrt(w_var + 1e-6), 0.04)
+        best_i = elite_idx[0]
+        best_seq = cand[best_i]
+        best_efe = jax.tree_util.tree_map(lambda a: a[best_i], efes)
+
+    return PbnLatentContinuousPlanResult(
+        action=best_seq[0],
+        plan_mean=mean,
+        plan_std=std,
+        best_sequence=best_seq,
+        best_efe=best_efe,
+    )
+
+
+# --------------------------------------------------------------------------- #
+# 4. Amortised Active Inference: System-2 EFE -> System-1 Habit Distillation
+# --------------------------------------------------------------------------- #
+
+def distill_efe_to_discrete_habit(
+    pol_state: BayesianHabitualPolicyState,
+    pol_optim: optax.GradientTransformation,
+    phi: Array,
+    target_action_probs: Array,
+    *,
+    config: BayesianHabitualPolicyConfig = BayesianHabitualPolicyConfig(),
+    distill_weight: float = 1.0,
+) -> Tuple[BayesianHabitualPolicyState, Array]:
+    r"""Amortise System-2 discrete EFE posterior $q_{\text{EFE}}(a_0)$ into System-1
+    `BayesianHabitualPolicyState` via forward KL + EMA trust region:
+
+    $$\mathcal{L}(\theta) = w_{\text{dist}} \operatorname{KL}\!\big(q_{\text{EFE}} \,\|\, \pi_\theta(\cdot \mid \phi)\big)
+      + \lambda_{\text{KL}} \operatorname{KL}\!\big(\pi_{\text{ema}}(\cdot \mid \phi) \,\|\, \pi_\theta(\cdot \mid \phi)\big).$$
+    """
+    phi_sg = jax.lax.stop_gradient(jnp.asarray(phi, dtype=jnp.float32))
+    q_tgt = jax.lax.stop_gradient(jnp.asarray(target_action_probs, dtype=jnp.float32))
+    q_tgt = jnp.maximum(q_tgt, 1e-8)
+    q_tgt = q_tgt / jnp.sum(q_tgt)
+    ema_probs = jax.lax.stop_gradient(jax.nn.softmax(pol_state.policy_ema.logits_from_features(phi_sg)))
+
+    def loss_fn(pol):
+        log_p = jax.nn.log_softmax(pol.logits_from_features(phi_sg))
+        kl_efe = jnp.sum(q_tgt * (jnp.log(q_tgt) - log_p))
+        kl_ema = jnp.sum(ema_probs * (jnp.log(jnp.maximum(ema_probs, 1e-8)) - log_p))
+        return float(distill_weight) * kl_efe + float(config.kl_ema_coef) * kl_ema, kl_efe
+
+    (_, kl_val), grads = eqx.filter_value_and_grad(loss_fn, has_aux=True)(pol_state.policy)
+    params = eqx.filter(pol_state.policy, eqx.is_array)
+    updates, opt_next = pol_optim.update(grads, pol_state.opt_state, params)
+    pol_next = eqx.apply_updates(pol_state.policy, updates)
+
+    d = float(config.ema_decay)
+    ema_next = jax.tree_util.tree_map(
+        lambda e, p: (d * e + (1.0 - d) * p) if eqx.is_inexact_array(e) else e,
+        pol_state.policy_ema,
+        pol_next,
+    )
+    next_state = eqx.tree_at(
+        lambda s: (s.policy, s.policy_ema, s.opt_state),
+        pol_state,
+        (pol_next, ema_next, opt_next),
+    )
+    return next_state, kl_val
+
+
+def distill_efe_to_continuous_habit(
+    cpol_state: BayesianContinuousHabitualPolicyState,
+    cpol_optim: optax.GradientTransformation,
+    phi: Array,
+    target_action: Array,
+    *,
+    config: BayesianContinuousHabitualPolicyConfig = BayesianContinuousHabitualPolicyConfig(),
+    distill_weight: float = 0.5,
+) -> Tuple[BayesianContinuousHabitualPolicyState, Array]:
+    r"""Amortise System-2 continuous CEM/EFE action into System-1
+    `BayesianContinuousHabitualPolicyState` in pre-squash Gaussian space with
+    EMA trust-region anchoring."""
+    phi_sg = jax.lax.stop_gradient(jnp.asarray(phi, dtype=jnp.float32))
+    lo = jnp.asarray(cpol_state.policy.action_low, dtype=jnp.float32)
+    hi = jnp.asarray(cpol_state.policy.action_high, dtype=jnp.float32)
+    center = 0.5 * (hi + lo)
+    half = jnp.maximum(0.5 * (hi - lo), 1e-5)
+    norm_a = jnp.clip((jnp.asarray(target_action, dtype=jnp.float32) - center) / half, -0.96, 0.96)
+    target_raw_u = jax.lax.stop_gradient(jnp.arctanh(norm_a))
+
+    ema_mu, ema_std = cpol_state.policy_ema.mean_and_std(phi_sg)
+    ema_mu = jax.lax.stop_gradient(ema_mu)
+    ema_std = jax.lax.stop_gradient(ema_std)
+
+    def loss_fn(pol):
+        mu, std = pol.mean_and_std(phi_sg)
+        mse_raw = 0.5 * jnp.mean(((mu - target_raw_u) / jnp.maximum(std, 0.1)) ** 2)
+        kl_ema = jnp.mean(
+            jnp.log(std / ema_std)
+            + (ema_std ** 2 + (ema_mu - mu) ** 2) / (2.0 * (std ** 2) + 1e-6)
+            - 0.5
+        )
+        return float(distill_weight) * mse_raw + float(config.kl_ema_coef) * kl_ema, mse_raw
+
+    (_, dist_loss), grads = eqx.filter_value_and_grad(loss_fn, has_aux=True)(cpol_state.policy)
+    params = eqx.filter(cpol_state.policy, eqx.is_array)
+    updates, opt_next = cpol_optim.update(grads, cpol_state.opt_state, params)
+    pol_next = eqx.apply_updates(cpol_state.policy, updates)
+
+    d = float(config.ema_decay)
+    ema_next = jax.tree_util.tree_map(
+        lambda e, p: (d * e + (1.0 - d) * p) if eqx.is_inexact_array(e) else e,
+        cpol_state.policy_ema,
+        pol_next,
+    )
+    next_state = eqx.tree_at(
+        lambda s: (s.policy, s.policy_ema, s.opt_state),
+        cpol_state,
+        (pol_next, ema_next, opt_next),
+    )
+    return next_state, dist_loss

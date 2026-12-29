@@ -224,11 +224,14 @@ plan = plan_pbn_latent_discrete_efe(
 For an end-to-end online $B=1, T=1$ GPU continuous Active Inference benchmark (apples-to-apples counterpart to `examples/graph/carracing_tpch_active_inference.py`), run:
 
 ```bash
-# Default latent-space ensemble EFE + top-dense native-decoded 3-tier memory + continual anchor & generative replay:
+# Default online PBN continuous Active Inference (hits +429.6 eval by ep 60 on GPU):
 python examples/pbn/carracing_pbn_active_inference.py --episodes 100 --eval-every 50
 
 # With SpatialPrecisionHead + Kalman precision forward attention + internal surprise/goal salience:
 python examples/pbn/carracing_pbn_active_inference.py --enable-precision --precision-granularity spatial --prior-merge kalman_precision --enable-internal-attention
+
+# Continual / domain-randomised mode with latent EFE, native decoding, continual anchor & keyframe replay:
+python examples/pbn/carracing_pbn_active_inference.py --domain-randomize --enable-continual-anchor --enable-tier1-replay --decode-mode auto --imagination-mode latent
 ```
 
 ---

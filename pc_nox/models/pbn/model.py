@@ -510,6 +510,8 @@ class PredictiveBrainNetwork(eqx.Module, ModelBase):
         self,
         level_latents: Sequence[Optional[Array]],
         *,
+        base_skips: Optional[Sequence[Optional[Array]]] = None,
+        top_td: Optional[Array] = None,
         inference: bool = True,
         key: Optional[PRNGKeyArray] = None,
         batch_axis_name: Optional[str] = None,
@@ -517,11 +519,14 @@ class PredictiveBrainNetwork(eqx.Module, ModelBase):
         """Decode compact upper-level latent representation(s) top-down into sensory space.
 
         Cascades from the highest non-None level in `level_latents` down to sensory
-        level 0 using each level's learned `decoder` (and `posterior_merge` when an
-        intermediate level also supplies a latent). Enables Tier-2 (`Titans/HOPE`),
-        Tier-2.5 (`Product-Key`), Tier-3 (`W-MCAHN`), and generative replay to decode
-        high-resolution sensory predictions natively without raw pixel caches or
-        low-dimensional RLS ceilings!
+        level 0 using each level's learned `decoder` and `posterior_merge`.
+
+        When `base_skips` (e.g. `out_prev.memory_outputs`) is supplied, lower levels
+        whose `level_latents[i]` is `None` retain their live U-Net skip features
+        `base_skips[i]` merged with the top-down recalled signal `td_signal`,
+        eliminating U-Net skip-absence blur on visual PBNs. Passing `top_td`
+        (e.g. `out_prev.td_inputs[-1]`) preserves exact identity parity at the top
+        level as well.
         """
         cfg = self.config
         n_levels = cfg.n_levels
@@ -538,9 +543,11 @@ class PredictiveBrainNetwork(eqx.Module, ModelBase):
             raise ValueError("decode_from_latents requires at least one non-None level latent")
 
         keys = jr.split(key, n_levels) if (key is not None and not inference) else (None,) * n_levels
-        td_signal: Optional[Array] = None
+        td_signal: Optional[Array] = top_td if (top_idx == n_levels - 1) else None
         for i in range(top_idx, -1, -1):
             lat_i = level_latents[i]
+            if lat_i is None and base_skips is not None and i < len(base_skips):
+                lat_i = base_skips[i]
             if td_signal is None:
                 post_i = lat_i
             elif lat_i is not None:

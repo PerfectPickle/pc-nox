@@ -111,6 +111,17 @@ from .calibration import (
     auto_pbn_similarity_threshold,
 )
 from .config import PbnConfig
+from .continual import (
+    PbnContinualAnchorConfig,
+    PbnContinualAnchorState,
+    PbnReplayBufferState,
+    PbnReplayConfig,
+    apply_pbn_continual_anchor,
+    init_pbn_continual_anchor,
+    init_pbn_replay_buffer,
+    pbn_replay_consolidation_step,
+    write_pbn_replay_buffer,
+)
 from .model import PredictiveBrainNetwork
 from .runners import init_online_tick_state, make_online_tick
 from .state import OnlineTickState, PbnStepOutputs
@@ -152,6 +163,8 @@ class PbnMemoryHierarchyConfig:
     )
     cache_obs_anchors: bool = True
     spatial_pool: str = "auto"  # "auto" | "flatten" | "mean"
+    memory_scope: str = "all"   # "all" | "top_dense"
+    decode_mode: str = "auto"   # "auto" | "rls" | "native_decoder"
     max_flat_latent_dim: int = 512
     # Online RLS reconstructive readout (z_t -> x_t) for Tier-2 / Tier-2.5 decoding
     readout_max_obs_dim: int = 256
@@ -182,16 +195,28 @@ class PbnMemoryHierarchyConfig:
     product_key_config: Optional[ProductKeyMemoryConfig] = None
     enable_stratified_novelty: bool = False
     stratified_novelty_config: Optional[StratifiedNoveltyConfig] = None
+    # Tier-1 PBN lifelong continual protection & closed-loop CLS generative/keyframe replay
+    enable_continual_anchor: bool = False
+    continual_anchor_config: Optional[PbnContinualAnchorConfig] = None
+    enable_tier1_replay: bool = False
+    replay_config: Optional[PbnReplayConfig] = None
+    auto_refresh_every: int = 0
 
     def __post_init__(self):
         if self.spatial_pool not in ("auto", "flatten", "mean"):
             raise ValueError(f"spatial_pool must be 'auto', 'flatten', or 'mean', got {self.spatial_pool!r}")
+        if self.memory_scope not in ("all", "top_dense"):
+            raise ValueError(f"memory_scope must be 'all' or 'top_dense', got {self.memory_scope!r}")
+        if self.decode_mode not in ("auto", "rls", "native_decoder"):
+            raise ValueError(f"decode_mode must be 'auto', 'rls', or 'native_decoder', got {self.decode_mode!r}")
         if not (0.0 < self.tier_ewma_decay <= 1.0):
             raise ValueError(f"tier_ewma_decay must be in (0, 1], got {self.tier_ewma_decay}")
         if self.memory_blend is not None and not (0.0 <= self.memory_blend <= 1.0):
             raise ValueError(f"memory_blend must be in [0, 1], got {self.memory_blend}")
         if not (0.5 <= self.readout_forgetting <= 1.0):
             raise ValueError(f"readout_forgetting must be in [0.5, 1.0], got {self.readout_forgetting}")
+        if self.auto_refresh_every < 0:
+            raise ValueError(f"auto_refresh_every must be >= 0, got {self.auto_refresh_every}")
 
 
 class PbnObsReadoutState(eqx.Module):
@@ -236,6 +261,9 @@ class PbnMemoryHierarchyState(eqx.Module):
     dp_pam: Optional[DpPamBundle] = None
     product_key: Optional[ProductKeyMemoryState] = None
     stratified_novelty: Optional[StratifiedNoveltyState] = None
+    continual_anchor: Optional[PbnContinualAnchorState] = None
+    replay_buffer: Optional[PbnReplayBufferState] = None
+    prev_top_latent: Optional[Array] = None
 
 
 class PbnSystem(NamedTuple):
@@ -270,14 +298,22 @@ def default_pbn_latent_levels(
     model: PredictiveBrainNetwork,
     *,
     max_levels: int = 3,
+    memory_scope: str = "all",
 ) -> Tuple[int, ...]:
     """Select PBN levels indexed by Tier-2/Tier-3 memory.
 
-    Uses all levels for compact hierarchies ($L \\le$ `max_levels`) and
-    `(0, L // 2, L - 1)` for deep hierarchies so memory stays compact while
-    retaining both fine sensory-adjacent latents and slow top-level context.
+    * `memory_scope="all"` (default): uses all levels for compact hierarchies
+      ($L \\le$ `max_levels`) and `(0, L // 2, L - 1)` for deep hierarchies.
+    * `memory_scope="top_dense"`: selects only the compact, invariant 1-D dense
+      upper levels (falling back to `(L - 1,)` if all levels are spatial),
+      preventing destructive spatial pooling of 3-D conv feature maps!
     """
     n = model.config.n_levels
+    if memory_scope == "top_dense":
+        dense = tuple(i for i, s in enumerate(model.config.level_specs) if len(s.out_shape) == 1)
+        if dense:
+            return dense[-max_levels:]
+        return (n - 1,)
     if n <= max_levels:
         return tuple(range(n))
     if max_levels == 2:
@@ -469,6 +505,36 @@ def init_pbn_obs_readout(
     )
 
 
+def decode_pbn_memory_latent(
+    model: PredictiveBrainNetwork,
+    readout: PbnObsReadoutState,
+    z_vec: Array,
+    latent_levels: Sequence[int],
+    config: PbnMemoryHierarchyConfig,
+) -> Tuple[Array, Array]:
+    """Decode a recalled packed latent `z_vec` into observation space.
+
+    Returns `(y_hat, can_decode)` where:
+      * When `decode_mode == "rls"` (or `"auto"` with `readout.enabled=True`):
+        uses the fast online Bayesian RLS readout (`can_decode = readout.steps >= 2`).
+      * When `decode_mode == "native_decoder"` (or `"auto"` on high-D observations
+        where `readout.enabled=False`): unpacks `z_vec` and cascades through
+        `model.decode_from_latents(...)`, enabling Tier-2/Tier-2.5/Tier-3 visual
+        decoding at arbitrary resolution with zero raw-pixel caches!
+    """
+    use_native = (config.decode_mode == "native_decoder") or (
+        config.decode_mode == "auto" and not readout.enabled
+    )
+    if use_native:
+        unpacked = unpack_pbn_context(z_vec, model, latent_levels, jnp.asarray(1.0, dtype=z_vec.dtype), config)
+        lat_tuple = tuple(None if p is None else p[0] for p in unpacked)
+        y_hat = jax.lax.stop_gradient(model.decode_from_latents(lat_tuple, inference=True))
+        return y_hat, jnp.asarray(True)
+    can_dec = jnp.asarray(readout.enabled) & (readout.steps >= jnp.asarray(2, dtype=jnp.int32))
+    y_hat = predict_pbn_obs_readout(readout, z_vec, model.config.input_shape)
+    return y_hat, can_dec
+
+
 def predict_pbn_obs_readout(
     readout: PbnObsReadoutState,
     z_vec: Array,
@@ -548,6 +614,14 @@ def resolve_pbn_hierarchy_config(
     if config.enable_stratified_novelty and strat_cfg is None:
         strat_cfg = StratifiedNoveltyConfig()
 
+    anc_cfg = config.continual_anchor_config
+    if config.enable_continual_anchor and anc_cfg is None:
+        anc_cfg = PbnContinualAnchorConfig()
+
+    rep_cfg = config.replay_config
+    if config.enable_tier1_replay and rep_cfg is None:
+        rep_cfg = PbnReplayConfig()
+
     return replace(
         config,
         titans_config=t_cfg,
@@ -558,6 +632,8 @@ def resolve_pbn_hierarchy_config(
         pam_config=pam_cfg,
         product_key_config=pk_cfg,
         stratified_novelty_config=strat_cfg,
+        continual_anchor_config=anc_cfg,
+        replay_config=rep_cfg,
     )
 
 
@@ -569,7 +645,11 @@ def init_pbn_memory_hierarchy(
     key: PRNGKeyArray = jr.PRNGKey(0),
 ) -> Tuple[PbnMemoryHierarchyState, Tuple[int, ...], PbnMemoryHierarchyConfig]:
     """Allocate a fresh 3-tier `PbnMemoryHierarchyState` with analytically calibrated defaults."""
-    levels = default_pbn_latent_levels(model) if latent_levels is None else tuple(int(i) for i in latent_levels)
+    levels = (
+        default_pbn_latent_levels(model, memory_scope=config.memory_scope)
+        if latent_levels is None
+        else tuple(int(i) for i in latent_levels)
+    )
     resolved = resolve_pbn_hierarchy_config(model, levels, config)
 
     z_dim = pbn_context_dim(model, levels, resolved)
@@ -601,6 +681,17 @@ def init_pbn_memory_hierarchy(
         pk = init_product_key_memory(key_dim, z_dim, resolved.product_key_config, key=k_pk)
 
     strat = init_stratified_novelty() if resolved.enable_stratified_novelty else None
+    anc_state = init_pbn_continual_anchor(model) if resolved.enable_continual_anchor else None
+    rep_buf = (
+        init_pbn_replay_buffer(model, resolved.replay_config)
+        if resolved.enable_tier1_replay
+        else None
+    )
+    prev_top_lat = (
+        jnp.zeros(model.config.top_shape, dtype=jnp.float32)
+        if resolved.enable_tier1_replay
+        else None
+    )
 
     tick_state = init_online_tick_state(model)
     zero_z = jnp.zeros((z_dim,), dtype=jnp.float32)
@@ -630,6 +721,9 @@ def init_pbn_memory_hierarchy(
         dp_pam=dp_pam,
         product_key=pk,
         stratified_novelty=strat,
+        continual_anchor=anc_state,
+        replay_buffer=rep_buf,
+        prev_top_latent=prev_top_lat,
     )
     return state, levels, resolved
 
@@ -806,8 +900,10 @@ def make_pbn_hierarchy_step(
             u_trans = prev_ctrl
             u_curr = ctrl_in
 
-        k_tick, k_t3, k_rep = (
-            jr.split(key, 3) if key is not None else (None, None, jr.PRNGKey(0))
+        k_tick, k_t3, k_rep, k_t1rep, k_t1buf = (
+            jr.split(key, 5)
+            if key is not None
+            else (None, None, jr.PRNGKey(0), jr.PRNGKey(1), jr.PRNGKey(2))
         )
 
         # 1. Build causal de-aliased memory key from (z_{t-1}, h_{t-1}, u_{t-1}) BEFORE Tier-1
@@ -973,23 +1069,20 @@ def make_pbn_hierarchy_step(
             y_hat_t1 = hier_state.prev_pred_x
         tier1_mse = jnp.mean((x_t - y_hat_t1) ** 2)
 
-        # 4. Decode Tier-2 (Titans/HOPE CMS) & Tier-2.5 (Product-Key) via RLS readout
-        t2_can_decode = hier_state.obs_readout.enabled & (hier_state.obs_readout.steps >= 2)
-        y_hat_t2 = jnp.where(
-            t2_can_decode,
-            predict_pbn_obs_readout(hier_state.obs_readout, t2_res.value, obs_shape),
-            y_hat_t1,
+        # 4. Decode Tier-2 (Titans/HOPE CMS) & Tier-2.5 (Product-Key) via RLS or native PBN decoder
+        y_hat_t2_raw, t2_can_decode = decode_pbn_memory_latent(
+            model, hier_state.obs_readout, t2_res.value, levels, config
         )
+        y_hat_t2 = jnp.where(t2_can_decode, y_hat_t2_raw, y_hat_t1)
         tier2_mse = jnp.mean((x_t - y_hat_t2) ** 2)
 
         tier25_mse = jnp.asarray(0.0, dtype=jnp.float32)
         y_hat_t25 = y_hat_t1
         if use_pk and pk_res is not None:
-            y_hat_t25 = jnp.where(
-                t2_can_decode,
-                predict_pbn_obs_readout(hier_state.obs_readout, pk_res.value, obs_shape),
-                y_hat_t1,
+            y_hat_t25_raw, _ = decode_pbn_memory_latent(
+                model, hier_state.obs_readout, pk_res.value, levels, config
             )
+            y_hat_t25 = jnp.where(t2_can_decode, y_hat_t25_raw, y_hat_t1)
             tier25_mse = jnp.mean((x_t - y_hat_t25) ** 2)
 
         # 5. Evaluate Tier-3 (W-MCAHN) using lower-tier residual surprise
@@ -1013,11 +1106,10 @@ def make_pbn_hierarchy_step(
                 jnp.matmul(t3_res.attn, wm_state.obs_vals, precision=_HI), obs_shape
             )
         else:
-            y_hat_t3 = jnp.where(
-                t2_can_decode,
-                predict_pbn_obs_readout(hier_state.obs_readout, t3_res.value, obs_shape),
-                y_hat_t1,
+            y_hat_t3_raw, _ = decode_pbn_memory_latent(
+                model, hier_state.obs_readout, t3_res.value, levels, config
             )
+            y_hat_t3 = jnp.where(t2_can_decode, y_hat_t3_raw, y_hat_t1)
         tier3_mse = jnp.mean((x_t - y_hat_t3) ** 2)
 
         # 6. Strictly causal confidence- & online-trust-arbitrated prediction routing
@@ -1085,6 +1177,70 @@ def make_pbn_hierarchy_step(
         else:
             model_next = model_cand
             opt_state_next = opt_state_cand
+
+        # 6c. Optional Tier-1 Slow-EMA Semantic Anchor & Synaptic Importance Protection
+        next_anchor = hier_state.continual_anchor
+        if (
+            config.enable_continual_anchor
+            and hier_state.continual_anchor is not None
+            and tick_fn is not None
+            and opt_state is not None
+        ):
+            model_next, next_anchor = apply_pbn_continual_anchor(
+                model_next,
+                model,
+                hier_state.continual_anchor,
+                config.continual_anchor_config,
+                has_update=has_prev,
+            )
+
+        # 6d. Optional Closed-Loop CLS Keyframe / Top-Down Generative Replay into Tier-1 PBN
+        next_rep_buf = hier_state.replay_buffer
+        next_prev_top_lat = hier_state.prev_top_latent
+        tier1_replay_loss = jnp.asarray(0.0, dtype=jnp.float32)
+        if config.enable_tier1_replay and hier_state.replay_buffer is not None:
+            curr_top_lat = jax.lax.stop_gradient(out_curr.posteriors[-1])
+            next_prev_top_lat = curr_top_lat
+            rep_cfg = config.replay_config
+            if rep_cfg.mode == "generative_latent":
+                prev_item = hier_state.prev_top_latent
+                curr_item = curr_top_lat
+            else:
+                prev_item = hier_state.tick_state.prev_x
+                curr_item = x_t
+            rep_prio = 1.0 + jax.nn.relu(surprise_z - float(rep_cfg.novelty_write_z))
+            next_rep_buf = write_pbn_replay_buffer(
+                hier_state.replay_buffer,
+                prev_item,
+                curr_item,
+                control=u_trans,
+                intero=intero_target,
+                priority=rep_prio,
+                should_write=has_prev,
+                key=k_t1buf,
+            )
+            if (
+                tick_fn is not None
+                and opt_state is not None
+                and param_optim is not None
+                and rep_cfg.replay_every > 0
+            ):
+                step_num_t1 = hier_state.steps + jnp.asarray(1, dtype=jnp.int32)
+                do_t1_replay = has_prev & ((step_num_t1 % int(rep_cfg.replay_every)) == 0)
+                model_next, opt_state_next, tier1_replay_loss = jax.lax.cond(
+                    do_t1_replay,
+                    lambda args: pbn_replay_consolidation_step(
+                        args[0],
+                        args[1],
+                        args[2],
+                        param_optim,
+                        rep_cfg,
+                        anchor=args[3],
+                        key=k_t1rep,
+                    ),
+                    lambda args: (args[0], args[1], jnp.asarray(0.0, dtype=jnp.float32)),
+                    (model_next, opt_state_next, next_rep_buf, next_anchor),
+                )
 
         # 7. Extract current PBN context z_t + pre-step recurrent context h_{t-1}
         #    (`tick_state_next.pbn_state` is state_mid, i.e., pure prior history before x_t,
@@ -1334,7 +1490,30 @@ def make_pbn_hierarchy_step(
             dp_pam=next_dp_pam,
             product_key=next_pk,
             stratified_novelty=next_strat,
+            continual_anchor=next_anchor,
+            replay_buffer=next_rep_buf,
+            prev_top_latent=next_prev_top_lat,
         )
+
+        # Optional automatic periodic drift refresh of Tier-3 W-MCAHN anchors
+        if (
+            config.auto_refresh_every > 0
+            and config.enable_wmcahn
+            and config.cache_obs_anchors
+            and tick_fn is not None
+            and opt_state is not None
+        ):
+            do_refresh = (
+                (hier_state_next.steps > 0)
+                & ((hier_state_next.steps % int(config.auto_refresh_every)) == 0)
+                & (jnp.sum(hier_state_next.wmcahn.valid.astype(jnp.int32)) >= 1)
+            )
+            hier_state_next = jax.lax.cond(
+                do_refresh,
+                lambda h_: refresh_pbn_memory_hierarchy(model_next, h_, levels, config),
+                lambda h_: h_,
+                hier_state_next,
+            )
 
         metrics: Dict[str, Array] = {
             **pbn_metrics,
@@ -1354,6 +1533,7 @@ def make_pbn_hierarchy_step(
             "vigilance_scale": vigilance_scale,
             "dp_allocated": dp_allocated.astype(jnp.float32),
             "pam_replay_loss": pam_replay_loss,
+            "tier1_replay_loss": tier1_replay_loss,
             "y_hat_combined": y_hat_combined,
             "y_hat_after": jax.lax.stop_gradient(out_curr.decoder_outputs[0]),
         }
@@ -1395,6 +1575,8 @@ def _reconstruct_pbn_hierarchy_config(raw: Mapping[str, Any]) -> PbnMemoryHierar
         "pam_config": PamAssociativeConfig,
         "product_key_config": ProductKeyMemoryConfig,
         "stratified_novelty_config": StratifiedNoveltyConfig,
+        "continual_anchor_config": PbnContinualAnchorConfig,
+        "replay_config": PbnReplayConfig,
     }
     for k, cls in sub_cls.items():
         if k in top and top[k] is not None and isinstance(top[k], Mapping):
@@ -1431,6 +1613,12 @@ def build_pbn_system(
     enable_dp_pam: bool = True,
     enable_product_key: bool = False,
     enable_stratified_novelty: bool = False,
+    enable_continual_anchor: bool = False,
+    enable_tier1_replay: bool = False,
+    memory_scope: Optional[str] = None,
+    decode_mode: Optional[str] = None,
+    auto_refresh_every: Optional[int] = None,
+    prior_merge: Optional[str] = None,
     hier_config: Optional[PbnMemoryHierarchyConfig] = None,
     latent_levels: Optional[Sequence[int]] = None,
     config_kwargs: Optional[Mapping[str, Any]] = None,
@@ -1461,6 +1649,7 @@ def build_pbn_system(
         intero_dim=intero_dim,
         enable_precision=enable_precision,
         precision_granularity=precision_granularity,
+        prior_merge=prior_merge,
         conv_decoder_kind=conv_decoder_kind,
         enable_eligibility_traces=enable_eligibility_traces,
         highway_alpha=highway_alpha,
@@ -1485,6 +1674,13 @@ def build_pbn_system(
         enable_dp_pam=bool(enable_dp_pam and enable_wmcahn),
         enable_product_key=bool(enable_product_key or base_hcfg.enable_product_key),
         enable_stratified_novelty=bool(enable_stratified_novelty or base_hcfg.enable_stratified_novelty),
+        enable_continual_anchor=bool(enable_continual_anchor or base_hcfg.enable_continual_anchor),
+        enable_tier1_replay=bool(enable_tier1_replay or base_hcfg.enable_tier1_replay),
+        memory_scope=base_hcfg.memory_scope if memory_scope is None else str(memory_scope),
+        decode_mode=base_hcfg.decode_mode if decode_mode is None else str(decode_mode),
+        auto_refresh_every=(
+            base_hcfg.auto_refresh_every if auto_refresh_every is None else int(auto_refresh_every)
+        ),
         timescale_hint=float(max_horizon),
     )
     hier_state, levels, resolved_hcfg = init_pbn_memory_hierarchy(

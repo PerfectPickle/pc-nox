@@ -506,6 +506,55 @@ class PredictiveBrainNetwork(eqx.Module, ModelBase):
                 )
             return jax.lax.scan(scan_body, state0, (x_seq, control_inputs))
 
+    def decode_from_latents(
+        self,
+        level_latents: Sequence[Optional[Array]],
+        *,
+        inference: bool = True,
+        key: Optional[PRNGKeyArray] = None,
+        batch_axis_name: Optional[str] = None,
+    ) -> Array:
+        """Decode compact upper-level latent representation(s) top-down into sensory space.
+
+        Cascades from the highest non-None level in `level_latents` down to sensory
+        level 0 using each level's learned `decoder` (and `posterior_merge` when an
+        intermediate level also supplies a latent). Enables Tier-2 (`Titans/HOPE`),
+        Tier-2.5 (`Product-Key`), Tier-3 (`W-MCAHN`), and generative replay to decode
+        high-resolution sensory predictions natively without raw pixel caches or
+        low-dimensional RLS ceilings!
+        """
+        cfg = self.config
+        n_levels = cfg.n_levels
+        if len(level_latents) != n_levels:
+            raise ValueError(
+                f"level_latents length ({len(level_latents)}) != n_levels ({n_levels})"
+            )
+        top_idx = -1
+        for i in range(n_levels - 1, -1, -1):
+            if level_latents[i] is not None:
+                top_idx = i
+                break
+        if top_idx < 0:
+            raise ValueError("decode_from_latents requires at least one non-None level latent")
+
+        keys = jr.split(key, n_levels) if (key is not None and not inference) else (None,) * n_levels
+        td_signal: Optional[Array] = None
+        for i in range(top_idx, -1, -1):
+            lat_i = level_latents[i]
+            if td_signal is None:
+                post_i = lat_i
+            elif lat_i is not None:
+                post_i = self.levels[i].posterior_merge(lat_i, td_signal, inference=inference)
+            else:
+                post_i = td_signal
+            td_signal = self.levels[i].decoder(
+                post_i,
+                key=keys[i],
+                inference=inference,
+                batch_axis_name=batch_axis_name,
+            )
+        return td_signal
+
     def predict(
         self,
         x_seq: Array,

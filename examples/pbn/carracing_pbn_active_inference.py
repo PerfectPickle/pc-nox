@@ -300,7 +300,7 @@ class CarRacingWrapper:
             ],
             dtype=np.float32,
         )
-        shaped_reward = self.reward_scale * (raw_reward + bonus)
+        shaped_reward = self.reward_scale * (raw_reward + on_track * bonus)
         return (
             preprocess_frame(frame, self.obs_size),
             intero,
@@ -653,7 +653,7 @@ def run(args: argparse.Namespace, run_dir: Path) -> None:
             grad_accum=int(args.policy_grad_accum),
             ema_decay=0.995,
             kl_ema_coef=max(float(args.kl_ema_coef), 0.15),
-            kl_prior_coef=0.020,
+            kl_prior_coef=float(args.kl_prior_coef),
             prior_raw_u=(0.0, 0.35),
             prior_std=1.0,
             entropy_coef=float(args.cont_entropy_coef),
@@ -773,12 +773,14 @@ def run(args: argparse.Namespace, run_dir: Path) -> None:
         f"mode={args.update_mode if args.continuous else 'discrete'}, grad_accum={args.policy_grad_accum})"
     )
     if args.continuous:
+        eff_p_str = int(args.efe_particles) if (args.dropout_rate > 0.0 and args.efe_particles > 1 and args.w_mc_ig > 0.0) else 1
         ctrl_desc = (
-            f"continuous-pbn-efe (imag={args.imagination_mode}, H={args.efe_horizon}, "
+            f"continuous-pbn-efe (imag={args.imagination_mode}, H={args.efe_horizon}, K={eff_p_str}, "
             f"CEM(iters={args.efe_cem_iters}, cand={args.efe_cem_candidates}), "
-            f"blend={args.cont_efe_blend:.2f}, distill={args.efe_distill_weight:.2f})"
+            f"blend={args.cont_efe_blend:.2f}, mh_sc={args.w_mh_shortcut_pixel:.2f}, "
+            f"prior_kl={args.kl_prior_coef:.3f}->{args.kl_prior_coef_end:.3f}/{args.prior_decay_episodes}ep)"
             if args.controller == "efe"
-            else "continuous-policy"
+            else f"continuous-policy (prior_kl={args.kl_prior_coef:.3f}->{args.kl_prior_coef_end:.3f}/{args.prior_decay_episodes}ep)"
         )
     else:
         efe_mode = "exact" if (NUM_ACTIONS ** args.efe_horizon <= 64) else f"warm-CEM(iters={args.efe_cem_iters}, cand={args.efe_cem_candidates})"
@@ -795,8 +797,9 @@ def run(args: argparse.Namespace, run_dir: Path) -> None:
     gas_prior = make_gas_prior(args.prior_gas)
     cont_low_j = jnp.asarray(CONT_LOW, dtype=jnp.float32)
     cont_high_j = jnp.asarray(CONT_HIGH, dtype=jnp.float32)
-    cont_cem_std_j = jnp.asarray((0.30, 0.15, 0.15), dtype=jnp.float32)
-    use_mc_roll = bool(args.dropout_rate > 0.0 and args.efe_particles > 1)
+    cont_cem_std_j = jnp.asarray((0.30, 0.18, 0.30), dtype=jnp.float32)
+    use_mc_roll = bool(args.dropout_rate > 0.0 and args.efe_particles > 1 and args.w_mc_ig > 0.0)
+    eff_efe_particles = int(args.efe_particles) if use_mc_roll else 1
     efe_weights_cont = PbnEFEWeights(
         risk=1.0, ambiguity=float(args.w_ambiguity), mc_epistemic_ig=float(args.w_mc_ig), param_ig=0.0, discount=0.95
     )
@@ -870,7 +873,7 @@ def run(args: argparse.Namespace, run_dir: Path) -> None:
         )
 
     @eqx.filter_jit
-    def step_update_cont_policy(cp_st, phi, raw_u, tgs_m, v_ref, beh_mu, beh_std):
+    def step_update_cont_policy(cp_st, phi, raw_u, tgs_m, v_ref, beh_mu, beh_std, kl_prior_c, prior_u):
         return update_bayesian_continuous_habitual_policy(
             cp_st,
             cpol_optim,
@@ -881,12 +884,16 @@ def run(args: argparse.Namespace, run_dir: Path) -> None:
             value_preds_at_t=v_ref,
             behavior_mu=beh_mu,
             behavior_std=beh_std,
+            kl_prior_coef=kl_prior_c,
+            prior_raw_u=prior_u,
         )
 
-    # Differentiable Active Inference visual road-ahead patch (matches estimate_on_track hood window)
+    # Differentiable Active Inference visual road-ahead patches (hood, mid, and top-of-windshield sightline)
     hood_y0, hood_y1 = int(round(obs_size * 52 / 84)), int(round(obs_size * 64 / 84))
     hood_x0, hood_x1 = int(round(obs_size * 34 / 84)), int(round(obs_size * 50 / 84))
     far_y0, far_y1 = int(round(obs_size * 28 / 84)), int(round(obs_size * 50 / 84))
+    ahead_y0, ahead_y1 = int(round(obs_size * 8 / 84)), int(round(obs_size * 28 / 84))
+    ahead_x0, ahead_x1 = int(round(obs_size * 32 / 84)), int(round(obs_size * 52 / 84))
 
     def _road_goal_salience(obs_chw):
         rgb = obs_chw + 0.5
@@ -1001,27 +1008,34 @@ def run(args: argparse.Namespace, run_dir: Path) -> None:
         return plan.plan_mean, plan.best_sequence, efe_adv
 
     @eqx.filter_jit
-    def step_act_cont_efe(m, h_st, cp_st, o_j, prev_cem_mean, habit_mean_act, has_prev, rng_k):
+    def step_act_cont_efe(m, h_st, cp_st, mh, o_j, prev_cem_mean, habit_mean_act, has_prev, mh_w, rng_k):
         """Warm-started System-2 continuous `plan_pbn_continuous_efe` fusing PBN's multi-scale
-        imagined interoception, imagined visual road-ahead preference, and Bayesian critic bootstrap."""
+        imagined interoception, full-windshield visual road-ahead & hairpin sightline braking,
+        Bayesian critic bootstrap, and optional far-horizon `PbnMultiHorizonState` shortcut."""
         def risk_visual_and_intero(ro):
-            # Coupled forward-progress Active Inference preference:
-            # rewards tile progress + on-track speed (eliminating the "parked on road" Dark Room!)
-            # while penalising green grass under the hood & lookahead corridor so CEM steers cleanly.
+            # Sightline-gated forward-progress Active Inference preference:
+            # - Straightaway (on_trk=1, sightline=1): rewards full speed (+0.85 * speed_norm).
+            # - Hairpin / tight corner ahead (ahead_top turns grass -> sightline drops):
+            #   penalises excess speed^2 so CEM brakes BEFORE turn-in instead of spinning out!
             i = ro.intero_mean  # (H, 3) = [reward/5, speed/50, on_track]
             obs_rgb = ro.obs_mean + 0.5  # (H, 3, S, S) in [0, 1]
             hood = obs_rgb[:, :, hood_y0:hood_y1, hood_x0:hood_x1]
             far = obs_rgb[:, :, far_y0:far_y1, hood_x0:hood_x1]
+            ahead = obs_rgb[:, :, ahead_y0:ahead_y1, ahead_x0:ahead_x1]
             hood_grass = jax.nn.sigmoid(14.0 * (hood[:, 1] - jnp.maximum(hood[:, 0], hood[:, 2]) - 0.06))
             far_grass = jax.nn.sigmoid(14.0 * (far[:, 1] - jnp.maximum(far[:, 0], far[:, 2]) - 0.06))
+            ahead_grass = jax.nn.sigmoid(14.0 * (ahead[:, 1] - jnp.maximum(ahead[:, 0], ahead[:, 2]) - 0.06))
             vis_on_track = 0.65 * (1.0 - jnp.mean(hood_grass, axis=(1, 2))) + 0.35 * (1.0 - jnp.mean(far_grass, axis=(1, 2)))
+            sightline = 1.0 - jnp.mean(ahead_grass, axis=(1, 2))
             on_trk = 0.50 * jnp.clip(i[:, 2], 0.0, 1.0) + 0.50 * vis_on_track
-            speed_norm = jnp.clip(i[:, 1], 0.0, 1.2)
-            util = 1.00 * i[:, 0] + 0.85 * speed_norm * on_trk + 0.35 * on_trk
+            speed_norm = jnp.clip(i[:, 1], 0.0, 1.5)
+            clear_ahead = on_trk * sightline
+            safe_speed = 0.85 * speed_norm * on_trk * (0.35 + 0.65 * sightline) - 0.50 * (speed_norm ** 2) * (1.0 - clear_ahead)
+            util = 1.00 * i[:, 0] + safe_speed + 0.35 * on_trk
             return -util
 
         def term_critic_cost(ro):
-            # Evaluate Bayesian multi-horizon critic at terminal imagined frame (Design A5 hybrid!)
+            # Evaluate Bayesian multi-horizon critic + far-horizon MH shortcut at terminal imagined frame!
             o_end = ro.obs_mean[-1]
             o_prev = ro.obs_mean[-2] if ro.obs_mean.shape[0] >= 2 else o_j
             i_end = ro.intero_mean[-1]
@@ -1032,7 +1046,12 @@ def run(args: argparse.Namespace, run_dir: Path) -> None:
             )
             v_end = predict_bayesian_linear_head(cp_st.critic, phi_end, cp_st.critic_config).mean
             hw = jnp.asarray(cp_st.horizon_weights, dtype=v_end.dtype)
-            return -0.25 * jnp.sum(hw * v_end)
+            cost = -0.25 * jnp.sum(hw * v_end)
+            # Far-horizon (+h=6, +h=16) visual+interoception shortcut beyond the H-step conv rollout
+            fc_mh = predict_pbn_multihorizon(mh, z_end)
+            far_hs = {h: fc_mh[h] for h in mh.horizons[-2:]}
+            cost = cost + mh_w * _mh_intero_risk(far_hs)
+            return cost
 
         hab_tile = jnp.broadcast_to(habit_mean_act[None, :], (args.efe_horizon, CONT_ACTION_DIM))
         shifted = jnp.concatenate([prev_cem_mean[1:], habit_mean_act[None, :]], axis=0)
@@ -1044,7 +1063,7 @@ def run(args: argparse.Namespace, run_dir: Path) -> None:
             x_init=o_j,
             action_low=cont_low_j,
             action_high=cont_high_j,
-            n_particles=args.efe_particles,
+            n_particles=eff_efe_particles,
             mc_dropout=use_mc_roll,
             n_samples=args.efe_cem_candidates,
             n_elites=max(4, args.efe_cem_candidates // 4),
@@ -1388,9 +1407,13 @@ def run(args: argparse.Namespace, run_dir: Path) -> None:
                                 jnp.asarray(st_i > 0), ka,
                             )
                         else:
+                            mh_w_eval = jnp.asarray(
+                                float(args.w_mh_shortcut_pixel) * min(1.0, max(0, ep_completed - 15) / 25.0),
+                                dtype=jnp.float32,
+                            )
                             cont_cem_eval, best_cont_seq = step_act_cont_efe(
-                                model, h_eval, cpol_state, o_j, cont_cem_eval, mean_car,
-                                jnp.asarray(st_i > 0), ka,
+                                model, h_eval, cpol_state, mh_eval, o_j, cont_cem_eval, mean_car,
+                                jnp.asarray(st_i > 0), mh_w_eval, ka,
                             )
                         cem_pedal0 = car_action_to_pedal(best_cont_seq[0])
                         pedal_exec = jnp.clip((1.0 - w_blend) * act_pedal + w_blend * cem_pedal0, -1.0, 1.0)
@@ -1625,6 +1648,17 @@ def run(args: argparse.Namespace, run_dir: Path) -> None:
                 explore_eps = args.explore_eps
             explore_eps_j = jnp.asarray(explore_eps, dtype=jnp.float32)
             cont_noise_j = jnp.asarray(0.65 + 0.35 * frac, dtype=jnp.float32)
+            if args.prior_decay_episodes > 0:
+                p_frac = max(0.0, 1.0 - ep / args.prior_decay_episodes)
+            else:
+                p_frac = 1.0
+            kl_prior_cur = float(args.kl_prior_coef_end) + (float(args.kl_prior_coef) - float(args.kl_prior_coef_end)) * p_frac
+            kl_prior_j = jnp.asarray(kl_prior_cur, dtype=jnp.float32)
+            prior_raw_u_j = jnp.asarray((0.0, 0.35 * p_frac), dtype=jnp.float32)
+            mh_w_pixel_j = jnp.asarray(
+                float(args.w_mh_shortcut_pixel) * min(1.0, max(0, ep - 15) / 25.0),
+                dtype=jnp.float32,
+            )
             wm_active = (args.freeze_wm_after < 0) or (ep < args.freeze_wm_after)
 
             t_ep = time.perf_counter()
@@ -1668,6 +1702,8 @@ def run(args: argparse.Namespace, run_dir: Path) -> None:
                         jnp.asarray(ep_vals[ti]),
                         ep_beh_mus[ti],
                         ep_beh_stds[ti],
+                        kl_prior_j,
+                        prior_raw_u_j,
                     )
                     ep_phis[ti] = None
                     ep_raw_us[ti] = None
@@ -1741,8 +1777,8 @@ def run(args: argparse.Namespace, run_dir: Path) -> None:
                             )
                         else:
                             cont_cem_mean, best_cont_seq = step_act_cont_efe(
-                                model, hier, cpol_state, o_j, cont_cem_mean, mean_car,
-                                jnp.asarray(st_i > 0), ka,
+                                model, hier, cpol_state, mh_state, o_j, cont_cem_mean, mean_car,
+                                jnp.asarray(st_i > 0), mh_w_pixel_j, ka,
                             )
                             efe_adv = jnp.asarray(0.5, dtype=jnp.float32)
                         cem_pedal0 = car_action_to_pedal(best_cont_seq[0])
@@ -1972,6 +2008,10 @@ def parse_args(argv: Optional[List[str]] = None) -> argparse.Namespace:
     p.add_argument("--w-epistemic-ig", type=float, default=0.0, help="Epistemic ensemble BALD IG weight in latent EFE (default: 0.0 for CarRacing; >0 for sparse exploration)")
     p.add_argument("--w-latent-param-ig", type=float, default=0.0, help="Multi-horizon Bayesian parameter IG weight in latent EFE (default: 0.0 for CarRacing)")
     p.add_argument("--w-mh-shortcut", type=float, default=0.25, help="Explicit PbnMultiHorizonState shortcut weight in latent EFE (default: 0.25)")
+    p.add_argument("--w-mh-shortcut-pixel", type=float, default=0.15, help="Far-horizon (h=6,16) PbnMultiHorizonState terminal shortcut weight in pixel EFE (default: 0.15)")
+    p.add_argument("--kl-prior-coef", type=float, default=0.020, help="Initial continuous Active Inference gas-prior KL weight (default: 0.020)")
+    p.add_argument("--kl-prior-coef-end", type=float, default=0.002, help="Final annealed continuous prior KL weight after prior decay (default: 0.002)")
+    p.add_argument("--prior-decay-episodes", type=int, default=150, help="Episodes to anneal gas prior mean (0.35->0.0) and kl_prior_coef (0=no decay, default: 150)")
     p.add_argument("--efe-distill-weight", type=float, default=0.0,
                    help="Opt-in advantage-gated amortised System-2 EFE -> System-1 habit distillation weight (default: 0.0 for continuous AWR)")
     p.add_argument("--memory-scope", choices=("auto", "all", "top_dense"), default="auto",
@@ -2017,8 +2057,8 @@ def parse_args(argv: Optional[List[str]] = None) -> argparse.Namespace:
     p.add_argument("--eval-episodes", type=int, default=3, help="Fixed unseen tracks per evaluation")
     p.add_argument("--controller", choices=("efe", "policy", "bank"), default="efe",
                    help="'efe' = System-2 PBN EFE imagination + System-1 habitual policy; 'policy' = System-1 only; 'bank' = PbnBayesianActionController")
-    p.add_argument("--efe-horizon", type=int, default=3, help="Rollout horizon H when --controller efe (default: 3)")
-    p.add_argument("--efe-particles", type=int, default=2, help="MC-dropout particles per candidate policy (default: 2)")
+    p.add_argument("--efe-horizon", type=int, default=6, help="Rollout horizon H when --controller efe (default: 6 -> 0.48 s visual lookahead)")
+    p.add_argument("--efe-particles", type=int, default=2, help="MC-dropout particles per candidate policy when --w-mc-ig > 0 (default: 2; 1 deterministic particle when w_mc_ig=0)")
     p.add_argument("--efe-cem-iters", type=int, default=1, help="Warm-started CEM iterations per step (default: 1)")
     p.add_argument("--efe-cem-candidates", type=int, default=24, help="CEM candidate sequences per step (default: 24)")
     p.add_argument("--efe-beta", type=float, default=0.35, help="System-2 EFE precision relative to habitual prior")

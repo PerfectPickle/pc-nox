@@ -1955,10 +1955,17 @@ def update_bayesian_continuous_habitual_policy(
     value_preds_at_t: Optional[Array] = None,
     behavior_mu: Optional[Array] = None,
     behavior_std: Optional[Array] = None,
+    kl_prior_coef: Optional[Array] = None,
+    prior_raw_u: Optional[Array] = None,
     valid: Array = jnp.asarray(True),
 ) -> BayesianContinuousHabitualPolicyState:
     """Pure-JAX online update for the Pillar-2 Bayesian critic and KL-anchored
-    Squashed-Gaussian continuous Active Inference habitual policy."""
+    Squashed-Gaussian continuous Active Inference habitual policy.
+
+    Optional `kl_prior_coef` and `prior_raw_u` JAX arrays override the static
+    config values dynamically without triggering JIT recompilation (enabling
+    smooth annealing of early exploration priors toward neutral control).
+    """
     tgs = jnp.reshape(jnp.asarray(value_targets, dtype=phi.dtype), (len(state.horizons),))
     if config.target_clip is not None:
         tgs = jnp.clip(tgs, float(config.target_clip[0]), float(config.target_clip[1]))
@@ -1997,12 +2004,17 @@ def update_bayesian_continuous_habitual_policy(
     ref_mu, ref_std = jax.lax.stop_gradient(state.policy_ema.mean_and_std(phi))
     ent_c = float(config.entropy_coef)
     kl_c = float(config.kl_ema_coef)
-    kl_p_c = float(config.kl_prior_coef)
-    prior_mu = (
-        jnp.zeros((state.action_dim,), dtype=phi.dtype)
-        if config.prior_raw_u is None
-        else jnp.asarray(config.prior_raw_u, dtype=phi.dtype).reshape((state.action_dim,))
+    kl_p_c = (
+        jnp.asarray(float(config.kl_prior_coef), dtype=phi.dtype)
+        if kl_prior_coef is None
+        else jnp.asarray(kl_prior_coef, dtype=phi.dtype)
     )
+    if prior_raw_u is not None:
+        prior_mu = jnp.asarray(prior_raw_u, dtype=phi.dtype).reshape((state.action_dim,))
+    elif config.prior_raw_u is None:
+        prior_mu = jnp.zeros((state.action_dim,), dtype=phi.dtype)
+    else:
+        prior_mu = jnp.asarray(config.prior_raw_u, dtype=phi.dtype).reshape((state.action_dim,))
     prior_sd = jnp.asarray(max(float(config.prior_std), 1e-3), dtype=phi.dtype)
 
     if behavior_mu is not None:

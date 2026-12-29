@@ -216,6 +216,46 @@ class TestAmortisedDistillationAndLatentBelief:
         a1 = c_st.policy.squash(mu1)
         assert float(jnp.linalg.norm(a1 - target_act)) < float(jnp.linalg.norm(a0 - target_act)) * 0.5
 
+    def test_continuous_policy_dynamic_prior_decay_override(self):
+        from pc_nox.models.graph.policy import update_bayesian_continuous_habitual_policy
+
+        phi = jr.normal(jr.PRNGKey(35), (8,))
+        c_cfg = BayesianContinuousHabitualPolicyConfig(
+            action_low=(-1.0, -1.0),
+            action_high=(1.0, 1.0),
+            hidden_dim=None,
+            policy_lr=5e-2,
+            kl_prior_coef=0.5,
+            prior_raw_u=(0.0, 0.8),
+            kl_ema_coef=0.0,
+            entropy_coef=0.0,
+            update_mode="awr_pos",
+        )
+        c_st, c_opt, c_rcfg = init_bayesian_continuous_habitual_policy(
+            None, 2, feature_dim=8, config=c_cfg, key=jr.PRNGKey(36)
+        )
+        # Zero advantage -> only prior KL acts on policy mean
+        zeros_v = jnp.zeros((len(c_st.horizons),), dtype=jnp.float32)
+        raw_u = jnp.zeros((2,), dtype=jnp.float32)
+
+        # With high kl_prior_coef and positive prior_raw_u=(0.0, 0.8), accel mean pulls up
+        st_hi = c_st
+        for _ in range(10):
+            st_hi = update_bayesian_continuous_habitual_policy(
+                st_hi, c_opt, phi, raw_u, zeros_v, config=c_rcfg, value_preds_at_t=zeros_v,
+                kl_prior_coef=jnp.asarray(0.5), prior_raw_u=jnp.asarray([0.0, 0.8]),
+            )
+        # With annealed kl_prior_coef=0.0 and neutral prior_raw_u=(0.0, 0.0), accel mean stays ~0
+        st_lo = c_st
+        for _ in range(10):
+            st_lo = update_bayesian_continuous_habitual_policy(
+                st_lo, c_opt, phi, raw_u, zeros_v, config=c_rcfg, value_preds_at_t=zeros_v,
+                kl_prior_coef=jnp.asarray(0.0), prior_raw_u=jnp.asarray([0.0, 0.0]),
+            )
+        mu_hi, _ = st_hi.policy.mean_and_std(phi)
+        mu_lo, _ = st_lo.policy.mean_and_std(phi)
+        assert float(mu_hi[1]) > float(mu_lo[1]) + 0.15
+
     def test_extract_pbn_latent_belief_resolution_invariant(self):
         z = jr.normal(jr.PRNGKey(40), (32,))
         err_small = jr.normal(jr.PRNGKey(41), (3, 42, 42))

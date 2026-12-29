@@ -135,9 +135,46 @@ ckpt = model.save_checkpoint(
 loaded = PredictiveBrainNetwork.load_checkpoint(ckpt, optim=optim)
 ```
 
-### 4. Agentic & 3-Tier Memory PBN (`build_pbn_system`, Multi-Horizon, Active Inference EFE)
+### 4. Plug-'n-Play Online Learning & Active Inference Agent (`build_pbn_agent` & `build_pbn_system`)
 
-For full online continual-learning, 1-shot episodic recall, multi-horizon forecasting, and Active Inference control (see [pbn_agentic_fusions.md](experimental_fusions/pbn_agentic_fusions.md) for equations and benchmarks):
+For a turnkey general-purpose online learning agent combining all five pillars (Tier-1 local-gradient PBN + spatial precision & forward attention + lifelong continual anchor & generative latent CLS replay + Tier-2/2.5/3 semantic memory + fast latent-space ensemble epistemic EFE + amortised System-2 $\to$ System-1 habit distillation), use `build_pbn_agent`:
+
+```python
+import jax.numpy as jnp
+import jax.random as jr
+from pc_nox.models.pbn import (
+    PbnAgentConfig,
+    build_pbn_agent,
+    pbn_agent_act,
+    pbn_agent_observe,
+)
+
+cfg = PbnAgentConfig(
+    action_mode="discrete",
+    num_actions=4,
+    intero_dim=2,
+    enable_precision=True,
+    prior_merge="kalman_precision",
+    enable_internal_attention=True,
+    enable_continual_anchor=True,
+    enable_tier1_replay=True,
+    replay_mode="generative_latent",
+    efe_horizon=5,
+)
+agent = build_pbn_agent((3, 32, 32), config=cfg, key=jr.PRNGKey(0))
+state = agent.state
+
+for t in range(50):
+    x_t = jr.normal(jr.PRNGKey(t), (3, 32, 32))
+    state, metrics = pbn_agent_observe(
+        agent, state, x_t, intero_target=jnp.array([0.5, 0.2]), key=jr.PRNGKey(100 + t)
+    )
+    state, action, plan_info = pbn_agent_act(
+        agent, state, intero_preference=jnp.array([1.0, 1.0]), key=jr.PRNGKey(200 + t)
+    )
+```
+
+For lower-level composition of the 3-tier memory hierarchy, native top-down memory decoding, multi-horizon forecasting, and pixel or latent Active Inference planners (see [pbn_agentic_fusions.md](experimental_fusions/pbn_agentic_fusions.md) for all equations and benchmarks):
 
 ```python
 import jax
@@ -145,43 +182,53 @@ import jax.numpy as jnp
 import jax.random as jr
 from pc_nox.models.pbn import (
     build_pbn_system,
-    init_pbn_multihorizon,
-    plan_pbn_discrete_efe,
-    predict_pbn_multihorizon,
-    update_pbn_multihorizon,
+    init_pbn_latent_ensemble,
+    plan_pbn_latent_discrete_efe,
+    update_pbn_latent_ensemble,
 )
 
-# One-call analytically calibrated 3-tier PBN (dpc_cgc + e-prop + Titans/HOPE + W-MCAHN + DP-PAM)
+# One-call analytically calibrated 3-tier PBN with continual anchor + generative replay
 sys = build_pbn_system(
     8,
     action_dim=4,
     intero_dim=2,
     enable_precision=True,
+    prior_merge="kalman_precision",
     enable_eligibility_traces=True,
-    enable_product_key=False,         # opt-in Tier-2.5 sparse semantic memory
-    enable_stratified_novelty=False,  # opt-in bottom-vs-top ART vigilance
+    enable_product_key=True,           # Tier-2.5 sparse semantic memory
+    enable_stratified_novelty=True,    # bottom-vs-top ART vigilance
+    enable_continual_anchor=True,      # slow-EMA synaptic importance anchor
+    enable_tier1_replay=True,          # closed-loop generative latent CLS replay
+    decode_mode="auto",                # RLS for low-D, native top-down decoder for high-D
     key=jr.PRNGKey(0),
 )
 model, opt_state, hier_state = sys.model, sys.opt_state, sys.hier_state
+ens = init_pbn_latent_ensemble(int(hier_state.prev_z.shape[0]), action_dim=4, intero_dim=2, key=jr.PRNGKey(1))
 for t in range(20):
     x_t = jr.normal(jr.PRNGKey(t), (8,))
     u_t = jax.nn.one_hot(t % 4, 4)
+    z_prev = hier_state.prev_z
     model, opt_state, hier_state, metrics, _ = sys.step_fn(
         model, opt_state, hier_state, x_t, control_input=u_t,
         intero_target=jnp.array([0.5, 0.0]), key=jr.PRNGKey(100 + t),
     )
+    ens, _ = update_pbn_latent_ensemble(ens, z_prev, hier_state.prev_z, control=u_t, should_update=(t > 0), key=jr.PRNGKey(300 + t))
 
-# Active Inference EFE planning over MC-dropout imagination rollouts
-plan = plan_pbn_discrete_efe(
-    model, hier_state.tick_state.pbn_state, num_actions=4, horizon=3,
-    x_init=x_t, obs_preference=jnp.ones((8,)), key=jr.PRNGKey(999),
+# Fast latent-space Active Inference EFE planning (epistemic BALD IG + ambiguity + MH shortcut)
+plan = plan_pbn_latent_discrete_efe(
+    ens, hier_state.prev_z, num_actions=4, horizon=4,
+    intero_preference=jnp.array([1.0, 0.0]), key=jr.PRNGKey(999),
 )
 ```
 
 For an end-to-end online $B=1, T=1$ GPU continuous Active Inference benchmark (apples-to-apples counterpart to `examples/graph/carracing_tpch_active_inference.py`), run:
 
 ```bash
+# Default latent-space ensemble EFE + top-dense native-decoded 3-tier memory + continual anchor & generative replay:
 python examples/pbn/carracing_pbn_active_inference.py --episodes 100 --eval-every 50
+
+# With SpatialPrecisionHead + Kalman precision forward attention + internal surprise/goal salience:
+python examples/pbn/carracing_pbn_active_inference.py --enable-precision --precision-granularity spatial --prior-merge kalman_precision --enable-internal-attention
 ```
 
 ---
@@ -189,7 +236,7 @@ python examples/pbn/carracing_pbn_active_inference.py --episodes 100 --eval-ever
 ## Modularity & Extensibility
 
 Every component is backed by a decorator registry:
-- `@register_merge("name")` (`MERGE_REGISTRY`): `"pass_through"`, `"identity"`, `"subtract"`, `"add"`, `"weighted_add"`, `"gated"`, `"precision_weighted"`, `"concat_proj"`.
+- `@register_merge("name")` (`MERGE_REGISTRY`): `"pass_through"`, `"identity"`, `"subtract"`, `"add"`, `"weighted_add"`, `"gated"`, `"precision_weighted"`, `"kalman_precision"`, `"precision_error_gate"`, `"concat_proj"`.
 - `@register_memory("name", state_shape=...)` (`MEMORY_REGISTRY`): `"cgc"`, `"dpc_cgc"`, `"gru"`, `"tpch_memory"` (embedded temporal `GraphModel`), `"titans_slot"` (in-slot Titans/HOPE CMS), `"none"`, `"identity"`.
 - `@register_encoder("name")` / `@register_decoder("name")`: `"linear"`, `"mlp"`, `"fc"`, `"conv_res"`, `"conv_simple"`, `"conv_transpose"`, `"conv_upsample"`.
 - `@register_loss("name")` (`LOSS_REGISTRY`): `"mse"`, `"heteroscedastic_mse"`, `"cpc"`, `"mae"`, `"huber"`, `"cosine"`, `"none"`.

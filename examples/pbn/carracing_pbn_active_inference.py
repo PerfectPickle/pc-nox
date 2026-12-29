@@ -121,20 +121,33 @@ from pc_nox.models.graph import (
 from pc_nox.models.graph.bayesian_heads import predict_bayesian_linear_head
 from pc_nox.models.graph.policy import apply_running_feature_norm, sequences_to_control
 from pc_nox.models.pbn import (
+    PbnContinualAnchorConfig,
     PbnEFEWeights,
+    PbnLatentEFEWeights,
+    PbnLatentEnsembleConfig,
     PbnMemoryHierarchyConfig,
+    PbnReplayConfig,
     build_pbn_system,
+    compute_pbn_attention_gains,
+    distill_efe_to_continuous_habit,
+    distill_efe_to_discrete_habit,
     extract_pbn_belief,
+    extract_pbn_latent_belief,
     init_pbn_bayesian_controller,
+    init_pbn_latent_ensemble,
     init_pbn_multihorizon,
+    make_pbn_hierarchy_step,
     plan_pbn_continuous_efe,
     plan_pbn_discrete_efe,
+    plan_pbn_latent_continuous_efe,
+    plan_pbn_latent_discrete_efe,
     predict_pbn_multihorizon,
     reset_pbn_hierarchy_episode,
     rollout_pbn_imagination,
     save_pbn_system_checkpoint,
     select_pbn_bayesian_action,
     update_pbn_bayesian_controller,
+    update_pbn_latent_ensemble,
     update_pbn_multihorizon,
 )
 
@@ -501,7 +514,7 @@ def build_pbn_stage_shapes(
 
 def run(args: argparse.Namespace, run_dir: Path) -> None:
     key = jr.PRNGKey(args.seed)
-    key, k_sys, k_ctrl, k_mh = jr.split(key, 4)
+    key, k_sys, k_ctrl, k_mh, k_ens = jr.split(key, 5)
 
     obs_size = int(args.obs_size)
     # Match GraphModel's channels CLI convention (top-to-bottom e.g. 32 32 24 -> PBN bottom-to-top 24 32 32)
@@ -516,6 +529,7 @@ def run(args: argparse.Namespace, run_dir: Path) -> None:
         optax.adamw(float(args.wm_lr), weight_decay=1e-5),
     )
 
+    eff_mem_scope = "top_dense" if args.memory_scope == "auto" else str(args.memory_scope)
     base_hcfg = PbnMemoryHierarchyConfig()
     custom_hcfg = replace(
         base_hcfg,
@@ -526,6 +540,18 @@ def run(args: argparse.Namespace, run_dir: Path) -> None:
         ),
         pam_replay_every=int(args.pam_replay_every),
         control_timing="transition",  # RL convention: control_input=u_{t-1} caused x_{t-1} -> x_t
+        memory_scope=eff_mem_scope,
+        decode_mode=str(args.decode_mode),
+        enable_continual_anchor=bool(args.use_continual_anchor),
+        continual_anchor_config=PbnContinualAnchorConfig(
+            anchor_strength=float(args.anchor_strength),
+        ),
+        enable_tier1_replay=bool(args.use_tier1_replay),
+        replay_config=PbnReplayConfig(
+            mode=str(args.replay_mode),
+            replay_every=int(args.replay_every),
+        ),
+        auto_refresh_every=int(args.auto_refresh_every),
     )
 
     use_traces = bool(args.enable_eligibility_traces and args.memory_kind in ("dpc_cgc", "cgc"))
@@ -540,6 +566,7 @@ def run(args: argparse.Namespace, run_dir: Path) -> None:
         intero_dim=3,
         enable_precision=bool(args.enable_precision),
         precision_granularity=args.precision_granularity,
+        prior_merge=str(args.prior_merge),
         conv_decoder_kind=args.conv_decoder,
         enable_eligibility_traces=use_traces,
         highway_alpha=0.1 if args.use_highways else 0.0,
@@ -551,20 +578,54 @@ def run(args: argparse.Namespace, run_dir: Path) -> None:
         enable_dp_pam=args.use_dp_pam and args.use_3tier,
         enable_product_key=args.use_product_key and args.use_3tier,
         enable_stratified_novelty=args.use_stratified_novelty,
+        enable_continual_anchor=bool(args.use_continual_anchor),
+        enable_tier1_replay=bool(args.use_tier1_replay),
+        memory_scope=eff_mem_scope,
+        decode_mode=str(args.decode_mode),
+        auto_refresh_every=int(args.auto_refresh_every),
         hier_config=custom_hcfg,
         key=k_sys,
     )
     model, wm_opt_state, hier = sys_obj.model, sys_obj.opt_state, sys_obj.hier_state
     hcfg = sys_obj.hier_config
     latent_levels = sys_obj.latent_levels
+    pbn_step_fn = (
+        make_pbn_hierarchy_step(sys_obj.param_optim, latent_levels, hcfg, return_outputs=True)
+        if args.enable_internal_attention
+        else sys_obj.step_fn
+    )
 
-    # Rich PBN sensory + multi-timescale Online-SIGReg latent belief:
-    # Full RGB color contrast (14x14x3 = 588-D) + luminance prediction error (7x7 = 49-D)
-    # + intero (3-D) + RMS-normalised PBN multi-timescale latent z_t (120-D) -> 760-D!
+    # Fast online bootstrapped latent-space dynamics ensemble (used when --imagination-mode latent)
+    latent_ens = init_pbn_latent_ensemble(
+        int(hier.prev_z.shape[0]),
+        action_dim=ctrl_dim,
+        intero_dim=3,
+        config=PbnLatentEnsembleConfig(
+            n_members=int(args.ensemble_members),
+            hidden_dim=int(args.ensemble_hidden_dim),
+            lr=float(args.ensemble_lr),
+        ),
+        key=k_ens,
+    ) if args.imagination_mode == "latent" else None
+
+    def _unit_att_gains(m):
+        if not args.enable_internal_attention:
+            return None
+        return tuple(
+            jnp.ones((1, s.in_shape[1], s.in_shape[2]), dtype=jnp.float32)
+            if len(s.in_shape) == 3
+            else jnp.ones(s.in_shape, dtype=jnp.float32)
+            for s in m.config.level_specs
+        )
+
+    # Rich PBN sensory + multi-timescale Online-SIGReg latent belief (hybrid or pure latent)
     rgb_belief_hw = (14, 14)
     err_belief_hw = (7, 7)
     z_belief_dim = int(hier.prev_z.shape[0]) if args.use_latent_belief else 0
-    pc_belief_dim = 3 * rgb_belief_hw[0] * rgb_belief_hw[1] + err_belief_hw[0] * err_belief_hw[1] + 3 + z_belief_dim
+    if args.belief_mode == "latent":
+        pc_belief_dim = int(hier.prev_z.shape[0]) + err_belief_hw[0] * err_belief_hw[1] + 3
+    else:
+        pc_belief_dim = 3 * rgb_belief_hw[0] * rgb_belief_hw[1] + err_belief_hw[0] * err_belief_hw[1] + 3 + z_belief_dim
 
     # 2. Continual Active Inference Controller (Continuous Squashed-Gaussian AWR + System-2 CEM, or Discrete)
     value_horizons = (5, 20, 40)
@@ -668,9 +729,16 @@ def run(args: argparse.Namespace, run_dir: Path) -> None:
         f"e-prop_traces={use_traces} | dropout={args.dropout_rate}"
     )
     print(
-        f"  highways / precision = highway_alpha={model.config.highway_alpha:.2f} | "
-        f"enable_precision={model.config.enable_precision} | "
+        f"  highways / precision = highway_alpha={model.config.highway_alpha:.2f} (grid={model.config.highway_grid_size}) | "
+        f"enable_precision={model.config.enable_precision} ({model.config.precision_granularity}) | "
+        f"prior_merge={model.config.prior_merge} | internal_att={args.enable_internal_attention} | "
         f"intero_prec={model.config.intero_precision:.2f} | latent_levels={latent_levels} (z_dim={hier.prev_z.shape[0]})"
+    )
+    print(
+        f"  lifelong memory      = scope={hcfg.memory_scope} | decode={hcfg.decode_mode} | "
+        f"anchor={hcfg.enable_continual_anchor} (lam={hcfg.continual_anchor_config.anchor_strength:.2f}) | "
+        f"t1_replay={hcfg.enable_tier1_replay} ({hcfg.replay_config.mode}, every={hcfg.replay_config.replay_every}) | "
+        f"auto_refresh={hcfg.auto_refresh_every}"
     )
     print(
         f"  W-MCAHN (Tier 3)     = sim={hcfg.wmcahn_config.similarity} | auto_beta={hcfg.wmcahn_config.beta:.2f} | "
@@ -701,15 +769,20 @@ def run(args: argparse.Namespace, run_dir: Path) -> None:
     )
     if args.continuous:
         ctrl_desc = (
-            f"continuous-pbn-efe (H={args.efe_horizon}, CEM(iters={args.efe_cem_iters}, cand={args.efe_cem_candidates}), "
-            f"mc_particles={args.efe_particles}, blend={args.cont_efe_blend:.2f})"
+            f"continuous-pbn-efe (imag={args.imagination_mode}, H={args.efe_horizon}, "
+            f"CEM(iters={args.efe_cem_iters}, cand={args.efe_cem_candidates}), "
+            f"blend={args.cont_efe_blend:.2f}, distill={args.efe_distill_weight:.2f})"
             if args.controller == "efe"
             else "continuous-policy"
         )
     else:
         efe_mode = "exact" if (NUM_ACTIONS ** args.efe_horizon <= 64) else f"warm-CEM(iters={args.efe_cem_iters}, cand={args.efe_cem_candidates})"
         cc_str = f" + MetaControl(z={args.cognitive_surprise_z:.1f}) + Intermittent" if args.use_cognitive_control else " (every-step)"
-        ctrl_desc = args.controller + (f" (H={args.efe_horizon}, {efe_mode}{cc_str})" if args.controller == "efe" else "")
+        ctrl_desc = args.controller + (
+            f" (imag={args.imagination_mode}, H={args.efe_horizon}, {efe_mode}{cc_str}, distill={args.efe_distill_weight:.2f})"
+            if args.controller == "efe"
+            else ""
+        )
     print(f"  controller           = {ctrl_desc} | value_horizons = {value_horizons} | mh_horizons = {mh_horizons}")
     print("=" * 88, flush=True)
 
@@ -720,13 +793,29 @@ def run(args: argparse.Namespace, run_dir: Path) -> None:
     cont_cem_std_j = jnp.asarray((0.30, 0.15, 0.15), dtype=jnp.float32)
     use_mc_roll = bool(args.dropout_rate > 0.0 and args.efe_particles > 1)
     efe_weights_cont = PbnEFEWeights(
-        risk=1.0, ambiguity=0.0, mc_epistemic_ig=float(args.w_mc_ig), param_ig=0.0, discount=0.95
+        risk=1.0, ambiguity=float(args.w_ambiguity), mc_epistemic_ig=float(args.w_mc_ig), param_ig=0.0, discount=0.95
     )
     efe_weights_disc = PbnEFEWeights(
-        risk=1.0, ambiguity=0.0, mc_epistemic_ig=float(args.w_mc_ig), param_ig=0.0, discount=0.95
+        risk=1.0, ambiguity=float(args.w_ambiguity), mc_epistemic_ig=float(args.w_mc_ig), param_ig=0.0, discount=0.95
+    )
+    latent_efe_weights = PbnLatentEFEWeights(
+        risk=1.0,
+        ambiguity=float(args.w_ambiguity),
+        epistemic_ig=float(args.w_epistemic_ig),
+        param_ig=0.05,
+        mh_shortcut_weight=float(args.w_mh_shortcut),
+        discount=0.95,
     )
 
     def _compact_belief(o_j, y_after, y_prior, i_j, z_vec=None):
+        if args.belief_mode == "latent":
+            z_in = z_vec if z_vec is not None else jnp.zeros((int(hier.prev_z.shape[0]),), dtype=jnp.float32)
+            return extract_pbn_latent_belief(
+                z_in,
+                obs_err=o_j - y_prior,
+                intero=i_j,
+                err_pool_shape=err_belief_hw,
+            )
         return extract_pbn_belief(
             o_j,
             y_after,
@@ -736,6 +825,24 @@ def run(args: argparse.Namespace, run_dir: Path) -> None:
             rgb_pool_shape=rgb_belief_hw,
             err_pool_shape=err_belief_hw,
             latent_scale=0.5,
+        )
+
+    @eqx.filter_jit
+    def step_update_latent_ens(ens, z_prev, z_curr, u_prev, i_curr, do_upd, k_e):
+        return update_pbn_latent_ensemble(
+            ens, z_prev, z_curr, control=u_prev, intero_target=i_curr, should_update=do_upd, key=k_e
+        )
+
+    @eqx.filter_jit
+    def step_distill_cont_habit(cp_st, phi, tgt_pedal):
+        return distill_efe_to_continuous_habit(
+            cp_st, cpol_optim, phi, tgt_pedal, config=cpol_cfg, distill_weight=float(args.efe_distill_weight)
+        )
+
+    @eqx.filter_jit
+    def step_distill_disc_habit(p_st, phi, tgt_probs):
+        return distill_efe_to_discrete_habit(
+            p_st, pol_optim, phi, tgt_probs, config=pol_cfg, distill_weight=float(args.efe_distill_weight)
         )
 
     @eqx.filter_jit
@@ -771,6 +878,69 @@ def run(args: argparse.Namespace, run_dir: Path) -> None:
     hood_y0, hood_y1 = int(round(obs_size * 52 / 84)), int(round(obs_size * 64 / 84))
     hood_x0, hood_x1 = int(round(obs_size * 34 / 84)), int(round(obs_size * 50 / 84))
     far_y0, far_y1 = int(round(obs_size * 28 / 84)), int(round(obs_size * 50 / 84))
+
+    def _road_goal_salience(obs_chw):
+        rgb = obs_chw + 0.5
+        hood = rgb[:, hood_y0:hood_y1, hood_x0:hood_x1]
+        far = rgb[:, far_y0:far_y1, hood_x0:hood_x1]
+        hood_g = jax.nn.sigmoid(14.0 * (hood[1] - jnp.maximum(hood[0], hood[2]) - 0.06))
+        far_g = jax.nn.sigmoid(14.0 * (far[1] - jnp.maximum(far[0], far[2]) - 0.06))
+        return 0.65 * (1.0 - jnp.mean(hood_g)) + 0.35 * (1.0 - jnp.mean(far_g))
+
+    @eqx.filter_jit
+    def compute_next_att_gains(out_curr, o_j):
+        att_d = compute_pbn_attention_gains(
+            out_curr,
+            model.config.names,
+            goal_salience_fn=_road_goal_salience,
+            x_curr=o_j,
+        )
+        return tuple(att_d[n] for n in model.config.names)
+
+    def _mh_intero_risk(fc_dict):
+        # Average negative predicted future interoceptive utility across explicit multi-horizon heads
+        costs = []
+        for fc in fc_dict.values():
+            i_mh = fc.mean[-3:]  # last 3 dims of 150-D target are intero [progress, speed, on_track]
+            on_t = jnp.clip(i_mh[2], 0.0, 1.0)
+            spd_n = jnp.clip(i_mh[1], 0.0, 1.2)
+            costs.append(-(1.0 * i_mh[0] + 0.85 * spd_n * on_t + 0.35 * on_t))
+        return jnp.mean(jnp.stack(costs))
+
+    @eqx.filter_jit
+    def step_act_cont_latent_efe(m, h_st, ens, mh, prev_cem_mean, habit_mean_act, has_prev, rng_k):
+        """Fast latent-space System-2 continuous Active Inference planner fusing
+        epistemic ensemble disagreement, aleatoric ambiguity, and explicit MH shortcut."""
+        def risk_latent_intero(ro):
+            i = ro.intero_mean  # (H, 3)
+            on_trk = jnp.clip(i[:, 2], 0.0, 1.0)
+            speed_norm = jnp.clip(i[:, 1], 0.0, 1.2)
+            return -(1.00 * i[:, 0] + 0.85 * speed_norm * on_trk + 0.35 * on_trk)
+
+        hab_tile = jnp.broadcast_to(habit_mean_act[None, :], (args.efe_horizon, CONT_ACTION_DIM))
+        shifted = jnp.concatenate([prev_cem_mean[1:], habit_mean_act[None, :]], axis=0)
+        init_mean = jnp.where(has_prev, 0.5 * shifted + 0.5 * hab_tile, hab_tile)
+        plan = plan_pbn_latent_continuous_efe(
+            ens,
+            h_st.prev_z,
+            horizon=args.efe_horizon,
+            action_low=cont_low_j,
+            action_high=cont_high_j,
+            n_samples=args.efe_cem_candidates,
+            n_elites=max(4, args.efe_cem_candidates // 4),
+            n_iters=args.efe_cem_iters,
+            init_mean=init_mean,
+            init_std=cont_cem_std_j,
+            risk_fn=risk_latent_intero,
+            multihorizon_state=mh,
+            mh_risk_fn=_mh_intero_risk,
+            weights=latent_efe_weights,
+            hier_state=h_st if args.use_3tier else None,
+            hier_config=hcfg if args.use_3tier else None,
+            model_for_key=m if args.use_3tier else None,
+            key=rng_k,
+        )
+        return plan.plan_mean, plan.best_sequence
 
     @eqx.filter_jit
     def step_act_cont_efe(m, h_st, cp_st, o_j, prev_cem_mean, habit_mean_act, has_prev, rng_k):
@@ -931,36 +1101,60 @@ def run(args: argparse.Namespace, run_dir: Path) -> None:
 
     @eqx.filter_jit
     def step_act_efe_delib(
-        m, h_st, o_j, cem_state, meta_st, inter_st,
+        m, h_st, ens, mh, o_j, cem_state, meta_st, inter_st,
         habit_logits, habit_probs, surp_z, rng_k, eps, efe_weight, eval_mode: bool,
     ):
         def risk_intero_disc(ro):
             i = ro.intero_mean  # (H, 3)
             return -(0.55 * i[:, 0] + 0.15 * i[:, 1] + 0.25 * i[:, 2])
 
-        plan = plan_pbn_discrete_efe(
-            m,
-            h_st.tick_state.pbn_state,
-            num_actions=NUM_ACTIONS,
-            horizon=args.efe_horizon,
-            x_init=o_j,
-            n_particles=args.efe_particles,
-            mc_dropout=use_mc_roll,
-            extra_control=jnp.full((NUM_ACTIONS,), 1.0 / NUM_ACTIONS, dtype=jnp.float32),
-            beta=args.efe_beta,
-            max_exact_policies=64,
-            n_cem_samples=args.efe_cem_candidates,
-            n_cem_elites=max(4, args.efe_cem_candidates // 4),
-            n_cem_iters=args.efe_cem_iters,
-            cem_state=cem_state,
-            habit_logits=habit_logits,
-            risk_fn=risk_intero_disc,
-            weights=efe_weights_disc,
-            hier_state=h_st if args.use_3tier else None,
-            hier_config=hcfg if args.use_3tier else None,
-            latent_levels=latent_levels if args.use_3tier else None,
-            key=rng_k,
-        )
+        if args.imagination_mode == "latent" and ens is not None:
+            plan = plan_pbn_latent_discrete_efe(
+                ens,
+                h_st.prev_z,
+                num_actions=NUM_ACTIONS,
+                horizon=args.efe_horizon,
+                extra_control=jnp.full((NUM_ACTIONS,), 1.0 / NUM_ACTIONS, dtype=jnp.float32),
+                beta=args.efe_beta,
+                max_exact_policies=64,
+                n_cem_samples=args.efe_cem_candidates,
+                n_cem_elites=max(4, args.efe_cem_candidates // 4),
+                n_cem_iters=args.efe_cem_iters,
+                cem_state=cem_state,
+                habit_logits=habit_logits,
+                risk_fn=risk_intero_disc,
+                multihorizon_state=mh,
+                mh_risk_fn=_mh_intero_risk,
+                weights=latent_efe_weights,
+                hier_state=h_st if args.use_3tier else None,
+                hier_config=hcfg if args.use_3tier else None,
+                model_for_key=m if args.use_3tier else None,
+                key=rng_k,
+            )
+        else:
+            plan = plan_pbn_discrete_efe(
+                m,
+                h_st.tick_state.pbn_state,
+                num_actions=NUM_ACTIONS,
+                horizon=args.efe_horizon,
+                x_init=o_j,
+                n_particles=args.efe_particles,
+                mc_dropout=use_mc_roll,
+                extra_control=jnp.full((NUM_ACTIONS,), 1.0 / NUM_ACTIONS, dtype=jnp.float32),
+                beta=args.efe_beta,
+                max_exact_policies=64,
+                n_cem_samples=args.efe_cem_candidates,
+                n_cem_elites=max(4, args.efe_cem_candidates // 4),
+                n_cem_iters=args.efe_cem_iters,
+                cem_state=cem_state,
+                habit_logits=habit_logits,
+                risk_fn=risk_intero_disc,
+                weights=efe_weights_disc,
+                hier_state=h_st if args.use_3tier else None,
+                hier_config=hcfg if args.use_3tier else None,
+                latent_levels=latent_levels if args.use_3tier else None,
+                key=rng_k,
+            )
         next_cem = cem_state if plan.cem_state is None else plan.cem_state
         efe_centered = plan.action_efe - jnp.mean(plan.action_efe)
 
@@ -1094,6 +1288,7 @@ def run(args: argparse.Namespace, run_dir: Path) -> None:
             track_seed = 10_000 + idx  # identical fixed unseen tracks as GraphModel script!
             o_np, i_np, rgb0 = eval_env.reset(track_seed)
             h_eval = reset_pbn_hierarchy_episode(hier, model, latent_levels, hcfg)
+            att_eval = _unit_att_gains(model)
             mh_eval = mh_state
             cem_eval = init_discrete_cem_state(NUM_ACTIONS, args.efe_horizon)
             cont_cem_eval = jnp.zeros((args.efe_horizon, CONT_ACTION_DIM), dtype=jnp.float32)
@@ -1114,10 +1309,12 @@ def run(args: argparse.Namespace, run_dir: Path) -> None:
             for st_i in range(args.max_steps):
                 eval_key, ks, ka, ki = jr.split(eval_key, 4)
                 o_j, i_j = jnp.asarray(o_np), jnp.asarray(i_np)
-                _, _, h_eval, info, _ = sys_obj.step_fn(
+                _, _, h_eval, info, out_eval = pbn_step_fn(
                     model, None, h_eval, o_j,
-                    control_input=ctrl, intero_target=i_j, key=ks,
+                    control_input=ctrl, attention_gains=att_eval, intero_target=i_j, key=ks,
                 )
+                if args.enable_internal_attention and out_eval is not None:
+                    att_eval = compute_next_att_gains(out_eval, o_j)
                 if args.continuous:
                     _, _, mean_pedal, _, _, _, act_pedal = step_act_cont_policy(
                         cpol_state, o_j, info["y_hat_after"], info["y_hat_combined"], i_j, h_eval.prev_z,
@@ -1127,10 +1324,16 @@ def run(args: argparse.Namespace, run_dir: Path) -> None:
                     efe_w_eval = min(1.0, max(0, ep_completed - 8) / 20.0)
                     w_blend = efe_w_eval * float(args.cont_efe_blend)
                     if args.controller == "efe" and w_blend > 1e-3:
-                        cont_cem_eval, best_cont_seq = step_act_cont_efe(
-                            model, h_eval, cpol_state, o_j, cont_cem_eval, mean_car,
-                            jnp.asarray(st_i > 0), ka,
-                        )
+                        if args.imagination_mode == "latent" and latent_ens is not None:
+                            cont_cem_eval, best_cont_seq = step_act_cont_latent_efe(
+                                model, h_eval, latent_ens, mh_eval, cont_cem_eval, mean_car,
+                                jnp.asarray(st_i > 0), ka,
+                            )
+                        else:
+                            cont_cem_eval, best_cont_seq = step_act_cont_efe(
+                                model, h_eval, cpol_state, o_j, cont_cem_eval, mean_car,
+                                jnp.asarray(st_i > 0), ka,
+                            )
                         cem_pedal0 = car_action_to_pedal(best_cont_seq[0])
                         pedal_exec = jnp.clip((1.0 - w_blend) * act_pedal + w_blend * cem_pedal0, -1.0, 1.0)
                         act_j = pedal_to_car_action(pedal_exec)
@@ -1157,7 +1360,7 @@ def run(args: argparse.Namespace, run_dir: Path) -> None:
                         )
                         if bool(do_delib):
                             cem_eval, meta_eval, inter_eval, probs, a_j, best_seq, mode_j = step_act_efe_delib(
-                                model, h_eval, o_j, cem_eval, meta_eval, inter_eval,
+                                model, h_eval, latent_ens, mh_eval, o_j, cem_eval, meta_eval, inter_eval,
                                 hab_l, hab_p, info["surprise_z"], ka, jnp.asarray(0.0), efe_w_eval, True,
                             )
                             eval_delib.append(1.0)
@@ -1346,6 +1549,8 @@ def run(args: argparse.Namespace, run_dir: Path) -> None:
         for ep in range(args.episodes):
             o_np, i_np, _ = train_env.reset(args.seed + ep)
             hier = reset_pbn_hierarchy_episode(hier, model, latent_levels, hcfg)
+            att_gains = _unit_att_gains(model)
+            prev_z_ep = jnp.zeros_like(hier.prev_z)
             cem_state = init_discrete_cem_state(NUM_ACTIONS, args.efe_horizon)
             cont_cem_mean = jnp.zeros((args.efe_horizon, CONT_ACTION_DIM), dtype=jnp.float32)
             inter_state = init_intermittent_plan_state(
@@ -1430,21 +1635,29 @@ def run(args: argparse.Namespace, run_dir: Path) -> None:
                     ep_phis[ti] = None
 
             for st_i in range(args.max_steps):
-                key, ks, ka = jr.split(key, 3)
+                key, ks, ka, ke = jr.split(key, 4)
                 o_j, i_j = jnp.asarray(o_np), jnp.asarray(i_np)
 
                 # Step 1: Online B=1, T=1 PBN local-gradient perception + 3-tier memory step
-                model, opt_out, hier, info, _ = sys_obj.step_fn(
+                model, opt_out, hier, info, out_step = pbn_step_fn(
                     model,
                     wm_opt_state if wm_active else None,
                     hier,
                     o_j,
                     control_input=ctrl,
+                    attention_gains=att_gains,
                     intero_target=i_j,
                     key=ks,
                 )
+                if args.enable_internal_attention and out_step is not None:
+                    att_gains = compute_next_att_gains(out_step, o_j)
                 if wm_active:
                     wm_opt_state = opt_out
+                if latent_ens is not None and wm_active:
+                    latent_ens, _ = step_update_latent_ens(
+                        latent_ens, prev_z_ep, hier.prev_z, ctrl, i_j, jnp.asarray(st_i > 0), ke
+                    )
+                prev_z_ep = hier.prev_z
                 last_info = info
                 if st_i > 0:
                     t1_list.append(float(info["tier1_mse"]))
@@ -1463,11 +1676,19 @@ def run(args: argparse.Namespace, run_dir: Path) -> None:
                     efe_w = min(1.0, max(0, ep - 8) / 20.0)
                     w_blend = efe_w * float(args.cont_efe_blend)
                     if args.controller == "efe" and w_blend > 1e-3:
-                        cont_cem_mean, best_cont_seq = step_act_cont_efe(
-                            model, hier, cpol_state, o_j, cont_cem_mean, mean_car,
-                            jnp.asarray(st_i > 0), ka,
-                        )
+                        if args.imagination_mode == "latent" and latent_ens is not None:
+                            cont_cem_mean, best_cont_seq = step_act_cont_latent_efe(
+                                model, hier, latent_ens, mh_state, cont_cem_mean, mean_car,
+                                jnp.asarray(st_i > 0), ka,
+                            )
+                        else:
+                            cont_cem_mean, best_cont_seq = step_act_cont_efe(
+                                model, hier, cpol_state, o_j, cont_cem_mean, mean_car,
+                                jnp.asarray(st_i > 0), ka,
+                            )
                         cem_pedal0 = car_action_to_pedal(best_cont_seq[0])
+                        if float(args.efe_distill_weight) > 0.0:
+                            cpol_state, _ = step_distill_cont_habit(cpol_state, phi, cem_pedal0)
                         pedal_exec = jnp.clip((1.0 - w_blend) * act_pedal + w_blend * cem_pedal0, -1.0, 1.0)
                         act_j = pedal_to_car_action(pedal_exec)
                         raw_u_exec = jnp.arctanh(jnp.clip(pedal_exec, -0.95, 0.95))
@@ -1502,9 +1723,11 @@ def run(args: argparse.Namespace, run_dir: Path) -> None:
                         )
                         if bool(do_delib):
                             cem_state, meta_state, inter_state, probs, a_j, _, mode_j = step_act_efe_delib(
-                                model, hier, o_j, cem_state, meta_state, inter_state,
+                                model, hier, latent_ens, mh_state, o_j, cem_state, meta_state, inter_state,
                                 hab_l, hab_p, info["surprise_z"], ka, explore_eps_j, efe_w, False,
                             )
+                            if float(args.efe_distill_weight) > 0.0:
+                                pol_state, _ = step_distill_disc_habit(pol_state, phi, probs)
                             ep_delib_cnt += 1
                             if int(mode_j) == 2:
                                 ep_m1_cnt += 1
@@ -1554,12 +1777,13 @@ def run(args: argparse.Namespace, run_dir: Path) -> None:
                     next_to_update += 1
 
                 if terminated or truncated:
-                    model, opt_end, hier, info_end, _ = sys_obj.step_fn(
+                    model, opt_end, hier, info_end, _ = pbn_step_fn(
                         model,
                         wm_opt_state if wm_active else None,
                         hier,
                         jnp.asarray(o_np),
                         control_input=ctrl,
+                        attention_gains=att_gains,
                         intero_target=jnp.asarray(i_np),
                         key=ks,
                     )
@@ -1669,9 +1893,38 @@ def parse_args(argv: Optional[List[str]] = None) -> argparse.Namespace:
     p.add_argument("--dropout-rate", type=float, default=0.05,
                    help="PBN Monte Carlo dropout rate for epistemic imagination uncertainty (default: 0.05)")
     p.add_argument("--enable-precision", action="store_true",
-                   help="Enable heteroscedastic PrecisionHead on PBN levels (recommended with --domain-randomize)")
-    p.add_argument("--precision-granularity", choices=("auto", "channel", "unit", "scalar"), default="auto",
-                   help="PrecisionHead granularity (default: auto -> channel for 3-D convs)")
+                   help="Enable heteroscedastic PrecisionHead/SpatialPrecisionHead on PBN levels")
+    p.add_argument("--precision-granularity", choices=("auto", "spatial", "spatial_channel", "channel", "unit", "scalar"), default="auto",
+                   help="PrecisionHead granularity (default: auto; use 'spatial' for 2-D spatial attention maps)")
+    p.add_argument("--prior-merge", choices=("pass_through", "kalman_precision", "precision_error_gate"), default="pass_through",
+                   help="Prior/observation merge rule (default: pass_through; use kalman_precision or precision_error_gate with --enable-precision)")
+    p.add_argument("--enable-internal-attention", action="store_true",
+                   help="Enable internal surprise + top-down road-ahead goal-gradient forward attention gains")
+    p.add_argument("--imagination-mode", choices=("latent", "pixel"), default="latent",
+                   help="System-2 EFE imagination space: 'latent' (fast bootstrapped ensemble + MH shortcut, default) or 'pixel' (MC-dropout pixel rollout)")
+    p.add_argument("--belief-mode", choices=("hybrid", "latent"), default="hybrid",
+                   help="Policy belief features: 'hybrid' (RGB+err+intero+z, default) or 'latent' (compact resolution-invariant PBN latent belief)")
+    p.add_argument("--ensemble-members", type=int, default=4, help="Latent dynamics ensemble size E (default: 4)")
+    p.add_argument("--ensemble-hidden-dim", type=int, default=96, help="Latent dynamics ensemble hidden width (default: 96)")
+    p.add_argument("--ensemble-lr", type=float, default=1e-3, help="Latent dynamics ensemble online AdamW lr (default: 1e-3)")
+    p.add_argument("--w-ambiguity", type=float, default=0.05, help="Aleatoric ambiguity weight in EFE (default: 0.05)")
+    p.add_argument("--w-epistemic-ig", type=float, default=0.05, help="Epistemic ensemble BALD IG weight in latent EFE (default: 0.05)")
+    p.add_argument("--w-mh-shortcut", type=float, default=0.25, help="Explicit PbnMultiHorizonState shortcut weight in latent EFE (default: 0.25)")
+    p.add_argument("--efe-distill-weight", type=float, default=0.10,
+                   help="Amortised System-2 EFE -> System-1 habit distillation weight (0=off, default: 0.10)")
+    p.add_argument("--memory-scope", choices=("auto", "top_dense", "all"), default="auto",
+                   help="Levels stored in Tier-2/2.5/3 memory (default: auto -> top_dense for 3-D visual PBN)")
+    p.add_argument("--decode-mode", choices=("auto", "native_decoder", "rls"), default="auto",
+                   help="Tier-2/2.5/3 sensory decode path (default: auto -> native top-down PBN decoder for high-D visual frames)")
+    p.add_argument("--no-continual-anchor", dest="use_continual_anchor", action="store_false", default=True,
+                   help="Disable Tier-1 slow-EMA synaptic importance continual anchor")
+    p.add_argument("--anchor-strength", type=float, default=0.05, help="Tier-1 continual anchor pull strength lambda (default: 0.05)")
+    p.add_argument("--no-tier1-replay", dest="use_tier1_replay", action="store_false", default=True,
+                   help="Disable closed-loop CLS replay into Tier-1 PBN")
+    p.add_argument("--replay-mode", choices=("generative_latent", "keyframe"), default="generative_latent",
+                   help="Tier-1 CLS replay mode (default: generative_latent)")
+    p.add_argument("--replay-every", type=int, default=12, help="Tier-1 CLS replay period in steps (default: 12)")
+    p.add_argument("--auto-refresh-every", type=int, default=250, help="Periodic Tier-3 drift refresh interval in steps (0=off, default: 250)")
     p.add_argument("--conv-decoder", choices=("conv_upsample", "conv_transpose"), default="conv_upsample",
                    help="Spatial conv decoder block (default: conv_upsample for checkerboard-free visual predictions)")
     p.add_argument("--no-highways", dest="use_highways", action="store_false",

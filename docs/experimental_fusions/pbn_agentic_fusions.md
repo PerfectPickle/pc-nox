@@ -17,9 +17,9 @@ Extends PBN's Continuous Gated Cell with three mechanisms adapted from `tPC-H`, 
    $$\text{keep}_t = \operatorname{clip}\!\big((1 - g_t) \odot m_t,\; 0,\; 0.995\big), \qquad h_t = \text{keep}_t \odot h_{t-1} + g_t \odot \big(W_{\text{in}} e_t + b_{\text{in}} + W_c u_t\big)$$
    plus a zero-initialised direct action efference residual $W_{\text{eff}} u_t$ added to the memory output so 1-step kinematic control receives $\mathcal{O}(1)$ gradient from tick 1 without perturbing initial dynamics.
 3. **Exact Local e-prop / tPC-E Eligibility Traces (`enable_eligibility_traces=True`):**
-   Tracks local recurrent eligibility traces on `(w_in, b_in)` at strictly $T=1$ online cost:
-   $$E_{W, t} = (1 - \bar{g}_t) E_{W, t-1} + \bar{g}_t \otimes \bar{e}_t, \qquad \nabla_{W_{\text{in}}} \mathcal{L}_l^{\text{e-prop}} = \left(\frac{\partial \mathcal{L}_l}{\partial h_t}\right) \odot E_{W, t}$$
-   extracted in a single backward pass via a zero-valued additive `dh_probe` on `w_out`, preserving exact zero cross-level gradient leakage.
+   Tracks local recurrent eligibility traces on `(w_in, b_in)` at strictly $T=1$ online cost using the exact effective DPC retention factor $\bar{\kappa}_t = \overline{\operatorname{clip}((1 - g_t) \odot m_t, 0, 0.995)}$:
+   $$E_{W, t} = \bar{\kappa}_t E_{W, t-1} + \bar{g}_t \otimes \bar{e}_t$$
+   On 3-D spatial conv feature maps, `make_online_tick` preserves the exact live spatial gradient of `(w_in, b_in)` and adds only the strictly historical traced component $\delta_{h, t} \odot (\bar{\kappa}_t E_{W, t-2})$, which is mathematically identical to full e-prop on 1-D layers while preserving fine-grained spatial selectivity on 3-D conv maps—extracted in a single backward pass via a zero-valued additive `dh_probe` on `w_out` with zero cross-level gradient leakage.
 
 ### 1.2 Embedded Temporal `GraphModel` Slot (`"tpch_memory"`, `TpchGraphMemoryCell`)
 Embeds a compact internal temporal `GraphModel` (`tpch_control` with `log_spaced_alphas` $\to$ optional `tpch_hidden` $\to$ `tpch_obs`, with `input_size = action_dim`) directly inside a PBN level's memory slot. On each tick, the internal `GraphModel` performs stop-gradiented local PC settling (`settle_scan`), emits its local M-step VFE as an auxiliary level loss (`level_l/mem_aux`), and adds its predictive rollout residually to the PBN posterior pathway.
@@ -31,12 +31,15 @@ Embeds `pc_nox.memory.titans_hope.TitansHopeMemoryState` (multi-frequency CMS `(
 
 ## 2. Heteroscedastic Precision, Interoception & Sensory Error Highways
 
-- **Heteroscedastic & Attentional Precision (`enable_precision=True`):**
-  Each level $l$ owns a smoothly bounded `PrecisionHead` predicting $\log \hat{\pi}_l^{(t)} \in [\log \pi_{\min}, \log \pi_{\max}]$ at `"unit"`, `"channel"`, or `"scalar"` granularity, replacing plain MSE with the exact heteroscedastic Gaussian VFE:
+- **Heteroscedastic, Spatial & Forward-Pass Attentional Precision (`enable_precision=True`, `pc_nox.models.pbn.precision`):**
+  Each level $l$ owns a smoothly bounded `PrecisionHead` (or 3-D `SpatialPrecisionHead` for `"spatial"` $\to (1, H, W)$ and `"spatial_channel"` $\to (C, H, W)$) predicting $\log \hat{\pi}_l^{(t)} \in [\log \pi_{\min}, \log \pi_{\max}]$, replacing plain MSE with the exact heteroscedastic Gaussian VFE:
   $$\mathcal{L}_l^{\text{prior}} = \frac{1}{2}\,\mathbb{E}\!\left[\gamma_l \odot \left(\hat{\pi}_l^{(t-1)} \odot \big(z_l^{(t)} - \hat{z}_l^{(t-1)}\big)^2 - \log \hat{\pi}_l^{(t-1)}\right)\right]$$
-  where optional top-down `attention_gains` $\gamma_l$ modulate per-level/per-unit salience.
-- **Stop-Gradiented Sensory Error Highways (`highway_alpha > 0`):**
-  PBN analogue of Highway Error Propagation (HEP): projects the detached sensory prediction error $e_0^{(t)} = \operatorname{sg}(x_t - \hat{x}_t)$ through fixed variance-preserving random projections $V_l \sim \mathcal{N}(0, 1/d_0)$ into upper-level posteriors $q_l^{(t)} \leftarrow q_l^{(t)} + \alpha_{\text{hw}} \tanh(V_l \bar{e}_0^{(t)})$, grounding deep levels ($L \ge 4$) in sensory surprise with **exact zero cross-level gradient leakage**.
+  Precision and attentional gains also actively steer **forward inference** when paired with precision-aware `prior_merge` layers:
+  - `"kalman_precision"` (`KalmanPrecisionMerge`): $K_l = \sigma(\alpha_l \log(\gamma_l \hat{\pi}_l) + b_l)$, $m_l = p_l + K_l \odot (b_l - p_l)$ (fills in top-down priors on noisy/occluded regions while passing precise sensory surprise straight through).
+  - `"precision_error_gate"` (`PrecisionErrorGateMerge`): $m_l = b_l + \beta_l \tanh(\gamma_l \hat{\pi}_l^{1/2} \odot (b_l - p_l))$ (precision-weighted sensory surprise boosting without erasing baseline features).
+  - **Internal Attentional Gain Generator (`compute_pbn_attention_gains`):** Synthesises detached, mean-1.0 bounded gains $\gamma_l \in [\gamma_{\min}, \gamma_{\max}]$ online by fusing precision-weighted surprise salience $\hat{\pi}_l^{1/2}|e_l^{(t)}|$ with optional top-down goal-gradient salience $|\nabla_x U_{\text{goal}}(x_t)|$.
+- **Spatially-Aware Stop-Gradiented Sensory Error Highways (`highway_alpha > 0`, `highway_grid_size`):**
+  PBN analogue of Highway Error Propagation (HEP): pools 3-D sensory prediction errors $e_0^{(t)} = \operatorname{sg}(x_t - \hat{x}_t)$ to a spatial grid $(C, g, g)$ (default $g = 4$ in `make_agentic_pbn_config` on visual inputs, preserving left/right/top/bottom spatial surprise instead of collapsing to 3 global RGB scalars) and projects through fixed variance-preserving random maps $V_l$ into upper-level posteriors $q_l^{(t)} \leftarrow q_l^{(t)} + \alpha_{\text{hw}} \tanh(V_l \bar{e}_0^{(t)})$ with **exact zero cross-level gradient leakage**.
 - **Multi-Scale Detached Interoceptive Readout (`intero_dim > 0`, `intero_source="multi_scale"`):**
   Linear homeostatic head calibrated via `auto_pbn_intero_precision`. Under `intero_source="multi_scale"` (default in `make_agentic_pbn_config`), it concatenates spatially averaged detached posteriors from lower levels $\operatorname{sg}(\bar{q}_{0..L-2}^{(t)})$ with the top posterior $\bar{q}_{L-1}^{(t)}$ — giving homeostatic predictions immediate fine spatial cues (e.g. road-under-hood fraction) plus slow context with **zero cross-level gradient leakage**.
 - **Checkerboard-Free Conv Upsampling & Auto Channel Precision:**
@@ -53,16 +56,40 @@ Embeds `pc_nox.memory.titans_hope.TitansHopeMemoryState` (multi-frequency CMS `(
 3. **Tier 3 (`WhitenedSequenceMemoryState` + DP-PAM):** 1-shot episodic sequence tape caching raw sensory anchors `obs_vals` for exact 1-shot sensory recall (`attn @ obs_vals`), DP-means novelty gating & adaptive working budget, PAM temporal co-occurrence spreading + low-surprise CLS replay into Tier 2, TTL mismatch decay, and single-pass `refresh_pbn_memory_hierarchy` drift refresh.
 
 Key stability & analytical calibration invariants:
-- **Pre-Injection Packing + Non-Expansive RMS Guard:** Tier-2/Tier-3 pack pre-injection `memory_outputs[l]` (plus `memories[l]` in the query key for temporal de-aliasing of `A -> B -> C -> B -> D`), and `PbnLevel.decode_step` enforces an RMS norm guard on injected `memory_priors` so $\|q_{\text{blended}}\|_2 \le \|q\|_2$ (preventing feedback amplification).
+- **Pre-Injection Packing, Exact Transition Keying & Causal Trust Gating:** Tier-2, Tier-2.5, and Tier-3 pack pre-injection `memory_outputs[l]` (paired with pre-step recurrent `memories[l]` in the query key for temporal de-aliasing of `A -> B -> C -> B -> D`). `make_pbn_hierarchy_step` queries `mem_key_prev` with the true transition action $u_{\text{trans}}$ *before* running `tick_fn`, injects `memory_priors` solely into `prev_x` (`memory_priors_curr=None`, avoiding double-injection into $x_t$), and gates prior blending by online causal sensory + latent EWMA trust (`t3_trusted`, `t25_lat_trusted`, `t2_lat_trusted`). `PbnLevel.decode_step` enforces a non-expansive RMS norm guard $\|q_{\text{blended}}\|_2 \le \|q\|_2$.
+- **Native Top-Down Sensory Decoding & Compact Semantic Scope (`decode_mode="auto"`, `memory_scope="top_dense"`):**
+  For high-dimensional visual streams ($\text{obs\_dim} > 256$), `decode_mode="auto"` automatically routes Tier-2, Tier-2.5, and Tier-3 latent recalls through `PredictiveBrainNetwork.decode_from_latents` (running PBN's own top-down decoders downward from the recalled upper-level latents into full-resolution RGB space without needing a flat RLS projection or raw pixel caches). Setting `memory_scope="top_dense"` restricts memory keys/values to compact dense semantic levels (e.g. levels `(3, 4)` on 42×42 CarRacing) so Tier-2/2.5/3 operate at low dimension and high recall fidelity.
+- **Tier-1 Lifelong Protection & Closed-Loop Generative Replay (`pc_nox.models.pbn.continual`):**
+  - *Slow-EMA Continual Anchor (`enable_continual_anchor=True`):* Maintains a slow semantic twin $\theta_{\text{slow}}$ and per-parameter online squared-displacement importance $\Omega_i$, applying an unconditionally stable proximal anchor pull $\theta \leftarrow \theta - \frac{\lambda \tilde{\Omega}}{1 + \lambda \tilde{\Omega}}(\theta - \theta_{\text{slow}})$ plus depth-graded lower-level crystallisation.
+  - *Closed-Loop Generative Latent CLS Replay (`enable_tier1_replay=True`, `mode="generative_latent"`):* Stores only compact top-level latent pairs `(z_top_prev, z_top_curr, u, intero)` in a priority/reservoir buffer and periodically synthesises pseudo-sensory transitions via the slow anchor's `decode_from_latents`, running strictly local-gradient Tier-1 PBN consolidation updates without storing raw high-resolution pixels.
+  - *Automatic Periodic Drift Refresh (`auto_refresh_every > 0`):* Automatically re-encodes Tier-3 anchors as Tier-1 representations evolve.
 - **SIGReg-Matched Whitening Ridge (`whiten_ridge=0.5`) & Threshold:** Because Online SIGReg already produces unit-variance isotropic keys, `whiten_ridge=0.5` provides Bayesian shrinkage toward $\Sigma_0 = I$ during early 1-shot passes ($N < D_k$), paired with:
   $$\tau_{\text{PBN}}(D_k) = \operatorname{clip}\!\left(0.30 + \frac{1.0}{\sqrt{D_k}},\; 0.40,\; 0.62\right)$$
 - **RL Transition Action Timing (`control_timing="transition"`) & Train/Eval Parity:**
   Both `make_online_tick` and `PbnMemoryHierarchyConfig` support `control_timing="prev_step"` (default, where `control_input` at tick $t$ is $u_t$ taken at $x_t$) and `control_timing="transition"` (standard RL / Active Inference convention where `control_input` arriving alongside $x_t$ is $u_{t-1}$ that caused $x_{t-1} \to x_t$). The frozen/eval (`opt_state=None`) path in `make_pbn_hierarchy_step` uses the exact same 2-step `state_mid` carry as `make_online_tick`, guaranteeing bit-identical `pbn_state`, `tier1_mse`, and zero double-feeding during `rollout_pbn_imagination`.
-- **1-Flag Optional Extensions:** `enable_product_key=True` (Tier-2.5 $\mathcal{O}(\sqrt{N})$ sparse semantic memory) and `enable_stratified_novelty=True` (bottom-vs-top ART vigilance plasticity guard).
+- **1-Flag Optional Extensions:** `enable_product_key=True` (Tier-2.5 $\mathcal{O}(\sqrt{N})$ sparse semantic memory, fully wired into routing, posterior injection, and imagination) and `enable_stratified_novelty=True` (bottom-vs-top ART vigilance plasticity guard).
 
 ---
 
-## 4. Multi-Horizon Forecasting, Imagination & Active Inference EFE (`pc_nox.models.pbn.agentic`)
+## 4. Latent-Space Imagination, Epistemic EFE & Amortised Active Inference (`pc_nox.models.pbn.latent_aif`, `agent.py`)
+
+To avoid multi-step pixel-space blur and disentangle reducible epistemic curiosity from irreducible stochasticity ("Noisy TV" traps), `latent_aif.py` and `agent.py` add a full latent-space Active Inference stack:
+
+- **Online Bootstrapped Latent Dynamics Ensemble (`PbnLatentDynamicsEnsemble`):**
+  Vectorised $E$-member residual RMSNorm+SiLU MLP ensemble trained 100% online ($B=1, T=1$) via Bernoulli-bootstrapped heteroscedastic Gaussian NLL predicting `(z_next, log_var_alea, intero_next)`:
+  $$\mathcal{L}_e = \frac{1}{2}\operatorname{mean}\!\left[\frac{(z_{t+1} - \hat{z}_{e, t+1})^2}{\hat{\sigma}^2_{\text{alea}, e}} + \log \hat{\sigma}^2_{\text{alea}, e}\right] + w_{\text{int}}\|\hat{\iota}_e - \iota_{t+1}\|_2^2$$
+- **Full-Spectrum Latent EFE with Direct Multi-Horizon Shortcut (`compute_pbn_latent_efe`):**
+  Rolls $E$ latent particles forward (zero pixel decoding, optionally fused with trusted Tier-2/2.5/3 latent recalls) and decomposes:
+  $$G(\pi) = \sum_{h=0}^{H-1}\gamma^h\Big[w_{\text{risk}} R_h + w_{\text{amb}} \overline{\log \hat{\sigma}^2_{\text{alea}, h}} - w_{\text{ep}}\,\frac{1}{2}\operatorname{mean}\!\log\!\Big(1 + \frac{\operatorname{Var}_e[\hat{z}_{e,h}]}{\overline{\hat{\sigma}^2_{\text{alea}, h}} + \epsilon}\Big)\Big] + \gamma^H w_{\text{mh}} G_{\text{MH}}(z_H, \bar{u}) + \gamma^H G_{\text{term}}(z_H)$$
+  Because $\operatorname{Var}_e[\hat{z}_{e,h}]$ vanishes once an unpredictable Noisy-TV channel is observed while $\hat{\sigma}^2_{\text{alea}, h}$ rises, the ambiguity penalty actively avoids Noisy TVs while epistemic BALD IG seeks genuinely learnable novel states! Directly queries `PbnMultiHorizonState` at the rollout horizon $z_H$ for long-horizon foresight beyond $H$.
+- **Amortised System-2 $\to$ System-1 Habit Distillation (`distill_efe_to_discrete_habit`, `distill_efe_to_continuous_habit`):**
+  Continuously distills System-2 EFE posteriors into fast System-1 habitual policies over compact resolution-invariant `extract_pbn_latent_belief` features via EMA-anchored KL / pre-squash precision-weighted distillation.
+- **Unified Plug-'n-Play Agent (`pc_nox.models.pbn.agent`):**
+  `build_pbn_agent` + `pbn_agent_observe` + `pbn_agent_act` + `save_pbn_agent_checkpoint` / `load_pbn_agent_checkpoint` compose all five pillars behind one functional Equinox/JAX state PyTree (`PbnAgentState`).
+
+---
+
+## 5. Multi-Horizon Forecasting, Pixel Imagination & Active Inference EFE (`pc_nox.models.pbn.agentic`)
 
 - **Continual Multi-Horizon Forecasting (`PbnMultiHorizonState`):** Pure-JAX circular buffer (`PbnHorizonBuffer`, zero episode-boundary leakage) + conjugate Normal–Gamma Random-Feature heads (`BayesianLinearHeadState` + `log_dt_embedding`) delivering calibrated aleatoric/epistemic variance and OOD `param_ig`.
 - **MC-Dropout Imagination Rollouts (`rollout_pbn_imagination`):** Parallel $K$-particle open-loop rollouts (`jax.vmap`) feeding PBN's own sensory predictions + candidate actions forward (with optional Tier-2/Tier-3 memory assist).
@@ -73,7 +100,7 @@ Key stability & analytical calibration invariants:
 
 ---
 
-## 5. Analytical Hyperparameter Defaults (`pc_nox.models.pbn.calibration`)
+## 6. Analytical Hyperparameter Defaults (`pc_nox.models.pbn.calibration`)
 
 | Utility | Formula | Rationale |
 | :--- | :--- | :--- |
@@ -89,7 +116,7 @@ Key stability & analytical calibration invariants:
 
 ---
 
-## 6. Empirical Benchmark Summary ($B=1, T=1$ Online)
+## 7. Empirical Benchmark Summary ($B=1, T=1$ Online)
 
 | Experiment / Metric | Baseline | New Agentic PBN | Improvement |
 | :--- | :--- | :--- | :--- |

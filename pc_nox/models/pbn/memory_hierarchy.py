@@ -1759,8 +1759,9 @@ def load_pbn_system_checkpoint(
     levels = tuple(int(i) for i in hier_json["latent_levels"])
     hcfg = _reconstruct_pbn_hierarchy_config(hier_json["config"])
 
+    init_key = jr.PRNGKey(0) if key is None else key
     skeleton, _, resolved_hcfg = init_pbn_memory_hierarchy(
-        loaded.model, latent_levels=levels, config=hcfg, key=key or jr.PRNGKey(0)
+        loaded.model, latent_levels=levels, config=hcfg, key=init_key
     )
     hier_state = eqx.tree_deserialise_leaves(ckpt_dir / "pbn_memory_hierarchy.eqx", skeleton)
     return LoadedPbnSystemCheckpoint(

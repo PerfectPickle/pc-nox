@@ -258,8 +258,9 @@ class ModelBase(ABC):
         cls = MODEL_REGISTRY[checkpoint["model_type"]]
         config = cls.config_cls(**checkpoint["config"])
         # from_config effectively restores self.config via model initialisation. deserialise only overwrites dynamic leaves on skeleton, self.config is static.
+        init_key = jr.PRNGKey(0) if key is None else key
         model = eqx.tree_deserialise_leaves(
-            path / "weights.eqx", cls.from_config(config, key=key or jr.PRNGKey(0))  
+            path / "weights.eqx", cls.from_config(config, key=init_key)
         )
 
         opt_state = None

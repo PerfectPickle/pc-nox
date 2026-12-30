@@ -1,0 +1,690 @@
+r"""carracing_dinov3_soma_active_inference.py
+
+Online ($B=1, T=1$) CarRacing-v3 Active Inference benchmark for **DINOv3 + SOMA**:
+  * Frozen pure-JAX **DINOv3** Vision Transformer (`vitb16` 86M or `vitl16` 300M,
+    loaded directly from local `backbones/*.pth` into `bfloat16` `lax.scan` XLA
+    with zero PyTorch GPU usage!)
+  * Zero-drift Johnson-Lindenstrauss **spatially-centered** `DinoV3SpatialProjector`
+    extracting both global domain-invariant `cls_token` semantics AND explicit
+    left/center/right × near/far 2D-RoPE spatial road geometry
+  * Online **SOMA** world model (`OscillatoryDeltaSSM` + heteroscedastic ensemble
+    + robust gHGF volatility/noise meta-filter + Fisher slow-EMA anchor +
+    coverage snippet replay + CRN-MPPI latent EFE)
+  * Pure-DINOv3 System-1 continuous squashed-Gaussian AWR habitual policy
+    (zero raw RGB pixels required—inheriting DINOv3's color/lighting invariance
+    for `domain_randomize=True` regime shifts!)
+
+Supports the exact same apples-to-apples CarRacing-v3 environment and stress
+protocol as `carracing_pbn_soma_active_inference.py`:
+  * `--backbone vitb16 | vitl16` (auto-resolves from `backbones/`)
+  * `--noisy-tv-start / --noisy-tv-end` (mid-run sensor static burst)
+  * `--domain-shift-ep` (mid-run `domain_randomize=True` shift)
+  * Dual evaluation on BOTH original tracks AND domain-randomized tracks!
+"""
+
+from __future__ import annotations
+
+import os
+
+os.environ.setdefault("XLA_FLAGS", "--xla_gpu_autotune_level=0 --xla_gpu_enable_triton_gemm=false")
+os.environ.setdefault("XLA_PYTHON_CLIENT_PREALLOCATE", "false")
+
+import argparse
+from collections import deque
+from pathlib import Path
+import time
+from typing import List, Tuple
+
+import equinox as eqx
+import gymnasium as gym
+import jax
+import jax.numpy as jnp
+import jax.random as jr
+import numpy as np
+import optax
+
+from pc_nox.models.graph import (
+    BayesianContinuousHabitualPolicyConfig,
+    act_bayesian_continuous_habitual_policy,
+    init_bayesian_continuous_habitual_policy,
+    update_bayesian_continuous_habitual_policy,
+)
+from pc_nox.models.soma import (
+    DinoV3SpatialProjector,
+    SomaConfig,
+    SomaEfeWeights,
+    SomaModel,
+    init_soma_runtime,
+    load_dinov3_backbone,
+    plan_soma_continuous_efe,
+    reset_soma_episode,
+    resolve_dinov3_checkpoint,
+    soma_online_step,
+)
+
+# Exact CarRacing-v3 constants matching PBN & PBN+SOMA benchmarks
+STEER_SCALE = 0.85
+GAS_SCALE = 0.45
+BRAKE_SCALE = 0.80
+CONT_LOW = (-STEER_SCALE, 0.0, 0.0)
+CONT_HIGH = (STEER_SCALE, GAS_SCALE, BRAKE_SCALE)
+PEDAL_DIM = 2
+PEDAL_LOW = (-1.0, -1.0)
+PEDAL_HIGH = (1.0, 1.0)
+CROP_SIZE = 84
+
+
+def pedal_to_car_action(pedal_2d: jnp.ndarray) -> jnp.ndarray:
+    steer = STEER_SCALE * jnp.clip(pedal_2d[..., 0], -1.0, 1.0)
+    accel = jnp.clip(pedal_2d[..., 1], -1.0, 1.0)
+    gas = GAS_SCALE * jnp.maximum(accel, 0.0)
+    brake = BRAKE_SCALE * jnp.maximum(-accel, 0.0)
+    return jnp.stack([steer, gas, brake], axis=-1)
+
+
+def preprocess_frame_rgb01(frame: np.ndarray, img_size: int = 96) -> np.ndarray:
+    """Crop 84×84 gameplay region (removing bottom HUD) and return `(3, S, S)` in `[0, 1]`."""
+    crop = frame[:CROP_SIZE, 6 : 6 + CROP_SIZE].astype(np.float32) / 255.0
+    s = int(img_size)
+    if s == CROP_SIZE:
+        ds = crop
+    else:
+        # Fast pure-NumPy nearest/bilinear-free index resize or lightweight area/linear interp
+        # Avoids JAX dispatch per frame on CPU; vectorized bilinear in NumPy (< 0.15 ms for 96x96)!
+        ys = np.linspace(0.0, CROP_SIZE - 1.0, s, dtype=np.float32)
+        xs = np.linspace(0.0, CROP_SIZE - 1.0, s, dtype=np.float32)
+        y0 = np.floor(ys).astype(np.int32)
+        x0 = np.floor(xs).astype(np.int32)
+        y1 = np.minimum(y0 + 1, CROP_SIZE - 1)
+        x1 = np.minimum(x0 + 1, CROP_SIZE - 1)
+        wy = (ys - y0)[:, None, None]
+        wx = (xs - x0)[None, :, None]
+        top = crop[y0][:, x0] * (1.0 - wx) + crop[y0][:, x1] * wx
+        bot = crop[y1][:, x0] * (1.0 - wx) + crop[y1][:, x1] * wx
+        ds = top * (1.0 - wy) + bot * wy
+    return np.transpose(ds, (2, 0, 1)).astype(np.float32)
+
+
+def estimate_on_track(frame: np.ndarray) -> float:
+    patch = frame[52:64, 40:56].astype(np.float32) / 255.0
+    is_grass = (patch[:, :, 1] > patch[:, :, 0] + 0.08) & (patch[:, :, 1] > patch[:, :, 2] + 0.08)
+    return float(1.0 - np.mean(is_grass))
+
+
+class CarRacingWrapper:
+    """Continuous CarRacing-v3 wrapper returning `[0, 1]` `(3, S, S)` frames for DINOv3."""
+
+    def __init__(
+        self,
+        *,
+        img_size: int = 96,
+        action_repeat: int = 4,
+        stall_limit: int = 80,
+        speed_bonus: float = 0.05,
+        reward_scale: float = 0.1,
+        domain_randomize: bool = False,
+    ):
+        self.img_size = int(img_size)
+        self.action_repeat = int(action_repeat)
+        self.stall_limit = int(stall_limit)
+        self.speed_bonus = float(speed_bonus)
+        self.reward_scale = float(reward_scale)
+        self.env = gym.make(
+            "CarRacing-v3",
+            continuous=True,
+            lap_complete_percent=0.95,
+            domain_randomize=domain_randomize,
+            render_mode=None,
+        )
+        self.stall = 0
+
+    def reset(self, seed: int) -> Tuple[np.ndarray, np.ndarray]:
+        frame, _ = self.env.reset(seed=int(seed))
+        self.stall = 0
+        noop = np.zeros((3,), dtype=np.float32)
+        for _ in range(12):
+            frame, _, _, _, _ = self.env.step(noop)
+        obs = preprocess_frame_rgb01(frame, self.img_size)
+        intero = np.asarray([0.0, 0.0, estimate_on_track(frame)], dtype=np.float32)
+        return obs, intero
+
+    def step(self, car_action_3d: np.ndarray) -> Tuple[np.ndarray, np.ndarray, float, float, bool, bool]:
+        raw_reward = 0.0
+        bonus = 0.0
+        terminated = truncated = False
+        speeds: List[float] = []
+        frame = None
+        env_act = np.clip(
+            np.asarray(car_action_3d, dtype=np.float32).reshape(3),
+            np.asarray(CONT_LOW, dtype=np.float32),
+            np.asarray(CONT_HIGH, dtype=np.float32),
+        )
+        for _ in range(self.action_repeat):
+            frame, r, terminated, truncated, _ = self.env.step(env_act)
+            raw_reward += float(r)
+            v = self.env.unwrapped.car.hull.linearVelocity
+            spd = float(np.hypot(v[0], v[1]))
+            speeds.append(spd)
+            bonus += self.speed_bonus * spd / 100.0
+            if terminated or truncated:
+                break
+
+        self.stall = 0 if raw_reward > 0.0 else self.stall + 1
+        if self.stall_limit > 0 and self.stall >= self.stall_limit and not terminated:
+            truncated = True
+
+        mean_speed = float(np.mean(speeds)) if speeds else 0.0
+        on_track = estimate_on_track(frame)
+        intero = np.asarray(
+            [
+                float(np.clip(raw_reward / 5.0, -0.5, 1.5)),
+                float(np.clip(mean_speed / 50.0, 0.0, 1.5)),
+                on_track,
+            ],
+            dtype=np.float32,
+        )
+        shaped_reward = self.reward_scale * (raw_reward + on_track * bonus)
+        return preprocess_frame_rgb01(frame, self.img_size), intero, raw_reward, shaped_reward, terminated, truncated
+
+    def close(self) -> None:
+        self.env.close()
+
+
+def count_params(model) -> int:
+    return int(sum(int(a.size) for a in jax.tree_util.tree_leaves(eqx.filter(model, eqx.is_inexact_array))))
+
+
+def run(args: argparse.Namespace) -> None:
+    print(f"JAX devices: {jax.devices()}")
+
+    # 1. Load frozen pure-JAX DINOv3 backbone (zero PyTorch CUDA memory!)
+    search_dirs = (
+        Path(args.backbone_dir),
+        Path("backbones"),
+        Path(__file__).resolve().parents[2] / "backbones",
+    )
+    ckpt_path = resolve_dinov3_checkpoint(args.backbone, search_dirs)
+    t_load0 = time.perf_counter()
+    backbone = load_dinov3_backbone(ckpt_path, compute_dtype=str(args.compute_dtype))
+    print(
+        f"Loaded frozen DINOv3: {ckpt_path.name} ({backbone.config.embed_dim}-D, "
+        f"depth={backbone.config.depth}, {backbone.config.compute_dtype}) in {time.perf_counter() - t_load0:.2f}s"
+    )
+
+    k_root = jr.PRNGKey(int(args.seed))
+    k_proj_wm, k_proj_pol, k_soma, k_pol = jr.split(k_root, 4)
+
+    # Compact 64-D spatial-semantic latent for SOMA world model (exact 64-D match to PBN+SOMA!)
+    wm_projector = DinoV3SpatialProjector(
+        backbone.config.embed_dim,
+        cls_out_dim=16,
+        patch_out_dim=8,
+        grid_hw=(2, 3),  # [near/far] x [left/center/right]
+        center_patches=True,
+        key=k_proj_wm,
+    )
+    # Richer 176-D pure-DINOv3 spatial grid for System-1 policy (3x3x16 + 32 CLS, zero raw RGB!)
+    pol_projector = DinoV3SpatialProjector(
+        backbone.config.embed_dim,
+        cls_out_dim=32,
+        patch_out_dim=16,
+        grid_hw=(3, 3),
+        center_patches=True,
+        key=k_proj_pol,
+    )
+
+    # 2. Online SOMA World Model consuming 64-D DINOv3 spatial-semantic latent
+    soma_cfg = SomaConfig(
+        obs_dim=wm_projector.out_dim,
+        latent_dim=wm_projector.out_dim,
+        action_dim=PEDAL_DIM,
+        intero_dim=3,
+        num_modes=12,
+        state_channels=24,
+        n_ensemble=4,
+        head_hidden_dim=64,
+        trace_mode="fast_local",
+        use_ghgf_gating=bool(args.use_ghgf_gating),
+        anchor_strength=float(args.soma_anchor_strength),
+        replay_every=int(args.soma_replay_every),
+        replay_capacity=128,
+        snippet_len=4,
+    )
+    soma = SomaModel(soma_cfg, key=k_soma)
+    soma_optim = optax.chain(
+        optax.clip_by_global_norm(2.0),
+        optax.adamw(float(args.soma_lr), weight_decay=1e-4),
+    )
+    soma_rt = init_soma_runtime(soma, soma_optim)
+
+    # 3. Pure-DINOv3 System-1 Continuous Squashed-Gaussian AWR Habitual Policy
+    # Belief = [z_pol (176), z_wm_delta (64), intero (3)] = 243 dims (ZERO raw RGB pixels!)
+    belief_dim = pol_projector.out_dim + wm_projector.out_dim + 3
+    value_horizons = (5, 20, 40)
+    max_val_h = max(value_horizons)
+    cpol_cfg_in = BayesianContinuousHabitualPolicyConfig(
+        horizons=value_horizons,
+        hidden_dim=64,
+        action_low=PEDAL_LOW,
+        action_high=PEDAL_HIGH,
+        init_mean_bias=(0.0, 0.35),
+        init_log_std=-0.45,
+        log_std_min=-1.1,
+        log_std_max=0.0,
+        policy_lr=float(args.policy_lr),
+        grad_accum=4,
+        ema_decay=0.995,
+        kl_ema_coef=0.15,
+        kl_prior_coef=0.020,
+        prior_raw_u=(0.0, 0.35),
+        prior_std=1.0,
+        entropy_coef=0.005,
+        update_mode="awr_pos",
+        awr_temperature=0.7,
+        awr_max_weight=10.0,
+        natural_grad=True,
+    )
+    cpol_state, cpol_optim, cpol_cfg = init_bayesian_continuous_habitual_policy(
+        None, PEDAL_DIM, feature_dim=belief_dim, config=cpol_cfg_in, key=k_pol
+    )
+
+    soma_params = count_params(soma)
+    pol_params = count_params(cpol_state.policy)
+    print(
+        f"Trainable online params: SOMA={soma_params:,d} + Policy={pol_params:,d} = "
+        f"{soma_params + pol_params:,d} (DINOv3 frozen, belief_dim={belief_dim}, img={args.img_size}x{args.img_size})"
+    )
+
+    intero_pref = jnp.array([1.2, 0.8, 1.0], dtype=jnp.float32)
+    efe_weights = SomaEfeWeights(
+        risk=1.0,
+        ambiguity=float(args.w_ambiguity),
+        epistemic_ig=float(args.w_epistemic_ig),
+        discount=0.95,
+    )
+    pedal_lo = jnp.array(PEDAL_LOW, dtype=jnp.float32)
+    pedal_hi = jnp.array(PEDAL_HIGH, dtype=jnp.float32)
+    efe_horizon = int(args.efe_horizon)
+    efe_samples = int(args.efe_samples)
+    efe_iters = int(args.efe_iters)
+
+    # Fused pure-JAX kernels: DINOv3 + SOMA step in ONE single JIT call!
+    @eqx.filter_jit
+    def encode_and_step_train_jit(sm, rt, rgb_chw, action_prev, int_j, done_j, k):
+        feats = backbone(rgb_chw)
+        z_wm = jax.lax.stop_gradient(wm_projector(feats))
+        z_pol = jax.lax.stop_gradient(pol_projector(feats))
+        z_delta = jnp.where(rt.has_prev, z_wm - rt.prev_z, jnp.zeros_like(z_wm))
+        sm_n, rt_n, metrics = soma_online_step(
+            sm, rt, z_wm, soma_optim, action_prev=action_prev, intero_t=int_j, done=done_j, learn=True, key=k
+        )
+        return sm_n, rt_n, z_pol, z_delta, metrics
+
+    @eqx.filter_jit
+    def encode_and_step_eval_jit(sm, rt, rgb_chw, action_prev, int_j, done_j, k):
+        feats = backbone(rgb_chw)
+        z_wm = jax.lax.stop_gradient(wm_projector(feats))
+        z_pol = jax.lax.stop_gradient(pol_projector(feats))
+        z_delta = jnp.where(rt.has_prev, z_wm - rt.prev_z, jnp.zeros_like(z_wm))
+        sm_n, rt_n, metrics = soma_online_step(
+            sm, rt, z_wm, soma_optim, action_prev=action_prev, intero_t=int_j, done=done_j, learn=False, key=k
+        )
+        return sm_n, rt_n, z_pol, z_delta, metrics
+
+    @eqx.filter_jit
+    def act_and_plan_train_jit(cp, sm, rt, z_pol, z_delta, int_j, w_blend, do_plan, cached_plan_u, k):
+        k_act, k_plan = jr.split(k, 2)
+        feat = jnp.concatenate([z_pol, z_delta, int_j], axis=0)
+        cp_n, phi_t, mean_pedal, raw_u, std_t, v_t, pedal = act_bayesian_continuous_habitual_policy(
+            cp, None, features=feat, config=cpol_cfg, key=k_act, update_norm=True, greedy=False
+        )
+        mu_t = jnp.arctanh(jnp.clip(mean_pedal, -0.95, 0.95))
+
+        def _run_plan(_):
+            pl = plan_soma_continuous_efe(
+                sm,
+                rt.ssm_state,
+                rt.prev_z,
+                horizon=efe_horizon,
+                n_samples=efe_samples,
+                n_iters=efe_iters,
+                temperature=0.5,
+                action_low=pedal_lo,
+                action_high=pedal_hi,
+                init_mean=jnp.broadcast_to(pedal[None, :], (efe_horizon, PEDAL_DIM)),
+                init_std=0.35,
+                intero_preference=intero_pref,
+                intero_pref_precision=2.5,
+                weights=efe_weights,
+                key=k_plan,
+            )
+            return pl.action
+
+        plan_u = jax.lax.cond(do_plan, _run_plan, lambda _: cached_plan_u, operand=None)
+        pedal_exec = jnp.clip((1.0 - w_blend) * pedal + w_blend * plan_u, pedal_lo, pedal_hi)
+        raw_u_exec = jnp.where(
+            w_blend > 1e-4,
+            jnp.arctanh(jnp.clip(pedal_exec, -0.95, 0.95)),
+            raw_u,
+        )
+        car_a = pedal_to_car_action(pedal_exec)
+        return cp_n, phi_t, mu_t, raw_u_exec, std_t, v_t, pedal_exec, plan_u, car_a
+
+    @eqx.filter_jit
+    def act_and_plan_eval_jit(cp, sm, rt, z_pol, z_delta, int_j, w_blend, do_plan, cached_plan_u, k):
+        k_act, k_plan = jr.split(k, 2)
+        feat = jnp.concatenate([z_pol, z_delta, int_j], axis=0)
+        _, _, _, _, _, _, pedal = act_bayesian_continuous_habitual_policy(
+            cp, None, features=feat, config=cpol_cfg, key=k_act, update_norm=False, greedy=True
+        )
+
+        def _run_plan(_):
+            pl = plan_soma_continuous_efe(
+                sm,
+                rt.ssm_state,
+                rt.prev_z,
+                horizon=efe_horizon,
+                n_samples=efe_samples,
+                n_iters=efe_iters,
+                temperature=0.5,
+                action_low=pedal_lo,
+                action_high=pedal_hi,
+                init_mean=jnp.broadcast_to(pedal[None, :], (efe_horizon, PEDAL_DIM)),
+                init_std=0.35,
+                intero_preference=intero_pref,
+                intero_pref_precision=2.5,
+                weights=efe_weights,
+                key=k_plan,
+            )
+            return pl.action
+
+        plan_u = jax.lax.cond(do_plan, _run_plan, lambda _: cached_plan_u, operand=None)
+        pedal_exec = jnp.clip((1.0 - w_blend) * pedal + w_blend * plan_u, pedal_lo, pedal_hi)
+        car_a = pedal_to_car_action(pedal_exec)
+        return pedal_exec, plan_u, car_a
+
+    @eqx.filter_jit
+    def upd_pol_jit(cp, phi_anc, raw_u_anc, rets, v_anc, mu_anc, std_anc):
+        return update_bayesian_continuous_habitual_policy(
+            cp,
+            cpol_optim,
+            phi_anc,
+            raw_u_anc,
+            rets,
+            config=cpol_cfg,
+            value_preds_at_t=v_anc,
+            behavior_mu=mu_anc,
+            behavior_std=std_anc,
+        )
+
+    plan_every = max(1, int(args.plan_every))
+    delib_thresh = float(args.delib_plan_threshold)
+    disc_vec = {h: np.power(0.99, np.arange(h, dtype=np.float32)) for h in value_horizons}
+
+    def _compute_rets(rew_list) -> jnp.ndarray:
+        arr = np.asarray(rew_list, dtype=np.float32)
+        n = len(arr)
+        out = np.empty((len(value_horizons),), dtype=np.float32)
+        for idx_h, h in enumerate(value_horizons):
+            k_n = min(h, n)
+            out[idx_h] = float(np.dot(arr[:k_n], disc_vec[h][:k_n]))
+        return jnp.asarray(out, dtype=jnp.float32)
+
+    def _evaluate(ep_label: str, sm, base_rt, cp, *, domain_randomize: bool = False) -> Tuple[float, float]:
+        eval_env = CarRacingWrapper(
+            img_size=int(args.img_size),
+            action_repeat=args.action_repeat,
+            stall_limit=args.stall_limit,
+            domain_randomize=domain_randomize,
+        )
+        rets = []
+        lm_sum = jnp.asarray(0.0, dtype=jnp.float32)
+        n_steps = 0
+        w_b = jnp.asarray(float(args.efe_blend), dtype=jnp.float32)
+        for idx, seed in enumerate((9001, 9002, 9003)[: int(args.eval_episodes)]):
+            ev_rt = reset_soma_episode(sm, base_rt)
+            obs_np, int_np = eval_env.reset(seed=seed)
+            obs_j = jnp.asarray(obs_np)
+            int_j = jnp.asarray(int_np)
+            _, ev_rt, z_pol, z_delta, _ = encode_and_step_eval_jit(
+                sm, ev_rt, obs_j, jnp.zeros((PEDAL_DIM,), dtype=jnp.float32), int_j,
+                jnp.asarray(False, dtype=jnp.bool_), jr.PRNGKey(80000 + idx),
+            )
+            cached_plan = jnp.zeros((PEDAL_DIM,), dtype=jnp.float32)
+            ep_ret = 0.0
+            for t in range(int(args.max_steps)):
+                do_pl = jnp.asarray((float(args.efe_blend) > 0.0) and (t % plan_every == 0), dtype=jnp.bool_)
+                pedal, cached_plan, car_a_j = act_and_plan_eval_jit(
+                    cp, sm, ev_rt, z_pol, z_delta, int_j, w_b, do_pl, cached_plan, jr.PRNGKey(81000 + idx * 500 + t)
+                )
+                car_a = np.asarray(car_a_j)
+                obs_np, int_np, raw_r, _, term, trunc = eval_env.step(car_a)
+                ep_ret += raw_r
+                obs_j = jnp.asarray(obs_np)
+                int_j = jnp.asarray(int_np)
+                _, ev_rt, z_pol, z_delta, m = encode_and_step_eval_jit(
+                    sm, ev_rt, obs_j, pedal, int_j,
+                    jnp.asarray(False, dtype=jnp.bool_), jr.PRNGKey(83000 + idx * 500 + t),
+                )
+                lm_sum = lm_sum + m["pred_mse"]
+                n_steps += 1
+                if term or trunc:
+                    break
+            rets.append(ep_ret)
+        eval_env.close()
+        mean_r = float(np.mean(rets))
+        mean_lm = float(lm_sum) / max(n_steps, 1)
+        dom_tag = "DR" if domain_randomize else "ORIG"
+        print(
+            f"  [EVAL {ep_label} {dom_tag}] mean_return={mean_r:+6.1f} {[round(r, 1) for r in rets]} | "
+            f"soma_lat_mse={mean_lm:.4f}",
+            flush=True,
+        )
+        return mean_r, mean_lm
+
+    env = CarRacingWrapper(
+        img_size=int(args.img_size),
+        action_repeat=args.action_repeat,
+        stall_limit=args.stall_limit,
+        domain_randomize=False,
+    )
+    train_returns: List[float] = []
+    global_step = 0
+    t_start = time.perf_counter()
+    t_steady_start = None
+    steady_steps = 0
+    env_time_acc = 0.0
+    rng_np = np.random.default_rng(args.seed)
+
+    for ep in range(1, int(args.episodes) + 1):
+        if args.domain_shift_ep > 0 and ep == int(args.domain_shift_ep):
+            env.close()
+            env = CarRacingWrapper(
+                img_size=int(args.img_size),
+                action_repeat=args.action_repeat,
+                stall_limit=args.stall_limit,
+                domain_randomize=True,
+            )
+            print(f"  >>> [REGIME SHIFT @ ep {ep}] Switched CarRacing-v3 to domain_randomize=True!", flush=True)
+
+        in_noisy_tv = (args.noisy_tv_start > 0) and (int(args.noisy_tv_start) <= ep <= int(args.noisy_tv_end))
+        if args.noisy_tv_start > 0 and ep == int(args.noisy_tv_start):
+            print(f"  >>> [NOISY-TV BURST @ ep {ep}..{args.noisy_tv_end}] Injecting high-variance sensor static!", flush=True)
+
+        soma_rt = reset_soma_episode(soma, soma_rt)
+        obs_np, int_np = env.reset(seed=args.seed * 1000 + ep)
+        if in_noisy_tv:
+            obs_np = np.clip(obs_np + rng_np.normal(0.0, float(args.noisy_tv_std), size=obs_np.shape).astype(np.float32), 0.0, 1.0)
+        obs_j = jnp.asarray(obs_np)
+        int_j = jnp.asarray(int_np)
+
+        soma, soma_rt, z_pol, z_delta, m0 = encode_and_step_train_jit(
+            soma, soma_rt, obs_j, jnp.zeros((PEDAL_DIM,), dtype=jnp.float32), int_j,
+            jnp.asarray(False, dtype=jnp.bool_), jr.PRNGKey(global_step),
+        )
+        global_step += 1
+
+        phi_hist: deque = deque()
+        raw_u_hist: deque = deque()
+        v_hist: deque = deque()
+        mu_hist: deque = deque()
+        std_hist: deque = deque()
+        rew_hist: deque = deque()
+
+        ep_ret = 0.0
+        lat_mse_sum = jnp.asarray(0.0, dtype=jnp.float32)
+        pg_sum = jnp.asarray(0.0, dtype=jnp.float32)
+        delib_sum = jnp.asarray(0.0, dtype=jnp.float32)
+        last_delib = m0["deliberation_drive"]
+        cached_plan = jnp.zeros((PEDAL_DIM,), dtype=jnp.float32)
+        ep_steps = 0
+
+        efe_active = (float(args.efe_blend) > 0.0) and (ep >= int(args.efe_warmup_ep))
+        w_blend_j = jnp.asarray(float(args.efe_blend) if efe_active else 0.0, dtype=jnp.float32)
+
+        for t in range(int(args.max_steps)):
+            periodic_pl = jnp.asarray(efe_active and (t % plan_every == 0), dtype=jnp.bool_)
+            do_pl = periodic_pl | (
+                jnp.asarray(efe_active and (delib_thresh > 0.0), dtype=jnp.bool_)
+                & (last_delib >= jnp.asarray(delib_thresh, dtype=jnp.float32))
+            )
+            cpol_state, phi_t, mu_t, raw_u, std_t, v_t, pedal, cached_plan, car_a_j = act_and_plan_train_jit(
+                cpol_state, soma, soma_rt, z_pol, z_delta, int_j, w_blend_j, do_pl, cached_plan,
+                jr.PRNGKey(100000 + global_step),
+            )
+            car_a = np.asarray(car_a_j)
+
+            # Overlap async policy update on GPU while CPU runs Box2D env.step!
+            if len(rew_hist) >= max_val_h:
+                rets_j = _compute_rets(rew_hist)
+                cpol_state = upd_pol_jit(
+                    cpol_state,
+                    phi_hist.popleft(),
+                    raw_u_hist.popleft(),
+                    rets_j,
+                    v_hist.popleft(),
+                    mu_hist.popleft(),
+                    std_hist.popleft(),
+                )
+                rew_hist.popleft()
+
+            t_e0 = time.perf_counter()
+            obs_np, int_np, raw_r, shaped_r, term, trunc = env.step(car_a)
+            if ep >= 2:
+                env_time_acc += time.perf_counter() - t_e0
+                steady_steps += 1
+            ep_ret += raw_r
+
+            if in_noisy_tv:
+                obs_np = np.clip(obs_np + rng_np.normal(0.0, float(args.noisy_tv_std), size=obs_np.shape).astype(np.float32), 0.0, 1.0)
+            obs_j = jnp.asarray(obs_np)
+            int_j = jnp.asarray(int_np)
+
+            done_ep = term or trunc or (t == int(args.max_steps) - 1)
+            soma, soma_rt, z_pol, z_delta, m = encode_and_step_train_jit(
+                soma, soma_rt, obs_j, pedal, int_j,
+                jnp.asarray(done_ep, dtype=jnp.bool_), jr.PRNGKey(300000 + global_step),
+            )
+            lat_mse_sum = lat_mse_sum + m["pred_mse"]
+            pg_sum = pg_sum + m["plasticity_gain"]
+            delib_sum = delib_sum + m["deliberation_drive"]
+            last_delib = m["deliberation_drive"]
+            ep_steps += 1
+
+            phi_hist.append(phi_t)
+            raw_u_hist.append(raw_u)
+            v_hist.append(v_t)
+            mu_hist.append(mu_t)
+            std_hist.append(std_t)
+            rew_hist.append(shaped_r)
+
+            global_step += 1
+            if done_ep:
+                break
+
+        while rew_hist:
+            rets_j = _compute_rets(rew_hist)
+            cpol_state = upd_pol_jit(
+                cpol_state,
+                phi_hist.popleft(),
+                raw_u_hist.popleft(),
+                rets_j,
+                v_hist.popleft(),
+                mu_hist.popleft(),
+                std_hist.popleft(),
+            )
+            rew_hist.popleft()
+
+        if ep == 1:
+            t_steady_start = time.perf_counter()
+
+        train_returns.append(ep_ret)
+        if ep % int(args.log_every) == 0 or ep == 1:
+            lm_f, pg_f, dl_f = jax.device_get((lat_mse_sum, pg_sum, delib_sum))
+            inv_s = 1.0 / max(ep_steps, 1)
+            elapsed = max(time.perf_counter() - t_start, 1e-6)
+            if t_steady_start is not None and steady_steps > 0:
+                steady_el = max(time.perf_counter() - t_steady_start, 1e-6)
+                sps_str = f"{steady_steps / steady_el:5.1f} st/s (env={env_time_acc / steady_steps * 1000:4.1f}ms)"
+            else:
+                sps_str = f"{global_step / elapsed:5.1f} st/s (compile)"
+            avg10 = float(np.mean(train_returns[-10:]))
+            tag = " [NOISY-TV]" if in_noisy_tv else (" [SHIFT]" if (args.domain_shift_ep > 0 and ep >= args.domain_shift_ep) else "")
+            print(
+                f"ep {ep:3d}/{args.episodes} | ret={ep_ret:+6.1f} | avg10={avg10:+6.1f} | "
+                f"soma_mse={float(lm_f)*inv_s:.4f} | soma_pg={float(pg_f)*inv_s:.2f} | "
+                f"delib={float(dl_f)*inv_s:.2f} | {sps_str}{tag}",
+                flush=True,
+            )
+
+        if int(args.eval_every) > 0 and ep % int(args.eval_every) == 0:
+            t_ev0 = time.perf_counter()
+            _evaluate(f"ep{ep:03d}", soma, soma_rt, cpol_state, domain_randomize=False)
+            if args.eval_domain_randomize:
+                _evaluate(f"ep{ep:03d}", soma, soma_rt, cpol_state, domain_randomize=True)
+            if t_steady_start is not None:
+                t_steady_start += time.perf_counter() - t_ev0
+
+    env.close()
+    print(f"Finished {args.episodes} episodes ({global_step} steps) in {time.perf_counter() - t_start:.1f}s")
+
+
+def parse_args() -> argparse.Namespace:
+    p = argparse.ArgumentParser(description="CarRacing-v3 Online DINOv3 + SOMA Active Inference Benchmark")
+    p.add_argument("--backbone", type=str, default="vitb16", help="Backbone alias ('vitb16', 'vitl16') or .pth path")
+    p.add_argument("--backbone-dir", type=str, default="backbones", help="Directory containing DINOv3 .pth files")
+    p.add_argument("--compute-dtype", type=str, default="bfloat16", choices=("bfloat16", "float16", "float32"))
+    p.add_argument("--img-size", type=int, default=96, help="Input resolution for DINOv3 (multiple of 16)")
+    p.add_argument("--episodes", type=int, default=50)
+    p.add_argument("--action-repeat", type=int, default=4)
+    p.add_argument("--max-steps", type=int, default=200)
+    p.add_argument("--stall-limit", type=int, default=80)
+    p.add_argument("--soma-lr", type=float, default=2e-3)
+    p.add_argument("--policy-lr", type=float, default=5e-4)
+    p.add_argument("--soma-anchor-strength", type=float, default=0.05)
+    p.add_argument("--soma-replay-every", type=int, default=12)
+    p.add_argument("--no-ghgf-gating", dest="use_ghgf_gating", action="store_false", default=True)
+    p.add_argument("--efe-blend", type=float, default=0.20)
+    p.add_argument("--efe-warmup-ep", type=int, default=3)
+    p.add_argument("--efe-horizon", type=int, default=5)
+    p.add_argument("--efe-samples", type=int, default=24)
+    p.add_argument("--efe-iters", type=int, default=2)
+    p.add_argument("--plan-every", type=int, default=2)
+    p.add_argument("--delib-plan-threshold", type=float, default=0.35)
+    p.add_argument("--w-ambiguity", type=float, default=0.15)
+    p.add_argument("--w-epistemic-ig", type=float, default=0.15)
+    p.add_argument("--noisy-tv-start", type=int, default=0)
+    p.add_argument("--noisy-tv-end", type=int, default=0)
+    p.add_argument("--noisy-tv-std", type=float, default=0.35)
+    p.add_argument("--domain-shift-ep", type=int, default=0)
+    p.add_argument("--eval-every", type=int, default=25)
+    p.add_argument("--eval-episodes", type=int, default=3)
+    p.add_argument("--eval-domain-randomize", action="store_true", default=True)
+    p.add_argument("--no-eval-domain-randomize", dest="eval_domain_randomize", action="store_false")
+    p.add_argument("--log-every", type=int, default=5)
+    p.add_argument("--seed", type=int, default=0)
+    return p.parse_args()
+
+
+if __name__ == "__main__":
+    run(parse_args())

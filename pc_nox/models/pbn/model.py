@@ -139,23 +139,12 @@ class PredictiveBrainNetwork(eqx.Module, ModelBase):
         $1 - g_t$ in `ContinuousGatedCell`). Accepts both 3-tuples
         `(keep_bar, gate_bar, x_bar)` and legacy 2-tuples `(gate_bar, x_bar)`.
         """
-        updated: List[Optional[Tuple[Array, Array]]] = []
-        for tr, info in zip(traces, trace_infos):
+        updated: List[Optional[Tuple[Array, ...]]] = []
+        for level, tr, info in zip(self.levels, traces, trace_infos):
             if tr is None or info is None:
                 updated.append(tr)
             else:
-                if len(info) == 3:
-                    keep_bar = jax.lax.stop_gradient(info[0])
-                    g_bar = jax.lax.stop_gradient(info[1])
-                    x_bar = jax.lax.stop_gradient(info[2])
-                else:
-                    g_bar = jax.lax.stop_gradient(info[0])
-                    x_bar = jax.lax.stop_gradient(info[1])
-                    keep_bar = 1.0 - g_bar
-                e_w_prev, e_b_prev = tr
-                e_w = keep_bar[:, None] * e_w_prev + g_bar[:, None] * x_bar[None, :]
-                e_b = keep_bar * e_b_prev + g_bar
-                updated.append((e_w, e_b))
+                updated.append(level.memory.update_trace(tr, info))
         return tuple(updated)
 
     # ------------------------------------------------------------------ #

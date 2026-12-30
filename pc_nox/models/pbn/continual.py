@@ -62,6 +62,13 @@ class PbnContinualAnchorConfig:
             `crystallise_lower_levels=True`.
         warmup_steps: Number of steps before anchor pulling activates (so initial
             learning from random init is uninhibited).
+        visual_warmup_steps: Minimum warmup steps automatically applied when the
+            PBN input is 3-D visual `(C, H, W)` so conv encoders/decoders are not
+            prematurely crystallised while still learning basic spatial features.
+            Set `0` to use `warmup_steps` verbatim on visual streams too.
+        crystallise_ramp_steps: Number of steps after warmup over which lower-level
+            plasticity smoothly ramps from `1.0` down to `lower_level_min_scale`
+            (avoids a harsh step-function freeze).
     """
 
     ema_decay: float = 0.992
@@ -70,6 +77,8 @@ class PbnContinualAnchorConfig:
     crystallise_lower_levels: bool = True
     lower_level_min_scale: float = 0.35
     warmup_steps: int = 20
+    visual_warmup_steps: int = 120
+    crystallise_ramp_steps: int = 60
 
     def __post_init__(self):
         if not (0.5 <= self.ema_decay < 1.0):
@@ -131,7 +140,15 @@ def apply_pbn_continual_anchor(
           (\theta_i^{\text{eff}} - \theta_i^{\text{slow}}).$$
     """
     active = jnp.asarray(has_update, dtype=jnp.bool_)
-    warmed = active & (anchor.steps >= jnp.asarray(config.warmup_steps, dtype=jnp.int32))
+    is_visual = len(model_old.config.input_shape) == 3
+    eff_warmup = max(int(config.warmup_steps), int(config.visual_warmup_steps)) if (is_visual and config.visual_warmup_steps > 0) else int(config.warmup_steps)
+    warmed = active & (anchor.steps >= jnp.asarray(eff_warmup, dtype=jnp.int32))
+    ramp_den = max(1, int(config.crystallise_ramp_steps))
+    ramp_frac = jnp.clip(
+        (anchor.steps - jnp.asarray(eff_warmup, dtype=jnp.int32)).astype(jnp.float32) / float(ramp_den),
+        0.0,
+        1.0,
+    )
     lam = jnp.asarray(float(config.anchor_strength), dtype=jnp.float32)
     ema_d = jnp.asarray(float(config.ema_decay), dtype=jnp.float32)
     imp_d = jnp.asarray(float(config.importance_decay), dtype=jnp.float32)
@@ -139,7 +156,7 @@ def apply_pbn_continual_anchor(
     params_new, static = eqx.partition(model_cand, eqx.is_inexact_array)
     params_old = eqx.filter(model_old, eqx.is_inexact_array)
 
-    # Optional depth-graded lower-level crystallisation once warmed up
+    # Optional smooth depth-graded lower-level crystallisation once warmed up
     n_levels = model_old.config.n_levels
     if config.crystallise_lower_levels and n_levels > 1:
         def _level_scale_for_path(path) -> float:
@@ -152,7 +169,11 @@ def apply_pbn_continual_anchor(
             return 1.0
 
         def _scale_step(path, p_new, p_old):
-            sc = jnp.where(warmed, jnp.asarray(_level_scale_for_path(path), dtype=p_new.dtype), jnp.asarray(1.0, dtype=p_new.dtype))
+            target_sc = jnp.asarray(_level_scale_for_path(path), dtype=p_new.dtype)
+            smooth_sc = jnp.asarray(1.0, dtype=p_new.dtype) - ramp_frac.astype(p_new.dtype) * (
+                jnp.asarray(1.0, dtype=p_new.dtype) - target_sc
+            )
+            sc = jnp.where(warmed, smooth_sc, jnp.asarray(1.0, dtype=p_new.dtype))
             return p_old + sc * (p_new - p_old)
 
         params_eff = jax.tree_util.tree_map_with_path(_scale_step, params_new, params_old)

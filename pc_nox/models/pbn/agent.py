@@ -110,6 +110,8 @@ class PbnAgentConfig:
     precision_granularity: str = "auto"  # "auto" -> "spatial" on 3-D, "unit" on 1-D
     prior_merge: str = "kalman_precision"  # "kalman_precision" | "precision_error_gate" | "pass_through"
     conv_decoder_kind: str = "conv_upsample"
+    coord_conv: bool = False
+    pool_mode: str = "gap"  # "gap" | "spatial_softmax" | "gap_and_softmax"
     highway_alpha: Optional[float] = None
     highway_grid_size: Optional[int] = None
     max_horizon: float = 32.0
@@ -154,6 +156,8 @@ class PbnAgentConfig:
     ensemble_members: int = 5
     ensemble_hidden_dim: int = 128
     ensemble_lr: float = 1e-3
+    ensemble_replay_capacity: int = 256
+    ensemble_replay_batch_size: int = 4
     efe_horizon: int = 5
     efe_beta: float = 4.0
     efe_max_exact_policies: int = 64
@@ -161,6 +165,9 @@ class PbnAgentConfig:
     efe_cem_elites: int = 8
     efe_cem_iters: int = 2
     efe_weights: PbnLatentEFEWeights = field(default_factory=PbnLatentEFEWeights)
+    # Surprise-gated intermittent action-chunk execution (1 = replan every step)
+    plan_commit_steps: int = 1
+    replan_surprise_z: float = 2.0
 
     # --- Multi-horizon shortcut forecaster ---
     enable_multihorizon: bool = True
@@ -188,6 +195,9 @@ class PbnAgentState(eqx.Module):
     continuous_habit: Optional[BayesianContinuousHabitualPolicyState]
     cem_state: Optional[DiscreteCEMState]
     cont_plan_mean: Optional[Array]
+    committed_plan: Array
+    plan_steps_remaining: Array
+    last_surprise_z: Array
     prev_z: Array
     prev_ctrl: Array
     prev_obs_err: Array
@@ -339,6 +349,8 @@ def build_pbn_agent(
         precision_granularity=eff_prec_gran,
         prior_merge=str(config.prior_merge),
         conv_decoder_kind=str(config.conv_decoder_kind),
+        coord_conv=bool(config.coord_conv),
+        pool_mode=str(config.pool_mode),
         enable_eligibility_traces=bool(config.enable_eligibility_traces),
         highway_alpha=config.highway_alpha,
         highway_grid_size=config.highway_grid_size,
@@ -364,6 +376,8 @@ def build_pbn_agent(
         n_members=int(config.ensemble_members),
         hidden_dim=int(config.ensemble_hidden_dim),
         lr=float(config.ensemble_lr),
+        replay_capacity=int(config.ensemble_replay_capacity),
+        replay_batch_size=int(config.ensemble_replay_batch_size),
     )
     latent_ens = init_pbn_latent_ensemble(
         z_dim,
@@ -438,6 +452,12 @@ def build_pbn_agent(
     )
     att_init = _unit_attention_gains(pbn_sys.model) if config.enable_internal_attention else None
 
+    h_int = int(config.efe_horizon)
+    committed_init = (
+        jnp.zeros((h_int,), dtype=jnp.int32)
+        if config.action_mode == "discrete"
+        else jnp.zeros((h_int, act_dim), dtype=jnp.float32)
+    )
     state = PbnAgentState(
         model=pbn_sys.model,
         wm_opt_state=pbn_sys.opt_state,
@@ -448,6 +468,9 @@ def build_pbn_agent(
         continuous_habit=c_hab,
         cem_state=cem_state,
         cont_plan_mean=cont_plan_mean,
+        committed_plan=committed_init,
+        plan_steps_remaining=jnp.asarray(0, dtype=jnp.int32),
+        last_surprise_z=jnp.asarray(0.0, dtype=jnp.float32),
         prev_z=zero_z,
         prev_ctrl=jnp.zeros((act_dim,), dtype=jnp.float32),
         prev_obs_err=zero_err,
@@ -523,6 +546,9 @@ def reset_pbn_agent_episode(
             s.hier_state,
             s.cem_state,
             s.cont_plan_mean,
+            s.committed_plan,
+            s.plan_steps_remaining,
+            s.last_surprise_z,
             s.prev_z,
             s.prev_ctrl,
             s.prev_obs_err,
@@ -537,6 +563,9 @@ def reset_pbn_agent_episode(
             hier_reset,
             cem_reset,
             cont_reset,
+            jnp.zeros_like(state.committed_plan),
+            jnp.asarray(0, dtype=jnp.int32),
+            jnp.asarray(0.0, dtype=jnp.float32),
             jnp.zeros_like(state.prev_z),
             jnp.zeros_like(state.prev_ctrl),
             jnp.zeros_like(state.prev_obs_err),
@@ -559,6 +588,7 @@ def pbn_agent_observe(
     intero_target: Optional[Array] = None,
     goal_salience_fn: Optional[Callable[[Array], Array]] = None,
     train: bool = True,
+    update_memory: Optional[bool] = None,
     key: PRNGKeyArray = jr.PRNGKey(0),
 ) -> Tuple[PbnAgentState, Dict[str, Array]]:
     """Run one online ($B=1, T=1$) perception, continual memory, attention, and dynamics-learning step.
@@ -573,6 +603,11 @@ def pbn_agent_observe(
             for top-down goal-gradient sensory attention.
         train: If `True`, updates Tier-1 PBN, continual anchor/replay, Tier-2/2.5/3
             memory, latent dynamics ensemble, and multi-horizon forecaster.
+        update_memory: Optional override controlling whether Tier-2/2.5/3 episodic
+            and parametric memories (plus replay buffer / EWMAs) are updated on this
+            tick. Defaults to `train` (so pure evaluation with `train=False` does not
+            mutate memories; pass `train=False, update_memory=True` to opt in to
+            test-time episodic adaptation).
         key: JAX PRNG key.
 
     Returns:
@@ -585,6 +620,9 @@ def pbn_agent_observe(
         if action_taken is None
         else _encode_action_control(action_taken, agent.config, agent.action_dim)
     )
+    eff_update_mem = bool(train) if update_memory is None else bool(update_memory)
+    ctrl_timing = agent.pbn_system.hier_config.control_timing
+    u_trans_ens = ctrl if ctrl_timing == "transition" else state.prev_ctrl
     intero_j = (
         jnp.asarray(intero_target, dtype=jnp.float32)
         if intero_target is not None
@@ -600,6 +638,7 @@ def pbn_agent_observe(
         control_input=ctrl,
         attention_gains=state.attention_gains,
         intero_target=intero_j,
+        update_memory=eff_update_mem,
         key=k_step,
     )
     wm_opt_next = opt_out if train else state.wm_opt_state
@@ -622,13 +661,13 @@ def pbn_agent_observe(
     else:
         next_att = state.attention_gains
 
-    # 3. Update online bootstrapped latent dynamics ensemble on (prev_z, ctrl) -> (z_curr, intero_j)
+    # 3. Update online bootstrapped latent dynamics ensemble on (prev_z, u_trans) -> (z_curr, intero_j)
     if train:
         ens_next, ens_metrics = update_pbn_latent_ensemble(
             state.latent_ens,
             state.prev_z,
             z_curr,
-            control=ctrl,
+            control=u_trans_ens,
             intero_target=intero_j,
             should_update=state.has_prev,
             key=k_ens,
@@ -650,6 +689,7 @@ def pbn_agent_observe(
             mh_tgt,
             control_input=ctrl,
             episode_id=state.episode_id,
+            control_timing=ctrl_timing,
         )
 
     obs_err = (
@@ -676,6 +716,9 @@ def pbn_agent_observe(
         continuous_habit=state.continuous_habit,
         cem_state=state.cem_state,
         cont_plan_mean=state.cont_plan_mean,
+        committed_plan=state.committed_plan,
+        plan_steps_remaining=state.plan_steps_remaining,
+        last_surprise_z=jnp.asarray(step_info.get("surprise_z", 0.0), dtype=jnp.float32),
         prev_z=z_curr,
         prev_ctrl=ctrl,
         prev_obs_err=obs_err,
@@ -730,55 +773,154 @@ def pbn_agent_act(
         `(next_state, action, plan_info_dict)`.
     """
     cfg = agent.config
-    k_hab, k_plan = jr.split(key, 2)
-    z_cur = state.prev_z
+    commit_n = max(1, int(cfg.plan_commit_steps))
 
-    belief = extract_pbn_latent_belief(
-        z_cur,
-        obs_err=state.prev_obs_err,
-        log_prec=state.prev_log_prec if cfg.enable_precision else None,
-        intero=state.prev_intero if cfg.intero_dim > 0 else None,
-        err_pool_shape=cfg.err_pool_shape,
-    )
+    def _run_replan(st: PbnAgentState) -> Tuple[PbnAgentState, Array, Dict[str, Any]]:
+        k_hab, k_plan = jr.split(key, 2)
+        z_cur = st.prev_z
+        belief = extract_pbn_latent_belief(
+            z_cur,
+            obs_err=st.prev_obs_err,
+            log_prec=st.prev_log_prec if cfg.enable_precision else None,
+            intero=st.prev_intero if cfg.intero_dim > 0 else None,
+            err_pool_shape=cfg.err_pool_shape,
+        )
 
-    if cfg.action_mode == "discrete":
-        d_hab = state.discrete_habit
-        habit_logits = None
+        if cfg.action_mode == "discrete":
+            d_hab = st.discrete_habit
+            habit_logits = None
+            phi = None
+            if cfg.enable_habit and d_hab is not None and agent.habit_config is not None:
+                d_hab, phi, habit_logits, _, _, _ = act_bayesian_habitual_policy(
+                    d_hab,
+                    features=belief,
+                    config=agent.habit_config,
+                    key=k_hab,
+                    update_norm=update_habit_norm,
+                    greedy=True,
+                )
+
+            plan: PbnLatentDiscretePlanResult = plan_pbn_latent_discrete_efe(
+                st.latent_ens,
+                z_cur,
+                num_actions=int(cfg.num_actions),
+                horizon=int(cfg.efe_horizon),
+                beta=float(cfg.efe_beta),
+                max_exact_policies=int(cfg.efe_max_exact_policies),
+                n_cem_samples=int(cfg.efe_cem_samples),
+                n_cem_elites=int(cfg.efe_cem_elites),
+                n_cem_iters=int(cfg.efe_cem_iters),
+                cem_state=st.cem_state,
+                deterministic=deterministic,
+                habit_logits=(float(cfg.habit_blend) * habit_logits) if habit_logits is not None else None,
+                latent_preference=latent_preference,
+                latent_pref_precision=latent_pref_precision,
+                intero_preference=intero_preference,
+                intero_pref_precision=intero_pref_precision,
+                risk_fn=risk_fn,
+                multihorizon_state=st.mh_state,
+                mh_risk_fn=mh_risk_fn,
+                weights=cfg.efe_weights,
+                hier_state=st.hier_state if cfg.enable_3tier else None,
+                hier_config=agent.pbn_system.hier_config if cfg.enable_3tier else None,
+                model_for_key=st.model if cfg.enable_3tier else None,
+                key=k_plan,
+            )
+
+            distill_loss = jnp.asarray(0.0, dtype=jnp.float32)
+            if (
+                distill_habit
+                and cfg.enable_habit
+                and cfg.efe_distill_weight > 0.0
+                and d_hab is not None
+                and phi is not None
+                and agent.habit_optim is not None
+                and agent.habit_config is not None
+            ):
+                d_hab, distill_loss = distill_efe_to_discrete_habit(
+                    d_hab,
+                    agent.habit_optim,
+                    phi,
+                    plan.action_probs,
+                    config=agent.habit_config,
+                    distill_weight=float(cfg.efe_distill_weight),
+                )
+
+            action = plan.action
+            ctrl = _encode_action_control(action, cfg, agent.action_dim)
+            rem_after = min(commit_n - 1, max(int(cfg.efe_horizon) - 1, 0))
+            next_chunk = jnp.concatenate([plan.best_sequence[1:], plan.best_sequence[-1:]], axis=0)
+            next_state = eqx.tree_at(
+                lambda s: (s.discrete_habit, s.cem_state, s.committed_plan, s.plan_steps_remaining, s.prev_ctrl),
+                st,
+                (
+                    d_hab,
+                    plan.cem_state if plan.cem_state is not None else st.cem_state,
+                    next_chunk,
+                    jnp.asarray(rem_after, dtype=jnp.int32),
+                    ctrl,
+                ),
+                is_leaf=lambda x: x is None,
+            )
+            return next_state, action, {
+                "action_probs": plan.action_probs,
+                "best_efe": plan.best_efe,
+                "distill_loss": distill_loss,
+                "plan": plan,
+                "replan": jnp.asarray(True),
+            }
+
+        # --- Continuous action mode ---
+        c_hab = st.continuous_habit
         phi = None
-        if cfg.enable_habit and d_hab is not None and agent.habit_config is not None:
-            d_hab, phi, habit_logits, _, _, _ = act_bayesian_habitual_policy(
-                d_hab,
+        habit_action = None
+        if cfg.enable_habit and c_hab is not None and agent.habit_config is not None:
+            c_hab, phi, habit_mean_act, _, _, _, _ = act_bayesian_continuous_habitual_policy(
+                c_hab,
                 features=belief,
                 config=agent.habit_config,
                 key=k_hab,
                 update_norm=update_habit_norm,
                 greedy=True,
             )
+            habit_action = habit_mean_act
 
-        plan: PbnLatentDiscretePlanResult = plan_pbn_latent_discrete_efe(
-            state.latent_ens,
+        lo = jnp.asarray(cfg.action_low, dtype=jnp.float32)
+        hi = jnp.asarray(cfg.action_high, dtype=jnp.float32)
+        h_int = int(cfg.efe_horizon)
+        if st.cont_plan_mean is not None:
+            tail = habit_action[None, :] if habit_action is not None else jnp.zeros((1, agent.action_dim), dtype=jnp.float32)
+            shifted = jnp.concatenate([st.cont_plan_mean[1:], tail], axis=0)
+            init_mean = (
+                (1.0 - float(cfg.habit_blend)) * shifted
+                + float(cfg.habit_blend) * jnp.broadcast_to(tail, (h_int, agent.action_dim))
+                if habit_action is not None
+                else shifted
+            )
+        else:
+            init_mean = None
+
+        plan_c: PbnLatentContinuousPlanResult = plan_pbn_latent_continuous_efe(
+            st.latent_ens,
             z_cur,
-            num_actions=int(cfg.num_actions),
-            horizon=int(cfg.efe_horizon),
-            beta=float(cfg.efe_beta),
-            max_exact_policies=int(cfg.efe_max_exact_policies),
-            n_cem_samples=int(cfg.efe_cem_samples),
-            n_cem_elites=int(cfg.efe_cem_elites),
-            n_cem_iters=int(cfg.efe_cem_iters),
-            cem_state=state.cem_state,
-            deterministic=deterministic,
-            habit_logits=(float(cfg.habit_blend) * habit_logits) if habit_logits is not None else None,
+            horizon=h_int,
+            action_low=lo,
+            action_high=hi,
+            n_samples=int(cfg.efe_cem_samples),
+            n_elites=int(cfg.efe_cem_elites),
+            n_iters=int(cfg.efe_cem_iters),
+            init_mean=init_mean,
             latent_preference=latent_preference,
             latent_pref_precision=latent_pref_precision,
             intero_preference=intero_preference,
             intero_pref_precision=intero_pref_precision,
             risk_fn=risk_fn,
-            multihorizon_state=state.mh_state,
+            multihorizon_state=st.mh_state,
             mh_risk_fn=mh_risk_fn,
             weights=cfg.efe_weights,
-            hier_state=state.hier_state if cfg.enable_3tier else None,
+            hier_state=st.hier_state if cfg.enable_3tier else None,
             hier_config=agent.pbn_system.hier_config if cfg.enable_3tier else None,
-            model_for_key=state.model if cfg.enable_3tier else None,
+            model_for_key=st.model if cfg.enable_3tier else None,
             key=k_plan,
         )
 
@@ -787,125 +929,67 @@ def pbn_agent_act(
             distill_habit
             and cfg.enable_habit
             and cfg.efe_distill_weight > 0.0
-            and d_hab is not None
+            and c_hab is not None
             and phi is not None
             and agent.habit_optim is not None
             and agent.habit_config is not None
         ):
-            d_hab, distill_loss = distill_efe_to_discrete_habit(
-                d_hab,
+            c_hab, distill_loss = distill_efe_to_continuous_habit(
+                c_hab,
                 agent.habit_optim,
                 phi,
-                plan.action_probs,
+                plan_c.action,
                 config=agent.habit_config,
                 distill_weight=float(cfg.efe_distill_weight),
             )
 
-        action = plan.action
+        action = (
+            jnp.clip((1.0 - float(cfg.habit_blend)) * plan_c.action + float(cfg.habit_blend) * habit_action, lo, hi)
+            if (habit_action is not None and float(cfg.habit_blend) > 0.0 and not deterministic)
+            else plan_c.action
+        )
         ctrl = _encode_action_control(action, cfg, agent.action_dim)
+        rem_after = min(commit_n - 1, max(int(cfg.efe_horizon) - 1, 0))
+        next_chunk = jnp.concatenate([plan_c.best_sequence[1:], plan_c.best_sequence[-1:]], axis=0)
         next_state = eqx.tree_at(
-            lambda s: (s.discrete_habit, s.cem_state, s.prev_ctrl),
-            state,
-            (d_hab, plan.cem_state if plan.cem_state is not None else state.cem_state, ctrl),
+            lambda s: (s.continuous_habit, s.cont_plan_mean, s.committed_plan, s.plan_steps_remaining, s.prev_ctrl),
+            st,
+            (c_hab, plan_c.plan_mean, next_chunk, jnp.asarray(rem_after, dtype=jnp.int32), ctrl),
             is_leaf=lambda x: x is None,
         )
         return next_state, action, {
-            "action_probs": plan.action_probs,
-            "best_efe": plan.best_efe,
+            "best_efe": plan_c.best_efe,
             "distill_loss": distill_loss,
-            "plan": plan,
+            "plan": plan_c,
+            "replan": jnp.asarray(True),
         }
 
-    # --- Continuous action mode ---
-    c_hab = state.continuous_habit
-    phi = None
-    habit_action = None
-    if cfg.enable_habit and c_hab is not None and agent.habit_config is not None:
-        c_hab, phi, habit_mean_act, _, _, _, _ = act_bayesian_continuous_habitual_policy(
-            c_hab,
-            features=belief,
-            config=agent.habit_config,
-            key=k_hab,
-            update_norm=update_habit_norm,
-            greedy=True,
+    if commit_n <= 1:
+        return _run_replan(state)
+
+    # Pure-JAX JIT-safe surprise-gated intermittent action-chunk execution (SmolVLA-Mamba style)
+    _, _, info_struct = jax.eval_shape(_run_replan, state)
+
+    def _pop_committed(st: PbnAgentState) -> Tuple[PbnAgentState, Array, Dict[str, Any]]:
+        action = st.committed_plan[0]
+        shifted_plan = jnp.concatenate([st.committed_plan[1:], st.committed_plan[-1:]], axis=0)
+        ctrl = _encode_action_control(action, cfg, agent.action_dim)
+        next_state = eqx.tree_at(
+            lambda s: (s.committed_plan, s.plan_steps_remaining, s.prev_ctrl),
+            st,
+            (shifted_plan, st.plan_steps_remaining - jnp.asarray(1, dtype=jnp.int32), ctrl),
         )
-        habit_action = habit_mean_act
-
-    lo = jnp.asarray(cfg.action_low, dtype=jnp.float32)
-    hi = jnp.asarray(cfg.action_high, dtype=jnp.float32)
-    h_int = int(cfg.efe_horizon)
-    if state.cont_plan_mean is not None:
-        tail = habit_action[None, :] if habit_action is not None else jnp.zeros((1, agent.action_dim), dtype=jnp.float32)
-        shifted = jnp.concatenate([state.cont_plan_mean[1:], tail], axis=0)
-        init_mean = (
-            (1.0 - float(cfg.habit_blend)) * shifted
-            + float(cfg.habit_blend) * jnp.broadcast_to(tail, (h_int, agent.action_dim))
-            if habit_action is not None
-            else shifted
+        empty_info = jax.tree_util.tree_map(
+            lambda leaf: jnp.zeros(leaf.shape, dtype=leaf.dtype) if hasattr(leaf, "shape") else leaf,
+            info_struct,
         )
-    else:
-        init_mean = None
+        empty_info["replan"] = jnp.asarray(False)
+        return next_state, action, empty_info
 
-    plan_c: PbnLatentContinuousPlanResult = plan_pbn_latent_continuous_efe(
-        state.latent_ens,
-        z_cur,
-        horizon=h_int,
-        action_low=lo,
-        action_high=hi,
-        n_samples=int(cfg.efe_cem_samples),
-        n_elites=int(cfg.efe_cem_elites),
-        n_iters=int(cfg.efe_cem_iters),
-        init_mean=init_mean,
-        latent_preference=latent_preference,
-        latent_pref_precision=latent_pref_precision,
-        intero_preference=intero_preference,
-        intero_pref_precision=intero_pref_precision,
-        risk_fn=risk_fn,
-        multihorizon_state=state.mh_state,
-        mh_risk_fn=mh_risk_fn,
-        weights=cfg.efe_weights,
-        hier_state=state.hier_state if cfg.enable_3tier else None,
-        hier_config=agent.pbn_system.hier_config if cfg.enable_3tier else None,
-        model_for_key=state.model if cfg.enable_3tier else None,
-        key=k_plan,
+    use_committed = (state.plan_steps_remaining > jnp.asarray(0, dtype=jnp.int32)) & (
+        state.last_surprise_z <= jnp.asarray(float(cfg.replan_surprise_z), dtype=jnp.float32)
     )
-
-    distill_loss = jnp.asarray(0.0, dtype=jnp.float32)
-    if (
-        distill_habit
-        and cfg.enable_habit
-        and cfg.efe_distill_weight > 0.0
-        and c_hab is not None
-        and phi is not None
-        and agent.habit_optim is not None
-        and agent.habit_config is not None
-    ):
-        c_hab, distill_loss = distill_efe_to_continuous_habit(
-            c_hab,
-            agent.habit_optim,
-            phi,
-            plan_c.action,
-            config=agent.habit_config,
-            distill_weight=float(cfg.efe_distill_weight),
-        )
-
-    action = (
-        jnp.clip((1.0 - float(cfg.habit_blend)) * plan_c.action + float(cfg.habit_blend) * habit_action, lo, hi)
-        if (habit_action is not None and float(cfg.habit_blend) > 0.0 and not deterministic)
-        else plan_c.action
-    )
-    ctrl = _encode_action_control(action, cfg, agent.action_dim)
-    next_state = eqx.tree_at(
-        lambda s: (s.continuous_habit, s.cont_plan_mean, s.prev_ctrl),
-        state,
-        (c_hab, plan_c.plan_mean, ctrl),
-        is_leaf=lambda x: x is None,
-    )
-    return next_state, action, {
-        "best_efe": plan_c.best_efe,
-        "distill_loss": distill_loss,
-        "plan": plan_c,
-    }
+    return jax.lax.cond(use_committed, _pop_committed, _run_replan, state)
 
 
 def _reconstruct_agent_config(raw: Mapping[str, Any]) -> PbnAgentConfig:
@@ -960,6 +1044,9 @@ def save_pbn_agent_checkpoint(
             "continuous_habit": state.continuous_habit,
             "cem_state": state.cem_state,
             "cont_plan_mean": state.cont_plan_mean,
+            "committed_plan": state.committed_plan,
+            "plan_steps_remaining": state.plan_steps_remaining,
+            "last_surprise_z": state.last_surprise_z,
             "prev_z": state.prev_z,
             "prev_ctrl": state.prev_ctrl,
             "prev_obs_err": state.prev_obs_err,
@@ -998,6 +1085,9 @@ def load_pbn_agent_checkpoint(
         "continuous_habit": agent.state.continuous_habit,
         "cem_state": agent.state.cem_state,
         "cont_plan_mean": agent.state.cont_plan_mean,
+        "committed_plan": agent.state.committed_plan,
+        "plan_steps_remaining": agent.state.plan_steps_remaining,
+        "last_surprise_z": agent.state.last_surprise_z,
         "prev_z": agent.state.prev_z,
         "prev_ctrl": agent.state.prev_ctrl,
         "prev_obs_err": agent.state.prev_obs_err,

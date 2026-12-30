@@ -1982,7 +1982,7 @@ def parse_args(argv: Optional[List[str]] = None) -> argparse.Namespace:
                    help="Online SIGReg mode (default: hybrid for 3-D conv frames; ema for minimal memory)")
     p.add_argument("--sigreg-weight", type=float, default=0.05,
                    help="Online SIGReg regularisation weight per PBN level (default: 0.05)")
-    p.add_argument("--memory-kind", choices=("dpc_cgc", "cgc", "gru", "tpch_memory", "titans_slot", "none"),
+    p.add_argument("--memory-kind", choices=("mamba3", "dpc_cgc", "cgc", "gru", "tpch_memory", "none"),
                    default="dpc_cgc",
                    help="PBN posterior-slot memory cell (default: dpc_cgc)")
     p.add_argument("--no-eligibility-traces", dest="enable_eligibility_traces", action="store_false",

@@ -62,7 +62,12 @@ from pc_nox.models.graph.policy import (
     shift_discrete_cem_state,
 )
 
-from .agentic import PbnMultiHorizonState, predict_pbn_multihorizon
+from .agentic import (
+    PbnMultiHorizonState,
+    _solve_continuous_efe_plan,
+    _solve_discrete_efe_plan,
+    predict_pbn_multihorizon,
+)
 from .memory_hierarchy import (
     PbnMemoryHierarchyConfig,
     PbnMemoryHierarchyState,
@@ -145,6 +150,18 @@ class PbnLatentEnsembleConfig:
         bootstrap_prob: Bernoulli bootstrap mask probability per member per tick
             (diversifies members online so epistemic disagreement stays calibrated).
         residual_latent: If True, predicts $\\hat{z}' = z + \\Delta z(z, u)$.
+        max_latent_rms: Optional smooth RMS ceiling on predicted `z_next` (default
+            `4.0`, matching Online SIGReg's $\\mathcal{N}(0, I)$ shell where typical
+            RMS is ~1.0). Prevents unbounded open-loop drift over long rollouts while
+            acting as a near-exact identity inside the normal operating range.
+            Set `<= 0` to disable.
+        replay_capacity: Fixed capacity of the internal Vitter reservoir buffer
+            storing past latent transitions `(z_prev, u, z_curr, intero)` to prevent
+            catastrophic forgetting when an agent dwells in one region (e.g. corner
+            pinning in continuous control). Set `0` to disable.
+        replay_batch_size: Number of replayed transitions mixed into each online
+            ensemble update when `replay_capacity > 0`.
+        replay_weight: Relative loss weight on replayed transitions vs live tick.
     """
 
     n_members: int = 4
@@ -158,6 +175,10 @@ class PbnLatentEnsembleConfig:
     var_init: float = 0.05
     bootstrap_prob: float = 0.85
     residual_latent: bool = True
+    max_latent_rms: float = 4.0
+    replay_capacity: int = 256
+    replay_batch_size: int = 4
+    replay_weight: float = 0.5
 
     def __post_init__(self):
         if self.n_members < 2:
@@ -189,6 +210,7 @@ class _LatentDynamicsMember(eqx.Module):
     log_var_min: float = eqx.field(static=True)
     log_var_max: float = eqx.field(static=True)
     residual_latent: bool = eqx.field(static=True)
+    max_latent_rms: float = eqx.field(static=True)
 
     def __init__(
         self,
@@ -201,6 +223,7 @@ class _LatentDynamicsMember(eqx.Module):
         var_max: float,
         var_init: float,
         residual_latent: bool,
+        max_latent_rms: float = 4.0,
         key: PRNGKeyArray,
     ):
         in_d = int(z_dim) + int(action_dim)
@@ -233,6 +256,7 @@ class _LatentDynamicsMember(eqx.Module):
         self.log_var_min = float(lv_min)
         self.log_var_max = float(lv_max)
         self.residual_latent = bool(residual_latent)
+        self.max_latent_rms = float(max_latent_rms)
 
     def __call__(self, z: Array, u: Optional[Array]) -> Tuple[Array, Array, Array]:
         inp = jnp.concatenate([z, u], axis=0) if (u is not None and u.size > 0) else z
@@ -245,6 +269,11 @@ class _LatentDynamicsMember(eqx.Module):
 
         dz = jnp.matmul(self.w_dz, h, precision=_HI) + self.b_dz
         z_next = (z + dz) if self.residual_latent else dz
+        if self.max_latent_rms > 0.0:
+            cap = jnp.asarray(self.max_latent_rms, dtype=z.dtype)
+            rms = jnp.sqrt(jnp.mean(z_next * z_next) + jnp.asarray(1e-8, dtype=z.dtype))
+            rms_capped = cap - jax.nn.softplus(4.0 * (cap - rms)) * 0.25
+            z_next = z_next * (rms_capped / rms)
         lv_raw = jnp.matmul(self.w_lv, h, precision=_HI) + self.b_lv
         log_var = self.log_var_min + (self.log_var_max - self.log_var_min) * jax.nn.sigmoid(lv_raw)
         if self.w_int is not None and self.b_int is not None:
@@ -260,6 +289,13 @@ class PbnLatentDynamicsEnsemble(eqx.Module):
     members: _LatentDynamicsMember  # batched along axis 0 with leading size E
     opt_state: Any
     steps: Array                    # () int32
+    rep_zp: Array                   # (C, z_dim) reservoir prev latents
+    rep_u: Array                    # (C, max(action_dim, 1)) reservoir actions
+    rep_zc: Array                   # (C, z_dim) reservoir next latents
+    rep_int: Array                  # (C, max(intero_dim, 1)) reservoir interos
+    rep_has_int: Array              # (C,) bool
+    rep_valid: Array                # (C,) bool
+    rep_seen: Array                 # () int32 total transitions seen
     z_dim: int = eqx.field(static=True)
     action_dim: int = eqx.field(static=True)
     intero_dim: int = eqx.field(static=True)
@@ -294,16 +330,27 @@ def init_pbn_latent_ensemble(
             var_max=config.var_max,
             var_init=config.var_init,
             residual_latent=config.residual_latent,
+            max_latent_rms=config.max_latent_rms,
             key=k,
         )
 
     members = jax.vmap(_build_one)(keys)
     optim = _make_ensemble_optim(config)
     opt_state = optim.init(eqx.filter(members, eqx.is_array))
+    cap = max(0, int(config.replay_capacity))
+    u_buf_d = max(int(action_dim), 1)
+    i_buf_d = max(int(intero_dim), 1)
     return PbnLatentDynamicsEnsemble(
         members=members,
         opt_state=opt_state,
         steps=jnp.asarray(0, dtype=jnp.int32),
+        rep_zp=jnp.zeros((cap, int(z_dim)), dtype=jnp.float32),
+        rep_u=jnp.zeros((cap, u_buf_d), dtype=jnp.float32),
+        rep_zc=jnp.zeros((cap, int(z_dim)), dtype=jnp.float32),
+        rep_int=jnp.zeros((cap, i_buf_d), dtype=jnp.float32),
+        rep_has_int=jnp.zeros((cap,), dtype=jnp.bool_),
+        rep_valid=jnp.zeros((cap,), dtype=jnp.bool_),
+        rep_seen=jnp.asarray(0, dtype=jnp.int32),
         z_dim=int(z_dim),
         action_dim=int(action_dim),
         intero_dim=int(intero_dim),
@@ -361,22 +408,63 @@ def update_pbn_latent_ensemble(
     )
 
     e_cnt = int(ens.config.n_members)
-    mask_raw = jr.bernoulli(key, float(ens.config.bootstrap_prob), shape=(e_cnt,)).astype(jnp.float32)
+    k_boot, k_rsamp, k_rwrite = jr.split(key, 3)
+    mask_raw = jr.bernoulli(k_boot, float(ens.config.bootstrap_prob), shape=(e_cnt,)).astype(jnp.float32)
     # Guarantee at least one member updates even on rare all-zero draws
     boot_w = jnp.where(jnp.sum(mask_raw) > 0.5, mask_raw, jnp.ones((e_cnt,), dtype=jnp.float32))
 
-    def loss_fn(members):
-        z_pred, lv_pred, int_pred = jax.vmap(lambda m: m(zp, u_in))(members)
+    cap = int(ens.config.replay_capacity)
+    rb = int(ens.config.replay_batch_size)
+    use_replay = (cap > 0) and (rb > 0) and (float(ens.config.replay_weight) > 0.0)
+    if use_replay:
+        n_valid = jnp.sum(ens.rep_valid.astype(jnp.int32))
+        upper = jnp.maximum(n_valid, jnp.asarray(1, dtype=jnp.int32))
+        r_idx = jr.randint(k_rsamp, (rb,), 0, upper)
+        r_zp = ens.rep_zp[r_idx]                              # (B, z_dim)
+        r_u = ens.rep_u[r_idx, : ens.action_dim] if ens.action_dim > 0 else None
+        r_zc = ens.rep_zc[r_idx]                              # (B, z_dim)
+        r_int = ens.rep_int[r_idx, : ens.intero_dim] if ens.intero_dim > 0 else None
+        r_has_int = ens.rep_has_int[r_idx].astype(jnp.float32)  # (B,)
+        r_mask = ens.rep_valid[r_idx].astype(jnp.float32)       # (B,)
+
+    def _single_transition_e_loss(members, z_in, u_arg, z_tgt, int_tgt, int_valid_f):
+        z_pred, lv_pred, int_pred = jax.vmap(lambda m: m(z_in, u_arg))(members)
         var_pred = jnp.exp(lv_pred)
-        sq_err = (z_pred - zc[None, :]) ** 2
-        nll_per_e = 0.5 * jnp.mean(sq_err / var_pred + lv_pred, axis=-1)  # (E,)
-        if has_int:
-            int_mse_e = jnp.mean((int_pred - i_tgt[None, :]) ** 2, axis=-1)
-            tot_e = nll_per_e + float(ens.config.intero_loss_weight) * int_mse_e
+        sq_err = (z_pred - z_tgt[None, :]) ** 2
+        nll_e = 0.5 * jnp.mean(sq_err / var_pred + lv_pred, axis=-1)  # (E,)
+        if ens.intero_dim > 0 and int_tgt is not None:
+            int_mse_e = jnp.mean((int_pred - int_tgt[None, :]) ** 2, axis=-1) * int_valid_f
+            tot_e = nll_e + float(ens.config.intero_loss_weight) * int_mse_e
         else:
             int_mse_e = jnp.zeros((e_cnt,), dtype=jnp.float32)
-            tot_e = nll_per_e
-        loss = jnp.sum(boot_w * tot_e) / jnp.maximum(jnp.sum(boot_w), 1.0)
+            tot_e = nll_e
+        return tot_e, z_pred, var_pred, int_mse_e
+
+    def loss_fn(members):
+        tot_e, z_pred, var_pred, int_mse_e = _single_transition_e_loss(
+            members, zp, u_in, zc, i_tgt, jnp.asarray(1.0 if has_int else 0.0, dtype=jnp.float32)
+        )
+        live_loss = jnp.sum(boot_w * tot_e) / jnp.maximum(jnp.sum(boot_w), 1.0)
+
+        if use_replay:
+            def _eval_rep(zp_b, u_b, zc_b, int_b, hi_b):
+                te, _, _, _ = _single_transition_e_loss(members, zp_b, u_b, zc_b, int_b, hi_b)
+                return jnp.sum(boot_w * te) / jnp.maximum(jnp.sum(boot_w), 1.0)
+
+            rep_losses = jax.vmap(
+                _eval_rep,
+                in_axes=(0, 0 if r_u is not None else None, 0, 0 if r_int is not None else None, 0),
+            )(r_zp, r_u, r_zc, r_int, r_has_int)
+            r_denom = jnp.sum(r_mask)
+            rep_loss = jnp.where(
+                r_denom > 0.5,
+                jnp.sum(r_mask * rep_losses) / jnp.maximum(r_denom, 1.0),
+                jnp.asarray(0.0, dtype=jnp.float32),
+            )
+            loss = live_loss + float(ens.config.replay_weight) * rep_loss
+        else:
+            loss = live_loss
+
         mean_pred = jnp.mean(z_pred, axis=0)
         ep_var = jnp.mean(jnp.var(z_pred, axis=0))
         al_var = jnp.mean(var_pred)
@@ -407,10 +495,48 @@ def update_pbn_latent_ensemble(
         opt_cand,
         ens.opt_state,
     )
+
+    # Unbiased Vitter reservoir write of current transition
+    if cap > 0:
+        seen = ens.rep_seen
+        is_filling = seen < jnp.asarray(cap, dtype=jnp.int32)
+        rand_slot = jr.randint(k_rwrite, (), 0, jnp.maximum(seen + 1, jnp.asarray(1, dtype=jnp.int32)))
+        do_write = gate & (is_filling | (rand_slot < jnp.asarray(cap, dtype=jnp.int32)))
+        slot = jnp.where(is_filling, seen, jnp.minimum(rand_slot, jnp.asarray(cap - 1, dtype=jnp.int32)))
+        u_pad = (
+            u_in
+            if (ens.action_dim > 0 and u_in is not None)
+            else jnp.zeros((1,), dtype=jnp.float32)
+        )
+        i_pad = (
+            i_tgt
+            if (has_int and i_tgt is not None)
+            else jnp.zeros((max(ens.intero_dim, 1),), dtype=jnp.float32)
+        )
+        rep_zp_n = jnp.where(do_write, ens.rep_zp.at[slot].set(zp), ens.rep_zp)
+        rep_u_n = jnp.where(do_write, ens.rep_u.at[slot].set(u_pad), ens.rep_u)
+        rep_zc_n = jnp.where(do_write, ens.rep_zc.at[slot].set(zc), ens.rep_zc)
+        rep_int_n = jnp.where(do_write, ens.rep_int.at[slot].set(i_pad), ens.rep_int)
+        rep_has_int_n = jnp.where(do_write, ens.rep_has_int.at[slot].set(jnp.asarray(has_int)), ens.rep_has_int)
+        rep_valid_n = jnp.where(do_write, ens.rep_valid.at[slot].set(jnp.asarray(True)), ens.rep_valid)
+        rep_seen_n = ens.rep_seen + gate.astype(jnp.int32)
+    else:
+        rep_zp_n, rep_u_n, rep_zc_n = ens.rep_zp, ens.rep_u, ens.rep_zc
+        rep_int_n, rep_has_int_n, rep_valid_n, rep_seen_n = (
+            ens.rep_int, ens.rep_has_int, ens.rep_valid, ens.rep_seen
+        )
+
     ens_next = PbnLatentDynamicsEnsemble(
         members=members_next,
         opt_state=opt_next,
         steps=ens.steps + gate.astype(jnp.int32),
+        rep_zp=rep_zp_n,
+        rep_u=rep_u_n,
+        rep_zc=rep_zc_n,
+        rep_int=rep_int_n,
+        rep_has_int=rep_has_int_n,
+        rep_valid=rep_valid_n,
+        rep_seen=rep_seen_n,
         z_dim=ens.z_dim,
         action_dim=ens.action_dim,
         intero_dim=ens.intero_dim,
@@ -500,12 +626,17 @@ def rollout_pbn_latent_imagination(
         t25_ok = jnp.asarray(False)
         h_vec0 = None
 
-    def scan_body(z_e_prev, u_step):
+    def scan_body(z_e_prev, inp):
+        u_step, step_idx = inp
         u_in = u_step if ens.action_dim > 0 else None
         z_next_e, lv_e, int_e = jax.vmap(lambda mem, ze: mem(ze, u_in))(ens.members, z_e_prev)
         alea_e = jnp.exp(lv_e)
 
         if use_hier:
+            # When the memory key includes recurrent state `h_vec`, `h_vec0` is only phase-valid
+            # at rollout step 0 (at h > 0, z has advanced while h_vec0 is frozen at t-1).
+            has_h_in_key = bool(hier_config.include_memory_state_in_key and h_vec0 is not None and h_vec0.size > 0)
+            step_mem_ok = (step_idx == 0) if has_h_in_key else jnp.asarray(True)
             z_mean_prev = jnp.mean(z_e_prev, axis=0)
             mkey = build_pbn_memory_key(z_mean_prev, u_in, model_for_key, hier_config, h_vec=h_vec0)
             t3 = query_whitened_sequence_memory(hier_state.wmcahn, mkey, hier_config.wmcahn_config)
@@ -515,18 +646,20 @@ def rollout_pbn_latent_imagination(
                 if use_pk
                 else None
             )
-            u_t3 = jnp.asarray(hier_config.enable_wmcahn) & t3.hit & (
+            u_t3 = step_mem_ok & jnp.asarray(hier_config.enable_wmcahn) & t3.hit & (
                 t3_base_ok if hier_config.adaptive_tier3_trust else jnp.asarray(True)
             )
-            u_t25 = (~u_t3) & t25_ok
-            u_t2 = (~u_t3) & (~u_t25) & t2_ok & t2.ready
+            u_t25 = step_mem_ok & (~u_t3) & t25_ok
+            u_t2 = step_mem_ok & (~u_t3) & (~u_t25) & t2_ok & t2.ready
             z_rec = jnp.where(u_t3, t3.value, jnp.where(u_t25, pk.value if pk is not None else t2.value, t2.value))
             b_val = jnp.where(u_t3, 0.35, jnp.where(u_t25 | u_t2, 0.20, 0.0))
             z_next_e = (1.0 - b_val) * z_next_e + b_val * z_rec[None, :]
 
         return z_next_e, (z_next_e, alea_e, int_e)
 
-    _, (z_traj, alea_traj, int_traj) = jax.lax.scan(scan_body, z_e0, ctrl_arr)
+    _, (z_traj, alea_traj, int_traj) = jax.lax.scan(
+        scan_body, z_e0, (ctrl_arr, jnp.arange(h_int, dtype=jnp.int32))
+    )
     # Transpose (H, E, D) -> (E, H, D)
     z_p = jnp.swapaxes(z_traj, 0, 1)
     alea_p = jnp.swapaxes(alea_traj, 0, 1)
@@ -755,69 +888,25 @@ def plan_pbn_latent_discrete_efe(
 
         return jax.vmap(eval_one)(ctrl_seqs)
 
-    use_exact = (n_act ** h_int) <= int(max_exact_policies)
-    k_plan, k_act = jr.split(key)
-
-    if use_exact:
-        seqs = enumerate_discrete_sequences(n_act, h_int)
-        efes = eval_sequences(seqs)
-        next_cem = cem_state
-    else:
-        st_cem = (
-            shift_discrete_cem_state(cem_state)
-            if cem_state is not None
-            else init_discrete_cem_state(n_act, h_int)
-        )
-        probs = st_cem.proposal_probs
-        iter_keys = jr.split(k_plan, max(1, int(n_cem_iters)))
-        seqs = jnp.zeros((int(n_cem_samples), h_int), dtype=jnp.int32)
-        efes = None
-        for i in range(max(1, int(n_cem_iters))):
-            logits = jnp.log(jnp.maximum(probs, 1e-6))
-            step_keys = jr.split(iter_keys[i], h_int)
-            sampled = jax.vmap(
-                lambda k_h, l_h: jr.categorical(k_h, l_h, shape=(int(n_cem_samples),))
-            )(step_keys, logits).T
-            seqs = jnp.where(st_cem.initialized, sampled.at[0].set(st_cem.prev_best_seq), sampled)
-            efes = eval_sequences(seqs)
-            elite_idx = jnp.argsort(efes.total_efe)[: min(int(n_cem_elites), int(n_cem_samples))]
-            elites = seqs[elite_idx]
-            elite_oh = jax.nn.one_hot(elites, n_act, dtype=jnp.float32)
-            probs = 0.5 * probs + 0.5 * jnp.mean(elite_oh, axis=0)
-            probs = jnp.clip(probs, 0.02, 1.0)
-            probs = probs / jnp.sum(probs, axis=-1, keepdims=True)
-        best_i = jnp.argmin(efes.total_efe)
-        next_cem = DiscreteCEMState(
-            proposal_probs=probs,
-            prev_best_seq=seqs[best_i],
-            initialized=jnp.asarray(True),
-        )
-
-    log_q_pi = -float(beta) * efes.total_efe
-    if habit_logits is not None:
-        hl = jnp.asarray(habit_logits, dtype=log_q_pi.dtype)
-        log_q_pi = log_q_pi + hl[seqs[:, 0]]
-    q_pi = jax.nn.softmax(log_q_pi)
-    first_oh = jax.nn.one_hot(seqs[:, 0], n_act, dtype=q_pi.dtype)
-    q_a0 = jnp.matmul(q_pi, first_oh, precision=_HI)
-    q_a0 = q_a0 / jnp.maximum(jnp.sum(q_a0), 1e-8)
-
-    mean_efe = jnp.mean(efes.total_efe)
-    act_counts = jnp.sum(first_oh, axis=0)
-    act_sums = jnp.matmul(efes.total_efe, first_oh, precision=_HI)
-    action_efe = jnp.where(act_counts > 0.0, act_sums / jnp.maximum(act_counts, 1.0), mean_efe)
-
-    best_idx = jnp.argmin(efes.total_efe)
-    chosen = (
-        jnp.argmax(q_a0).astype(jnp.int32)
-        if deterministic
-        else jr.categorical(k_act, jnp.log(jnp.maximum(q_a0, 1e-8))).astype(jnp.int32)
+    chosen, q_a0, best_seq, best_efe, next_cem, action_efe = _solve_discrete_efe_plan(
+        lambda seqs, _k: eval_sequences(seqs),
+        num_actions=n_act,
+        horizon=h_int,
+        beta=beta,
+        max_exact_policies=max_exact_policies,
+        n_cem_samples=n_cem_samples,
+        n_cem_elites=n_cem_elites,
+        n_cem_iters=n_cem_iters,
+        cem_state=cem_state,
+        deterministic=deterministic,
+        habit_logits=habit_logits,
+        key=key,
     )
     return PbnLatentDiscretePlanResult(
         action=chosen,
         action_probs=q_a0,
-        best_sequence=seqs[best_idx],
-        best_efe=jax.tree_util.tree_map(lambda a: a[best_idx], efes),
+        best_sequence=best_seq,
+        best_efe=best_efe,
         cem_state=next_cem,
         action_efe=action_efe,
     )
@@ -866,14 +955,6 @@ def plan_pbn_latent_continuous_efe(
     if act_dim <= 0:
         raise ValueError("plan_pbn_latent_continuous_efe requires ens.action_dim > 0")
     h_int = int(horizon)
-    low = jnp.asarray(action_low, dtype=jnp.float32)
-    high = jnp.asarray(action_high, dtype=jnp.float32)
-    mean = (
-        jnp.zeros((h_int, act_dim), dtype=jnp.float32)
-        if init_mean is None
-        else jnp.broadcast_to(jnp.asarray(init_mean, dtype=jnp.float32), (h_int, act_dim))
-    )
-    std = jnp.broadcast_to(jnp.asarray(init_std, dtype=jnp.float32), (h_int, act_dim))
 
     def eval_batch(c_seqs: Array) -> PbnLatentEFEBreakdown:
         def eval_one(c_seq):
@@ -904,30 +985,24 @@ def plan_pbn_latent_continuous_efe(
 
         return jax.vmap(eval_one)(c_seqs)
 
-    iter_keys = jr.split(key, max(1, int(n_iters)))
-    best_seq = mean
-    best_efe = None
-    n_el = min(int(n_elites), int(n_samples))
-    for i in range(max(1, int(n_iters))):
-        eps = jr.normal(iter_keys[i], (int(n_samples), h_int, act_dim), dtype=jnp.float32)
-        cand = jnp.clip(mean[None, :, :] + std[None, :, :] * eps, low, high)
-        cand = cand.at[0].set(jnp.clip(mean, low, high))
-        efes = eval_batch(cand)
-        elite_idx = jnp.argsort(efes.total_efe)[:n_el]
-        elites = cand[elite_idx]
-        elite_g = efes.total_efe[elite_idx]
-        # Importance-weighted MPPI-style CEM update (focuses sharper on lowest-EFE elites)
-        w_el = jax.nn.softmax(-float(beta_elite) * (elite_g - jnp.min(elite_g)))
-        w_mean = jnp.sum(w_el[:, None, None] * elites, axis=0)
-        w_var = jnp.sum(w_el[:, None, None] * ((elites - w_mean[None, :, :]) ** 2), axis=0)
-        mean = 0.25 * mean + 0.75 * w_mean
-        std = jnp.maximum(0.25 * std + 0.75 * jnp.sqrt(w_var + 1e-6), 0.04)
-        best_i = elite_idx[0]
-        best_seq = cand[best_i]
-        best_efe = jax.tree_util.tree_map(lambda a: a[best_i], efes)
-
+    action, mean, std, best_seq, best_efe = _solve_continuous_efe_plan(
+        lambda c_seqs, _k: eval_batch(c_seqs),
+        horizon=h_int,
+        action_dim=act_dim,
+        action_low=action_low,
+        action_high=action_high,
+        n_samples=n_samples,
+        n_elites=n_elites,
+        n_iters=n_iters,
+        init_mean=init_mean,
+        init_std=init_std,
+        beta_elite=beta_elite,
+        min_std=0.04,
+        ema_alpha=0.75,
+        key=key,
+    )
     return PbnLatentContinuousPlanResult(
-        action=best_seq[0],
+        action=action,
         plan_mean=mean,
         plan_std=std,
         best_sequence=best_seq,

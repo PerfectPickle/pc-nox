@@ -16,22 +16,25 @@ Cells may also implement:
 Built-in memory kinds:
   * `"cgc"`         : Continuous Gated Cell (Gütlin et al., 2026, p. 16), with
                       optional local e-prop eligibility trace support.
+  * `"mamba3"`      : Mamba-3 Oscillatory Trapezoidal SSM cell (Lahoti et al.,
+                      ICLR 2026; Liang & Song, 2026): data-dependent 2x2
+                      complex rotary transitions $\\rho_t R(\\theta_t)$ (underdamped
+                      oscillatory state tracking + bounded state accumulation),
+                      exponential-trapezoidal input discretization $\\lambda_t$,
+                      BC-RMSNorm with all-ones biases, action conditioning, and
+                      exact 2x2-block rotational e-prop eligibility traces!
   * `"dpc_cgc"`     : Multi-timescale DPC-Modulated CGC: analytically derived
                       log-spaced gate biases (`auto_cgc_gate_biases`) +
                       multiplicative DPC transition modulation (`HyperNet` +
                       `ModulatedLinear`) driven by `control_input` (actions)
-                      and/or top-down `context`, + exact local e-prop/tPC-E
-                      eligibility traces!
+                      and/or top-down `context`, + full gated local e-prop/tPC-E
+                      eligibility traces on input and gate weights!
   * `"gru"`         : Channel-wise GRU cell with residual output projection.
   * `"tpch_memory"` : Compact temporal `GraphModel` (`tPC-H` with log-spaced
                       leaky `tpch_control -> tpch_obs`) embedded directly inside
                       PBN's posterior memory slot! Performs fast local PC
                       settling (`settle_scan`), emits its local VFE as an aux
                       loss, and outputs a predictive dynamical prior.
-  * `"titans_slot"` : In-slot Titans + HOPE Continuum Neural Memory
-                      (`TitansHopeMemoryState`, multi-frequency CMS `(1, 4, 16)`
-                      with surprise-momentum & adaptive forgetting), updated
-                      100% online at test time with zero outer backprop.
   * `"none"` / `"identity"`: Stateless pass-through (used in `PBN classic PC`).
 
 Register custom memory cells via `@register_memory("my_cell", state_shape=...)`.
@@ -44,20 +47,11 @@ import zlib
 
 import equinox as eqx
 import jax
-import jax.flatten_util
 import jax.nn as jnn
 import jax.numpy as jnp
 import jax.random as jr
 import optax
 from jaxtyping import Array, PRNGKeyArray
-
-from pc_nox.memory.titans_hope import (
-    TitansHopeConfig,
-    init_titans_hope_memory,
-    query_titans_hope_memory,
-    resolve_titans_config,
-    update_titans_hope_memory,
-)
 from pc_nox.models.graph.config import GraphModelConfig, NodeSpec
 from pc_nox.models.graph.model import GraphModel
 from pc_nox.models.graph.nodes.modulation import (
@@ -97,10 +91,32 @@ def _broadcast_channel(v: Array, target_ndim: int) -> Array:
     return jnp.reshape(v, (-1,) + (1,) * (target_ndim - 1))
 
 
+def _rms_norm_channel(x: Array, eps: float = 1e-5) -> Array:
+    """Channel-wise RMS normalisation along axis 0 for any tensor rank."""
+    rms = jnp.sqrt(jnp.mean(x * x, axis=0, keepdims=True) + jnp.asarray(eps, dtype=x.dtype))
+    return x / rms
+
+
+def _apply_rotary_2d(v: Array, cos_t: Array, sin_t: Array, n_pairs: int) -> Array:
+    """Apply block-diagonal 2x2 rotation `R(theta)` to the first `2 * n_pairs` channels along axis 0."""
+    if n_pairs <= 0:
+        return v
+    even = v[0 : 2 * n_pairs : 2]
+    odd = v[1 : 2 * n_pairs : 2]
+    rot_even = cos_t * even - sin_t * odd
+    rot_odd = sin_t * even + cos_t * odd
+    stacked = jnp.stack([rot_even, rot_odd], axis=1)
+    rot_part = jnp.reshape(stacked, (2 * n_pairs,) + v.shape[1:])
+    if 2 * n_pairs == v.shape[0]:
+        return rot_part
+    return jnp.concatenate([rot_part, v[2 * n_pairs :]], axis=0)
+
+
 class MemoryCellBase(eqx.Module):
     """Base interface for all PBN posterior-pathway memory cells."""
 
     supports_trace: bool = eqx.field(static=True, default=False)
+    handles_dh_probe: bool = eqx.field(static=True, default=False)
 
     def __call__(
         self,
@@ -141,6 +157,23 @@ class MemoryCellBase(eqx.Module):
 
     def trace_param_shapes(self) -> Tuple[Tuple[str, Tuple[int, ...], bool], ...]:
         """Return `(attr_name, shape, is_bias)` tuples for e-prop traced parameters."""
+        return ()
+
+    def update_trace(
+        self,
+        prev_trace: Tuple[Array, ...],
+        trace_info: Tuple[Array, ...],
+    ) -> Tuple[Array, ...]:
+        """Advance local e-prop eligibility traces by one tick (zero BPTT)."""
+        return prev_trace
+
+    def trace_grad_augmentation(
+        self,
+        delta_vec: Array,
+        prev_trace: Tuple[Array, ...],
+        trace_info: Tuple[Array, ...],
+    ) -> Tuple[Tuple[str, Array], ...]:
+        """Return `(param_attr_name, historical_grad_delta)` pairs from past traces."""
         return ()
 
 
@@ -217,6 +250,57 @@ class ContinuousGatedCell(MemoryCellBase):
         return (
             ("w_in", self.w_in.shape, False),
             ("b_in", self.b_in.shape, True),
+            ("w_gate_h", self.w_gate_h.shape, False),
+            ("w_gate_x", self.w_gate_x.shape, False),
+            ("b_gate", self.b_gate.shape, True),
+        )
+
+    def update_trace(
+        self,
+        prev_trace: Tuple[Array, ...],
+        trace_info: Tuple[Array, ...],
+    ) -> Tuple[Array, ...]:
+        keep_bar = jax.lax.stop_gradient(trace_info[0])
+        g_bar = jax.lax.stop_gradient(trace_info[1])
+        x_bar = jax.lax.stop_gradient(trace_info[2])
+        if len(trace_info) >= 6 and len(prev_trace) == 5:
+            psi_bar = jax.lax.stop_gradient(trace_info[3])
+            ht_bar = jax.lax.stop_gradient(trace_info[4])
+            xp_bar = jax.lax.stop_gradient(trace_info[5])
+            e_wi, e_bi, e_wgh, e_wgx, e_bg = prev_trace
+            return (
+                keep_bar[:, None] * e_wi + g_bar[:, None] * x_bar[None, :],
+                keep_bar * e_bi + g_bar,
+                keep_bar[:, None] * e_wgh + psi_bar[:, None] * ht_bar[None, :],
+                keep_bar[:, None] * e_wgx + psi_bar[:, None] * xp_bar[None, :],
+                keep_bar * e_bg + psi_bar,
+            )
+        e_wi, e_bi = prev_trace[0], prev_trace[1]
+        return (
+            keep_bar[:, None] * e_wi + g_bar[:, None] * x_bar[None, :],
+            keep_bar * e_bi + g_bar,
+        )
+
+    def trace_grad_augmentation(
+        self,
+        delta_vec: Array,
+        prev_trace: Tuple[Array, ...],
+        trace_info: Tuple[Array, ...],
+    ) -> Tuple[Tuple[str, Array], ...]:
+        keep_bar = jax.lax.stop_gradient(trace_info[0])
+        if len(prev_trace) == 5:
+            e_wi, e_bi, e_wgh, e_wgx, e_bg = prev_trace
+            return (
+                ("w_in", delta_vec[:, None] * (keep_bar[:, None] * e_wi)),
+                ("b_in", delta_vec * (keep_bar * e_bi)),
+                ("w_gate_h", delta_vec[:, None] * (keep_bar[:, None] * e_wgh)),
+                ("w_gate_x", delta_vec[:, None] * (keep_bar[:, None] * e_wgx)),
+                ("b_gate", delta_vec * (keep_bar * e_bg)),
+            )
+        e_wi, e_bi = prev_trace[0], prev_trace[1]
+        return (
+            ("w_in", delta_vec[:, None] * (keep_bar[:, None] * e_wi)),
+            ("b_in", delta_vec * (keep_bar * e_bi)),
         )
 
     def call_with_aux(
@@ -238,7 +322,15 @@ class ContinuousGatedCell(MemoryCellBase):
         h_next = eff_keep * h_prev + gate * x_proj
         delta = _channel_linear(self.w_out, self.b_out, h_next)
         out = (x + delta) if self.residual else delta
-        trace_info = (_spatial_mean(eff_keep), _spatial_mean(gate), _spatial_mean(x))
+        psi = gate * (1.0 - gate) * (x_proj - h_prev)
+        trace_info = (
+            _spatial_mean(eff_keep),
+            _spatial_mean(gate),
+            _spatial_mean(x),
+            _spatial_mean(psi),
+            _spatial_mean(h_prev),
+            _spatial_mean(x_proj),
+        )
         return out, h_next, jnp.asarray(0.0, dtype=x.dtype), trace_info
 
     def __call__(
@@ -369,6 +461,57 @@ class DpcGatedCell(MemoryCellBase):
         return (
             ("w_in", self.w_in.shape, False),
             ("b_in", self.b_in.shape, True),
+            ("w_gate_h", self.w_gate_h.shape, False),
+            ("w_gate_x", self.w_gate_x.shape, False),
+            ("b_gate", self.b_gate.shape, True),
+        )
+
+    def update_trace(
+        self,
+        prev_trace: Tuple[Array, ...],
+        trace_info: Tuple[Array, ...],
+    ) -> Tuple[Array, ...]:
+        keep_bar = jax.lax.stop_gradient(trace_info[0])
+        g_bar = jax.lax.stop_gradient(trace_info[1])
+        x_bar = jax.lax.stop_gradient(trace_info[2])
+        if len(trace_info) >= 6 and len(prev_trace) == 5:
+            psi_bar = jax.lax.stop_gradient(trace_info[3])
+            ht_bar = jax.lax.stop_gradient(trace_info[4])
+            xp_bar = jax.lax.stop_gradient(trace_info[5])
+            e_wi, e_bi, e_wgh, e_wgx, e_bg = prev_trace
+            return (
+                keep_bar[:, None] * e_wi + g_bar[:, None] * x_bar[None, :],
+                keep_bar * e_bi + g_bar,
+                keep_bar[:, None] * e_wgh + psi_bar[:, None] * ht_bar[None, :],
+                keep_bar[:, None] * e_wgx + psi_bar[:, None] * xp_bar[None, :],
+                keep_bar * e_bg + psi_bar,
+            )
+        e_wi, e_bi = prev_trace[0], prev_trace[1]
+        return (
+            keep_bar[:, None] * e_wi + g_bar[:, None] * x_bar[None, :],
+            keep_bar * e_bi + g_bar,
+        )
+
+    def trace_grad_augmentation(
+        self,
+        delta_vec: Array,
+        prev_trace: Tuple[Array, ...],
+        trace_info: Tuple[Array, ...],
+    ) -> Tuple[Tuple[str, Array], ...]:
+        keep_bar = jax.lax.stop_gradient(trace_info[0])
+        if len(prev_trace) == 5:
+            e_wi, e_bi, e_wgh, e_wgx, e_bg = prev_trace
+            return (
+                ("w_in", delta_vec[:, None] * (keep_bar[:, None] * e_wi)),
+                ("b_in", delta_vec * (keep_bar * e_bi)),
+                ("w_gate_h", delta_vec[:, None] * (keep_bar[:, None] * e_wgh)),
+                ("w_gate_x", delta_vec[:, None] * (keep_bar[:, None] * e_wgx)),
+                ("b_gate", delta_vec * (keep_bar * e_bg)),
+            )
+        e_wi, e_bi = prev_trace[0], prev_trace[1]
+        return (
+            ("w_in", delta_vec[:, None] * (keep_bar[:, None] * e_wi)),
+            ("b_in", delta_vec * (keep_bar * e_bi)),
         )
 
     def call_with_aux(
@@ -434,7 +577,15 @@ class DpcGatedCell(MemoryCellBase):
             efference = self.ctrl_out(jnp.reshape(control_input, (self.action_dim,)))
             delta = delta + _broadcast_channel(efference, delta.ndim)
         out = (x + delta) if self.residual else delta
-        trace_info = (_spatial_mean(eff_keep), _spatial_mean(gate), _spatial_mean(x))
+        psi = gate * (1.0 - gate) * (x_proj - h_trans)
+        trace_info = (
+            _spatial_mean(eff_keep),
+            _spatial_mean(gate),
+            _spatial_mean(x),
+            _spatial_mean(psi),
+            _spatial_mean(h_trans),
+            _spatial_mean(x_proj),
+        )
         return out, h_next, jnp.asarray(0.0, dtype=x.dtype), trace_info
 
     def __call__(
@@ -518,6 +669,350 @@ class ChannelGRUCell(MemoryCellBase):
         h_next = (1.0 - z) * h_prev + z * n
         delta = _channel_linear(self.w_out, self.b_out, h_next)
         out = (x + delta) if self.residual else delta
+        return out, h_next
+
+
+class Mamba3OscillatoryCell(MemoryCellBase):
+    r"""Mamba-3-inspired Oscillatory Trapezoidal SSM posterior memory cell (`"mamba3"`).
+
+    Distills the three core dynamical principles from **Mamba-3** (Lahoti et al.,
+    ICLR 2026) and **Understanding Mamba-3 Through Oscillatory Dynamics**
+    (Liang & Song, 2026) directly into PBN's strictly-local online memory slot:
+      1. **Underdamped Complex / 2x2 Rotational State Tracking:**
+         Pairs the first `2 * n_pairs` state coordinates into 2-D rotary
+         oscillators with data-dependent phase increments $\theta_t \in (-\pi, \pi)$
+         and shared per-pair radial decay $\rho_t \in (0, 0.995)$:
+         $$\bar{A}_t = \rho_t R(\theta_t), \qquad R(\theta_t) = \begin{bmatrix}\cos\theta_t & -\sin\theta_t \\ \sin\theta_t & \cos\theta_t\end{bmatrix},$$
+         while keeping the remaining `mem_dim - 2 * n_pairs` channels as
+         monotonic real retention units (`rotary_fraction=0.5` default).
+         Rotational evolution unlocks cyclic/modular state tracking (parity,
+         periodic phases) AND moderates constructive state-norm growth under
+         persistent forcing ($\|z_\infty\| = \|u\| / |1 - \rho e^{i\theta}|$).
+      2. **Exponential-Trapezoidal Discretization (`trapezoidal=True`):**
+         $$h_t = \rho_t \mathcal{R}_t h_{t-1} + (1 - \lambda_t)\,\rho_t \mathcal{R}_t u_{t-1} + \lambda_t u_t,
+           \qquad \lambda_t = \sigma(W_\lambda x_t + b_\lambda),$$
+         acting as an implicit width-2 data-dependent temporal convolution.
+      3. **BC-RMSNorm + All-Ones Channel Scale & Exact Rotational e-prop:**
+         RMS-normalises both write (`u_t`) and readout (`h_t`) with learnable
+         all-ones scales (`gamma_b`, `gamma_c`) for phase-consistent long-horizon
+         readout, and maintains exact 2x2-block-rotated local eligibility traces
+         on `(w_in, b_in, w_theta_x, b_theta)` with zero BPTT!
+    """
+
+    w_in: Array
+    b_in: Array
+    gamma_b: Array
+    w_rho_x: Array
+    b_rho: Array
+    w_theta_x: Array
+    b_theta: Array
+    w_lam_x: Array
+    b_lam: Array
+    gamma_c: Array
+    w_out: Array
+    b_out: Array
+    ctrl_in: Optional[eqx.nn.Linear]
+    ctrl_theta: Optional[eqx.nn.Linear]
+    ctrl_rho: Optional[eqx.nn.Linear]
+    ctrl_out: Optional[eqx.nn.Linear]
+    mem_dim: int = eqx.field(static=True)
+    n_pairs: int = eqx.field(static=True)
+    action_dim: int = eqx.field(static=True)
+    trapezoidal: bool = eqx.field(static=True)
+    residual: bool = eqx.field(static=True)
+    supports_trace: bool = eqx.field(static=True)
+    handles_dh_probe: bool = eqx.field(static=True)
+
+    def __init__(
+        self,
+        latent_shape: Tuple[int, ...],
+        *,
+        key: PRNGKeyArray,
+        mem_dim: int = 32,
+        action_dim: int = 0,
+        max_horizon: float = 32.0,
+        rotary_fraction: float = 0.5,
+        trapezoidal: bool = True,
+        residual: bool = True,
+    ):
+        c = latent_shape[0]
+        m = int(mem_dim)
+        if m <= 0:
+            raise ValueError(f"mem_dim must be positive, got {mem_dim!r}")
+        rf = float(rotary_fraction)
+        if not (0.0 <= rf <= 1.0):
+            raise ValueError(f"rotary_fraction must be in [0, 1], got {rotary_fraction!r}")
+        n_pairs = int((m * rf) // 2)
+        act_d = int(action_dim)
+
+        keys = jr.split(key, 10)
+        self.w_in = _init_weight(c, m, keys[0])
+        self.b_in = jnp.zeros((m,), dtype=jnp.float32)
+        self.gamma_b = jnp.ones((m,), dtype=jnp.float32)
+
+        # Retention rho_t: shared per rotary pair (n_pairs) + individual for real channels (m - 2*n_pairs)
+        n_rho = n_pairs + (m - 2 * n_pairs)
+        self.w_rho_x = _init_weight(c, n_rho, keys[1], scale=0.1 / (c ** 0.5))
+        # Negate gate biases because auto_cgc_gate_biases returns logit(1 - rho)
+        self.b_rho = -auto_cgc_gate_biases(n_rho, max_horizon=max_horizon)
+
+        # Data-dependent phase angles theta_t in (-pi, pi) for rotary pairs
+        if n_pairs > 0:
+            self.w_theta_x = _init_weight(c, n_pairs, keys[2], scale=0.2 / (c ** 0.5))
+            if n_pairs == 1:
+                init_th = jnp.array([0.25], dtype=jnp.float32)
+            else:
+                init_th = jnp.geomspace(0.03, 0.6, n_pairs).astype(jnp.float32)
+            self.b_theta = jnp.arctanh(jnp.clip(init_th, -0.95, 0.95))
+        else:
+            self.w_theta_x = jnp.zeros((0, c), dtype=jnp.float32)
+            self.b_theta = jnp.zeros((0,), dtype=jnp.float32)
+
+        # Exponential-trapezoidal blending gate lambda_t (init ~ 0.65 favouring current input)
+        self.w_lam_x = _init_weight(c, m, keys[3], scale=0.1 / (c ** 0.5))
+        self.b_lam = jnp.full((m,), 0.6, dtype=jnp.float32)
+
+        # Phase-consistent readout with BC-RMSNorm + all-ones scale (Mamba-3 Table 10)
+        self.gamma_c = jnp.ones((m,), dtype=jnp.float32)
+        self.w_out = _init_weight(m, c, keys[4], scale=0.25 / (m ** 0.5))
+        self.b_out = jnp.zeros((c,), dtype=jnp.float32)
+
+        if act_d > 0:
+            ci = eqx.nn.Linear(act_d, m, use_bias=False, key=keys[5])
+            self.ctrl_in = eqx.tree_at(
+                lambda l: l.weight, ci, jr.normal(keys[5], ci.weight.shape) * (0.2 / (act_d ** 0.5))
+            )
+            if n_pairs > 0:
+                ct = eqx.nn.Linear(act_d, n_pairs, use_bias=False, key=keys[6])
+                self.ctrl_theta = eqx.tree_at(
+                    lambda l: l.weight, ct, jr.normal(keys[6], ct.weight.shape) * (0.25 / (act_d ** 0.5))
+                )
+            else:
+                self.ctrl_theta = None
+            cr = eqx.nn.Linear(act_d, n_rho, use_bias=False, key=keys[7])
+            self.ctrl_rho = eqx.tree_at(
+                lambda l: l.weight, cr, jr.normal(keys[7], cr.weight.shape) * (0.1 / (act_d ** 0.5))
+            )
+            co = eqx.nn.Linear(act_d, c, use_bias=False, key=keys[8])
+            self.ctrl_out = eqx.tree_at(lambda l: l.weight, co, jnp.zeros_like(co.weight))
+        else:
+            self.ctrl_in = None
+            self.ctrl_theta = None
+            self.ctrl_rho = None
+            self.ctrl_out = None
+
+        self.mem_dim = m
+        self.n_pairs = n_pairs
+        self.action_dim = act_d
+        self.trapezoidal = bool(trapezoidal)
+        self.residual = bool(residual)
+        self.supports_trace = True
+        self.handles_dh_probe = True
+
+    def _expand_rho(self, rho_raw: Array) -> Array:
+        """Broadcast shared per-pair radial retention `rho` to all `mem_dim` channels."""
+        if self.n_pairs == 0:
+            return rho_raw
+        pair_rho = jnp.repeat(rho_raw[: self.n_pairs], 2, axis=0)
+        if 2 * self.n_pairs == self.mem_dim:
+            return pair_rho
+        return jnp.concatenate([pair_rho, rho_raw[self.n_pairs :]], axis=0)
+
+    def trace_param_shapes(self) -> Tuple[Tuple[str, Tuple[int, ...], bool], ...]:
+        shapes: Tuple[Tuple[str, Tuple[int, ...], bool], ...] = (
+            ("w_in", self.w_in.shape, False),
+            ("b_in", self.b_in.shape, True),
+        )
+        if self.n_pairs > 0:
+            shapes = shapes + (
+                ("w_theta_x", (2, self.n_pairs, self.w_theta_x.shape[1]), False),
+                ("b_theta", (2, self.n_pairs), True),
+            )
+        return shapes
+
+    def update_trace(
+        self,
+        prev_trace: Tuple[Array, ...],
+        trace_info: Tuple[Array, ...],
+    ) -> Tuple[Array, ...]:
+        rho_bar = jax.lax.stop_gradient(trace_info[0])
+        cos_bar = jax.lax.stop_gradient(trace_info[1])
+        sin_bar = jax.lax.stop_gradient(trace_info[2])
+        lam_bar = jax.lax.stop_gradient(trace_info[3])
+        x_bar = jax.lax.stop_gradient(trace_info[4])
+        u_scale = jax.lax.stop_gradient(trace_info[5])
+
+        e_wi, e_bi = prev_trace[0], prev_trace[1]
+        rot_ew = _apply_rotary_2d(e_wi, cos_bar[:, None], sin_bar[:, None], self.n_pairs)
+        rot_eb = _apply_rotary_2d(e_bi, cos_bar, sin_bar, self.n_pairs)
+        write_w = (lam_bar * u_scale)[:, None] * x_bar[None, :]
+        write_b = lam_bar * u_scale
+        e_wi_next = rho_bar[:, None] * rot_ew + write_w
+        e_bi_next = rho_bar * rot_eb + write_b
+
+        if self.n_pairs > 0 and len(prev_trace) == 4:
+            psi_th_r = jax.lax.stop_gradient(trace_info[6])
+            psi_th_i = jax.lax.stop_gradient(trace_info[7])
+            rho_p = rho_bar[0 : 2 * self.n_pairs : 2]
+            e_wth, e_bth = prev_trace[2], prev_trace[3]
+            ew_r = rho_p[:, None] * (cos_bar[:, None] * e_wth[0] - sin_bar[:, None] * e_wth[1]) + psi_th_r[:, None] * x_bar[None, :]
+            ew_i = rho_p[:, None] * (sin_bar[:, None] * e_wth[0] + cos_bar[:, None] * e_wth[1]) + psi_th_i[:, None] * x_bar[None, :]
+            eb_r = rho_p * (cos_bar * e_bth[0] - sin_bar * e_bth[1]) + psi_th_r
+            eb_i = rho_p * (sin_bar * e_bth[0] + cos_bar * e_bth[1]) + psi_th_i
+            return (e_wi_next, e_bi_next, jnp.stack([ew_r, ew_i], axis=0), jnp.stack([eb_r, eb_i], axis=0))
+        return (e_wi_next, e_bi_next)
+
+    def trace_grad_augmentation(
+        self,
+        delta_vec: Array,
+        prev_trace: Tuple[Array, ...],
+        trace_info: Tuple[Array, ...],
+    ) -> Tuple[Tuple[str, Array], ...]:
+        dh = delta_vec[: self.mem_dim]
+        rho_bar = jax.lax.stop_gradient(trace_info[0])
+        cos_bar = jax.lax.stop_gradient(trace_info[1])
+        sin_bar = jax.lax.stop_gradient(trace_info[2])
+
+        e_wi, e_bi = prev_trace[0], prev_trace[1]
+        rot_ew = rho_bar[:, None] * _apply_rotary_2d(e_wi, cos_bar[:, None], sin_bar[:, None], self.n_pairs)
+        rot_eb = rho_bar * _apply_rotary_2d(e_bi, cos_bar, sin_bar, self.n_pairs)
+        aug: Tuple[Tuple[str, Array], ...] = (
+            ("w_in", dh[:, None] * rot_ew),
+            ("b_in", dh * rot_eb),
+        )
+        if self.n_pairs > 0 and len(prev_trace) == 4:
+            rho_p = rho_bar[0 : 2 * self.n_pairs : 2]
+            dh_r = dh[0 : 2 * self.n_pairs : 2]
+            dh_i = dh[1 : 2 * self.n_pairs : 2]
+            e_wth, e_bth = prev_trace[2], prev_trace[3]
+            rw_r = rho_p[:, None] * (cos_bar[:, None] * e_wth[0] - sin_bar[:, None] * e_wth[1])
+            rw_i = rho_p[:, None] * (sin_bar[:, None] * e_wth[0] + cos_bar[:, None] * e_wth[1])
+            rb_r = rho_p * (cos_bar * e_bth[0] - sin_bar * e_bth[1])
+            rb_i = rho_p * (sin_bar * e_bth[0] + cos_bar * e_bth[1])
+            aug = aug + (
+                ("w_theta_x", dh_r[:, None] * rw_r + dh_i[:, None] * rw_i),
+                ("b_theta", dh_r * rb_r + dh_i * rb_i),
+            )
+        return aug
+
+    def call_with_aux(
+        self,
+        x: Array,
+        h_prev: Array,
+        *,
+        control_input: Optional[Array] = None,
+        context: Optional[Array] = None,
+        dh_probe: Optional[Array] = None,
+        key: Optional[PRNGKeyArray] = None,
+        inference: bool = False,
+    ) -> Tuple[Array, Array, Array, Optional[Tuple[Array, ...]]]:
+        m = self.mem_dim
+        if self.trapezoidal:
+            h_state_prev = h_prev[:m]
+            u_prev = h_prev[m : 2 * m]
+        else:
+            h_state_prev = h_prev
+            u_prev = jnp.zeros_like(h_prev)
+
+        ctrl = (
+            None
+            if (self.action_dim == 0 or control_input is None)
+            else jnp.reshape(control_input, (self.action_dim,))
+        )
+
+        # 1. Input projection B(x, u) with learnable all-ones channel scale (preserves amplitude!)
+        u_raw = _channel_linear(self.w_in, self.b_in, x)
+        if self.ctrl_in is not None and ctrl is not None:
+            u_raw = u_raw + _broadcast_channel(self.ctrl_in(ctrl), u_raw.ndim)
+        gb = _broadcast_channel(self.gamma_b, u_raw.ndim)
+        u_t = u_raw * gb
+
+        # 2. Data-dependent radial retention rho_t in (0, 0.995) & step size dt_t = 1 - rho_t
+        rho_logits = _channel_linear(self.w_rho_x, self.b_rho, x)
+        if self.ctrl_rho is not None and ctrl is not None:
+            rho_logits = rho_logits + _broadcast_channel(self.ctrl_rho(ctrl), rho_logits.ndim)
+        rho_raw = jnp.clip(jnn.sigmoid(rho_logits), 0.0, 0.995)
+        rho_t = self._expand_rho(rho_raw)
+        dt_t = 1.0 - rho_t
+
+        # 3. Data-dependent phase rotation theta_t in (-pi, pi) for 2x2 rotary pairs
+        if self.n_pairs > 0:
+            th_logits = _channel_linear(self.w_theta_x, self.b_theta, x)
+            if self.ctrl_theta is not None and ctrl is not None:
+                th_logits = th_logits + _broadcast_channel(self.ctrl_theta(ctrl), th_logits.ndim)
+            th_tanh = jnp.tanh(th_logits)
+            theta_t = jnp.asarray(3.14159265, dtype=x.dtype) * th_tanh
+            cos_t = jnp.cos(theta_t)
+            sin_t = jnp.sin(theta_t)
+        else:
+            th_tanh = jnp.zeros((0,), dtype=x.dtype)
+            cos_t = jnp.ones((0,), dtype=x.dtype)
+            sin_t = jnp.zeros((0,), dtype=x.dtype)
+
+        # 4. Variance-preserving exponential-trapezoidal state transition (Mamba-3 Prop. 1):
+        #    h_t = R(theta_t) * (rho_t * h_{t-1} + dt_t * (1 - lambda_t) * u_{t-1}) + dt_t * lambda_t * u_t
+        if self.trapezoidal:
+            lam_t = jnn.sigmoid(_channel_linear(self.w_lam_x, self.b_lam, x))
+            pre_rot = rho_t * h_state_prev + (dt_t * (1.0 - lam_t)) * u_prev
+        else:
+            lam_t = jnp.ones_like(rho_t)
+            pre_rot = rho_t * h_state_prev
+
+        rot_prev = _apply_rotary_2d(pre_rot, cos_t, sin_t, self.n_pairs)
+        h_state_next = rot_prev + (dt_t * lam_t) * u_t
+
+        # Exact single-pass dh_probe injection directly on h_state_next
+        h_for_read = h_state_next if dh_probe is None else (h_state_next + dh_probe[:m])
+        gc = _broadcast_channel(self.gamma_c, h_for_read.ndim)
+        h_read = h_for_read * gc
+        delta = _channel_linear(self.w_out, self.b_out, h_read)
+        if self.ctrl_out is not None and ctrl is not None:
+            delta = delta + _broadcast_channel(self.ctrl_out(ctrl), delta.ndim)
+        out = (x + delta) if self.residual else delta
+
+        h_next = jnp.concatenate([h_state_next, u_t], axis=0) if self.trapezoidal else h_state_next
+
+        u_scale_bar = _spatial_mean(dt_t) * self.gamma_b
+        if self.n_pairs > 0:
+            rot_even = rot_prev[0 : 2 * self.n_pairs : 2]
+            rot_odd = rot_prev[1 : 2 * self.n_pairs : 2]
+            dth_dlog = jnp.asarray(3.14159265, dtype=x.dtype) * (1.0 - th_tanh * th_tanh)
+            psi_th_r = _spatial_mean(-rot_odd * dth_dlog)
+            psi_th_i = _spatial_mean(rot_even * dth_dlog)
+            trace_info: Tuple[Array, ...] = (
+                _spatial_mean(rho_t),
+                _spatial_mean(cos_t),
+                _spatial_mean(sin_t),
+                _spatial_mean(lam_t),
+                _spatial_mean(x),
+                u_scale_bar,
+                psi_th_r,
+                psi_th_i,
+            )
+        else:
+            trace_info = (
+                _spatial_mean(rho_t),
+                cos_t,
+                sin_t,
+                _spatial_mean(lam_t),
+                _spatial_mean(x),
+                u_scale_bar,
+            )
+        return out, h_next, jnp.asarray(0.0, dtype=x.dtype), trace_info
+
+    def __call__(
+        self,
+        x: Array,
+        h_prev: Array,
+        *,
+        control_input: Optional[Array] = None,
+        context: Optional[Array] = None,
+        key: Optional[PRNGKeyArray] = None,
+        inference: bool = False,
+    ) -> Tuple[Array, Array]:
+        out, h_next, _, _ = self.call_with_aux(
+            x, h_prev, control_input=control_input, context=context, key=key, inference=inference
+        )
         return out, h_next
 
 
@@ -627,8 +1122,8 @@ class TpchGraphMemoryCell(MemoryCellBase):
         key: Optional[PRNGKeyArray] = None,
         inference: bool = False,
     ) -> Tuple[Array, Array, Array, Optional[Tuple[Array, Array]]]:
-        x_vec = _spatial_mean(x)
-        u_t = self.w_in @ x_vec + self.b_in
+        x_vec_sg = jax.lax.stop_gradient(_spatial_mean(x))
+        u_t = self.w_in @ x_vec_sg + self.b_in
         ctrl = (
             None
             if self.action_dim == 0
@@ -657,9 +1152,25 @@ class TpchGraphMemoryCell(MemoryCellBase):
         ) / float(max(u_t.shape[0], 1))
         aux_loss = self.vfe_weight * vfe
 
+        # 1-step straight-through implicit/phantom differentiation at the settled fixed point:
+        # keeps forward dynamics identical to `states_curr`, enforces exact 0.0 cross-level
+        # leakage (via `x_vec_sg`) and 0.0 BPTT (via `states_prev`/`states_curr`), and gives
+        # `(w_in, b_in)` non-collapsing predictive gradients driven by next-step accuracy.
+        graph_sg = jax.lax.stop_gradient(self.graph)
+        e_grads = jax.grad(
+            lambda s_in: graph_sg.energy_fn(
+                states_prev, s_in, {"obs": u_t}, control_input=ctrl
+            )
+        )(states_curr)
+        states_curr_eff = jax.tree_util.tree_map(
+            lambda s, g: s + ((-self.settle_lr * g) - jax.lax.stop_gradient(-self.settle_lr * g)),
+            states_curr,
+            e_grads,
+        )
+
         # Predictive rollout of next latent observation from settled temporal state
-        states_next_pred = self.graph.init_activities(states_curr, control_input=ctrl)
-        _, y_next = self.graph.predict(states_curr, states_next_pred, control_input=ctrl)
+        states_next_pred = self.graph.init_activities(states_curr_eff, control_input=ctrl)
+        _, y_next = self.graph.predict(states_curr_eff, states_next_pred, control_input=ctrl)
         u_pred = y_next["obs"]
 
         delta_vec = self.w_out @ u_pred + self.b_out
@@ -680,139 +1191,6 @@ class TpchGraphMemoryCell(MemoryCellBase):
     ) -> Tuple[Array, Array]:
         out, h_next, _, _ = self.call_with_aux(
             x, h_prev, control_input=control_input, context=context, key=key, inference=inference
-        )
-        return out, h_next
-
-
-def _titans_slot_template(mem_dim: int, action_dim: int, opts: Mapping[str, Any]):
-    cfg = resolve_titans_config(
-        mem_dim,
-        TitansHopeConfig(
-            hidden_dim=opts.get("hidden_dim", None),
-            num_layers=int(opts.get("num_layers", 2)),
-            chunk_periods=tuple(int(c) for c in opts.get("chunk_periods", (1, 4, 16))),
-            base_lr=float(opts.get("base_lr", 0.25)),
-            momentum_base=float(opts.get("momentum_base", 0.45)),
-            forget_base=float(opts.get("forget_base", 0.015)),
-        ),
-    )
-    key_dim = int(mem_dim) + int(action_dim)
-    seed = int(opts.get("seed", 0))
-    mem = init_titans_hope_memory(mem_dim, cfg, key_dim=key_dim, key=jr.PRNGKey(seed))
-    flat_mem, unravel_fn = jax.flatten_util.ravel_pytree(mem)
-    return cfg, key_dim, flat_mem, unravel_fn
-
-
-class TitansHopeMemoryCell(MemoryCellBase):
-    r"""In-slot Titans + HOPE Continuum Neural Memory (`"titans_slot"`).
-
-    Embeds `pc_nox.memory.titans_hope.TitansHopeMemoryState` directly inside a
-    PBN level's posterior memory slot!
-      * Updates fast multi-frequency CMS weights (`chunk_periods=(1, 4, 16)`)
-        online at test time via Titans surprise-momentum & adaptive forgetting
-        on transitions `(prev_key -> u_t)` with ZERO outer backprop required.
-      * Queries the fast neural memory with `(u_t, action_t)` to predict the
-        next compressed latent `u_next_hat` and adds it residually to `x`.
-      * Packs the entire `TitansHopeMemoryState` + `prev_key` + `has_prev` flag
-        into a single flat 1-D vector in `PbnState.memories[l]` so `vmap`,
-        `scan`, and `ModelBase` checkpointing work seamlessly.
-    """
-
-    w_in: Array
-    b_in: Array
-    w_out: Array
-    b_out: Array
-    titans_config: TitansHopeConfig = eqx.field(static=True)
-    mem_dim: int = eqx.field(static=True)
-    action_dim: int = eqx.field(static=True)
-    key_dim: int = eqx.field(static=True)
-    flat_mem_len: int = eqx.field(static=True)
-    unravel_fn: Callable = eqx.field(static=True)
-    residual: bool = eqx.field(static=True)
-    supports_trace: bool = eqx.field(static=True)
-
-    def __init__(
-        self,
-        latent_shape: Tuple[int, ...],
-        *,
-        key: PRNGKeyArray,
-        mem_dim: int = 16,
-        action_dim: int = 0,
-        residual: bool = True,
-        opts: Optional[Mapping[str, Any]] = None,
-    ):
-        c = latent_shape[0]
-        m = int(mem_dim)
-        act_d = int(action_dim)
-        k_in, k_out = jr.split(key, 2)
-        self.w_in = _init_weight(c, m, k_in)
-        self.b_in = jnp.zeros((m,), dtype=jnp.float32)
-        self.w_out = _init_weight(m, c, k_out, scale=0.1 / (m ** 0.5))
-        self.b_out = jnp.zeros((c,), dtype=jnp.float32)
-
-        cfg, key_dim, flat_mem, unravel_fn = _titans_slot_template(m, act_d, dict(opts or {}))
-        self.titans_config = cfg
-        self.mem_dim = m
-        self.action_dim = act_d
-        self.key_dim = key_dim
-        self.flat_mem_len = int(flat_mem.shape[0])
-        self.unravel_fn = unravel_fn
-        self.residual = bool(residual)
-        self.supports_trace = False
-
-    def __call__(
-        self,
-        x: Array,
-        h_prev: Array,
-        *,
-        control_input: Optional[Array] = None,
-        context: Optional[Array] = None,
-        key: Optional[PRNGKeyArray] = None,
-        inference: bool = False,
-    ) -> Tuple[Array, Array]:
-        x_vec = _spatial_mean(x)
-        u_t = self.w_in @ x_vec + self.b_in
-        if self.action_dim > 0:
-            act = (
-                jnp.zeros((self.action_dim,), dtype=x.dtype)
-                if control_input is None
-                else jnp.reshape(control_input, (self.action_dim,))
-            )
-            curr_key = jnp.concatenate([u_t, act], axis=0)
-        else:
-            curr_key = u_t
-
-        h_sg = jax.lax.stop_gradient(h_prev)
-        flat_mem = h_sg[: self.flat_mem_len]
-        prev_key = h_sg[self.flat_mem_len : self.flat_mem_len + self.key_dim]
-        has_prev = h_sg[-1] > 0.5
-
-        mem_state = self.unravel_fn(flat_mem)
-        # Online fast-weight Titans/HOPE update on completed transition (prev_key -> u_t)
-        if not inference:
-            mem_state, _ = update_titans_hope_memory(
-                mem_state,
-                prev_key,
-                jax.lax.stop_gradient(u_t),
-                self.titans_config,
-                should_update=has_prev,
-            )
-
-        recall = query_titans_hope_memory(mem_state, curr_key, self.titans_config)
-        # Gate recalled delta by `recall.ready` so warmup steps remain clean
-        u_pred = jnp.where(recall.ready, recall.value, u_t)
-        delta_vec = self.w_out @ u_pred + self.b_out
-        delta = _broadcast_channel(delta_vec, x.ndim)
-        out = (x + delta) if self.residual else delta
-
-        flat_next, _ = jax.flatten_util.ravel_pytree(mem_state)
-        h_next = jnp.concatenate(
-            [
-                jax.lax.stop_gradient(flat_next),
-                jax.lax.stop_gradient(curr_key),
-                jnp.asarray([1.0], dtype=x.dtype),
-            ],
-            axis=0,
         )
         return out, h_next
 
@@ -868,21 +1246,11 @@ def _tpch_state_shape(latent_shape: Tuple[int, ...], opts: Mapping[str, Any]) ->
     return (mem_dim + hidden_dim,)
 
 
-def _titans_slot_state_shape(latent_shape: Tuple[int, ...], opts: Mapping[str, Any]) -> Tuple[int, ...]:
-    mem_dim = int(opts.get("mem_dim", 16))
-    action_dim = int(opts.get("action_dim", 0))
-    _, key_dim, flat_mem, _ = _titans_slot_template(mem_dim, action_dim, opts)
-    return (int(flat_mem.shape[0]) + key_dim + 1,)
-
-
-def _titans_slot_init_state(latent_shape: Tuple[int, ...], opts: Mapping[str, Any]) -> Array:
-    mem_dim = int(opts.get("mem_dim", 16))
-    action_dim = int(opts.get("action_dim", 0))
-    _, key_dim, flat_mem, _ = _titans_slot_template(mem_dim, action_dim, opts)
-    return jnp.concatenate(
-        [flat_mem, jnp.zeros((key_dim,), dtype=jnp.float32), jnp.asarray([0.0], dtype=jnp.float32)],
-        axis=0,
-    )
+def _mamba3_state_shape(latent_shape: Tuple[int, ...], opts: Mapping[str, Any]) -> Tuple[int, ...]:
+    mem_dim = int(opts.get("mem_dim", 32))
+    trapezoidal = bool(opts.get("trapezoidal", True))
+    c_state = (2 * mem_dim) if trapezoidal else mem_dim
+    return (c_state, *latent_shape[1:])
 
 
 @register_memory("none", state_shape=_none_state_shape)
@@ -924,6 +1292,20 @@ def _build_dpc_cgc(latent_shape, key, opts) -> MemoryCellBase:
     )
 
 
+@register_memory("mamba3", state_shape=_mamba3_state_shape)
+def _build_mamba3(latent_shape, key, opts) -> MemoryCellBase:
+    return Mamba3OscillatoryCell(
+        latent_shape,
+        key=key,
+        mem_dim=int(opts.get("mem_dim", 32)),
+        action_dim=int(opts.get("action_dim", 0)),
+        max_horizon=float(opts.get("max_horizon", 32.0)),
+        rotary_fraction=float(opts.get("rotary_fraction", 0.5)),
+        trapezoidal=bool(opts.get("trapezoidal", True)),
+        residual=bool(opts.get("residual", True)),
+    )
+
+
 @register_memory("gru", state_shape=_channel_state_shape)
 def _build_gru(latent_shape, key, opts) -> MemoryCellBase:
     return ChannelGRUCell(
@@ -945,21 +1327,9 @@ def _build_tpch_memory(latent_shape, key, opts) -> MemoryCellBase:
         n_settle_steps=int(opts.get("n_settle_steps", 6)),
         settle_lr=float(opts.get("settle_lr", 0.15)),
         vfe_weight=float(opts.get("vfe_weight", 0.25)),
-        max_delay=float(opts.get("max_delay", 16.0)),
+        max_delay=float(opts.get("max_delay", opts.get("max_horizon", 16.0))),
         orthogonal_penalty=float(opts.get("orthogonal_penalty", 0.02)),
         residual=bool(opts.get("residual", True)),
-    )
-
-
-@register_memory("titans_slot", state_shape=_titans_slot_state_shape, init_state=_titans_slot_init_state)
-def _build_titans_slot(latent_shape, key, opts) -> MemoryCellBase:
-    return TitansHopeMemoryCell(
-        latent_shape,
-        key=key,
-        mem_dim=int(opts.get("mem_dim", 16)),
-        action_dim=int(opts.get("action_dim", 0)),
-        residual=bool(opts.get("residual", True)),
-        opts=opts,
     )
 
 

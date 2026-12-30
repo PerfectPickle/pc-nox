@@ -807,18 +807,49 @@ def refresh_pbn_memory_hierarchy(
     def encode_pair(obs_k_flat, obs_v_flat, old_key):
         xk = jnp.reshape(obs_k_flat, obs_shape)
         xv = jnp.reshape(obs_v_flat, obs_shape)
-        s1, out1 = model.step(xk, state0, inference=True)
-        _, out2 = model.step(xv, s1, inference=True)
+        u_act = None
+        if model.config.action_dim > 0:
+            if has_act_suffix and float(config.action_key_scale) > 0.0:
+                u_act = old_key[zh_dim : zh_dim + model.config.action_dim] / float(config.action_key_scale)
+            else:
+                u_act = jnp.zeros((model.config.action_dim,), dtype=obs_k_flat.dtype)
+        u_zero = (
+            None
+            if model.config.action_dim == 0
+            else jnp.zeros((model.config.action_dim,), dtype=obs_k_flat.dtype)
+        )
+        # Match live `make_pbn_hierarchy_step` phase: `hk` is the pre-step memory state
+        # before observing `xk` (`state0`), while `u_act` drives the `xk -> xv` transition.
+        if config.control_timing == "transition" and model.config.action_dim > 0:
+            _, out1 = model.step(xk, state0, control_input=u_zero, inference=True)
+            s1, _ = model.step(xk, state0, control_input=u_act, inference=True)
+        else:
+            s1, out1 = model.step(xk, state0, control_input=u_act, inference=True)
+        _, out2 = model.step(xv, s1, control_input=u_zero, inference=True)
         zk = pack_pbn_context(out1, model, latent_levels, config)
-        hk = pack_pbn_memory_state(s1, latent_levels, config)
+        # Preserve stored pre-step recurrent context h_{t-2} (single-pair refresh lacks
+        # the full preceding trajectory, so zeroing h would erase mid-episode de-aliasing).
+        hk = old_key[z_dim:zh_dim]
         zv = pack_pbn_context(out2, model, latent_levels, config)
         base_k = jnp.concatenate([zk, hk], axis=0) if h_dim > 0 else zk
         new_k = jnp.concatenate([base_k, old_key[zh_dim:]], axis=0) if has_act_suffix else base_k
         return new_k, zv
 
-    new_keys, new_vals = jax.vmap(encode_pair)(wm.obs_keys, wm.obs_vals, wm.keys)
-    new_keys = jnp.where(wm.valid[:, None], new_keys, wm.keys)
-    new_vals = jnp.where(wm.valid[:, None], new_vals, wm.values)
+    def scan_encode(_, inp):
+        obs_k_flat, obs_v_flat, old_key, old_val, is_valid = inp
+        nk, nv = jax.lax.cond(
+            is_valid,
+            lambda args: encode_pair(args[0], args[1], args[2]),
+            lambda args: (args[2], args[3]),
+            (obs_k_flat, obs_v_flat, old_key, old_val),
+        )
+        return None, (nk, nv)
+
+    _, (new_keys, new_vals) = jax.lax.scan(
+        scan_encode,
+        None,
+        (wm.obs_keys, wm.obs_vals, wm.keys, wm.values, wm.valid),
+    )
 
     # Rebuild online whitener cleanly over valid refreshed keys
     fresh = init_whitened_sequence_memory(
@@ -895,6 +926,7 @@ def make_pbn_hierarchy_step(
         control_input: Optional[Array] = None,
         attention_gains: Optional[Tuple[Optional[Array], ...]] = None,
         intero_target: Optional[Array] = None,
+        update_memory: bool = True,
         key: Optional[PRNGKeyArray] = None,
     ):
         has_prev = hier_state.tick_state.has_prev
@@ -1127,7 +1159,8 @@ def make_pbn_hierarchy_step(
         wm_surp, surprise_z, is_surprising = _update_online_surprise(
             wm_state, best_lower_mse, config.wmcahn_config
         )
-        wm_state = jax.tree_util.tree_map(lambda a, b: jnp.where(has_prev, a, b), wm_surp, wm_state)
+        if update_memory:
+            wm_state = jax.tree_util.tree_map(lambda a, b: jnp.where(has_prev, a, b), wm_surp, wm_state)
 
         if wm_state.obs_vals.shape[1] > 0:
             y_hat_t3 = jnp.reshape(
@@ -1180,7 +1213,7 @@ def make_pbn_hierarchy_step(
         # 6b. Optional Layer-Stratified Hierarchical Novelty & ART Vigilance Guard
         next_strat = hier_state.stratified_novelty
         vigilance_scale = jnp.asarray(1.0, dtype=jnp.float32)
-        if config.enable_stratified_novelty and hier_state.stratified_novelty is not None:
+        if update_memory and config.enable_stratified_novelty and hier_state.stratified_novelty is not None:
             names = model.config.names
             e_low = pbn_metrics.get(f"{names[0]}/prior", tier1_mse)
             e_high = pbn_metrics.get(f"{names[-1]}/prior", e_low)
@@ -1238,18 +1271,20 @@ def make_pbn_hierarchy_step(
                 prev_item = hier_state.tick_state.prev_x
                 curr_item = x_t
             rep_prio = 1.0 + jax.nn.relu(surprise_z - float(rep_cfg.novelty_write_z))
-            next_rep_buf = write_pbn_replay_buffer(
-                hier_state.replay_buffer,
-                prev_item,
-                curr_item,
-                control=u_trans,
-                intero=intero_target,
-                priority=rep_prio,
-                should_write=has_prev,
-                key=k_t1buf,
-            )
+            if update_memory:
+                next_rep_buf = write_pbn_replay_buffer(
+                    hier_state.replay_buffer,
+                    prev_item,
+                    curr_item,
+                    control=u_trans,
+                    intero=intero_target,
+                    priority=rep_prio,
+                    should_write=has_prev,
+                    key=k_t1buf,
+                )
             if (
-                tick_fn is not None
+                update_memory
+                and tick_fn is not None
                 and opt_state is not None
                 and param_optim is not None
                 and rep_cfg.replay_every > 0
@@ -1276,7 +1311,11 @@ def make_pbn_hierarchy_step(
         #    giving maximum de-aliasing on `A->B->C->B->D` since z_t already carries x_t + h_t).
         z_curr = jax.lax.stop_gradient(pack_pbn_context(out_curr, model_next, levels, config))
         h_curr = jax.lax.stop_gradient(pack_pbn_memory_state(tick_state_next.pbn_state, levels, config))
-        readout_next = update_pbn_obs_readout(hier_state.obs_readout, z_curr, x_t, config)
+        readout_next = (
+            update_pbn_obs_readout(hier_state.obs_readout, z_curr, x_t, config)
+            if update_memory
+            else hier_state.obs_readout
+        )
 
         # Latent-space prediction errors (used for causal trust-gating on high-D tasks too!)
         z_t1_lat_mse = jnp.mean((z_curr - hier_state.prev_z) ** 2)
@@ -1290,7 +1329,7 @@ def make_pbn_hierarchy_step(
 
         # 8. Update Tier-2 (Titans/HOPE CMS) online with surprise signal
         surp_sig = jax.nn.sigmoid(surprise_z - 1.0)
-        if config.enable_titans_hope:
+        if update_memory and config.enable_titans_hope:
             titans_next, t2_lat_mse = update_titans_hope_memory(
                 hier_state.titans,
                 mem_key_prev,
@@ -1306,7 +1345,7 @@ def make_pbn_hierarchy_step(
         # 8b. Update optional Tier-2.5 Product-Key Sparse Semantic Memory+
         next_pk = hier_state.product_key
         t25_lat_mse = jnp.asarray(0.0, dtype=jnp.float32)
-        if use_pk:
+        if update_memory and use_pk:
             next_pk, t25_lat_mse = update_product_key_memory(
                 hier_state.product_key,
                 mem_key_prev,
@@ -1324,7 +1363,7 @@ def make_pbn_hierarchy_step(
         obs_key_anchor = jnp.reshape(hier_state.tick_state.prev_x, (-1,)) if config.cache_obs_anchors else None
         obs_val_anchor = x_flat if config.cache_obs_anchors else None
 
-        if config.enable_wmcahn:
+        if update_memory and config.enable_wmcahn:
             t3_improved = t3_hit & (tier3_mse < best_lower_mse * 0.98)
             t3_mismatch = t3_hit & (tier3_mse > best_lower_mse * 1.05)
             wm_state = reconsolidate_whitened_sequence_memory(
@@ -1401,53 +1440,65 @@ def make_pbn_hierarchy_step(
                 wm_state = decay_whitened_sequence_memory(wm_state, config.wmcahn_config)
 
         # 10. Update causal trust-arbitration EWMAs (sensory & latent)
-        d_ewma = jnp.asarray(float(config.tier_ewma_decay), dtype=jnp.float32)
-        t1_ewma_next = jnp.where(
-            has_prev,
-            (1.0 - d_ewma) * hier_state.tier1_err_ewma + d_ewma * tier1_mse,
-            hier_state.tier1_err_ewma,
-        )
-        t2_ewma_next = jnp.where(
-            has_prev & t2_active_ready,
-            (1.0 - d_ewma) * hier_state.tier2_err_ewma + d_ewma * tier2_mse,
-            hier_state.tier2_err_ewma,
-        )
-        t25_ewma_next = jnp.where(
-            has_prev & t25_active_ready,
-            (1.0 - d_ewma) * hier_state.tier25_err_ewma + d_ewma * tier25_mse,
-            hier_state.tier25_err_ewma,
-        )
-        t3_hit_ewma_next = jnp.where(
-            t3_hit,
-            (1.0 - d_ewma) * hier_state.tier3_hit_err_ewma + d_ewma * tier3_mse,
-            hier_state.tier3_hit_err_ewma,
-        )
-        t1_on_t3_ewma_next = jnp.where(
-            t3_hit,
-            (1.0 - d_ewma) * hier_state.tier1_on_t3_err_ewma + d_ewma * tier1_mse,
-            hier_state.tier1_on_t3_err_ewma,
-        )
-        t3_hits_next = hier_state.tier3_hit_count + t3_hit.astype(jnp.int32)
-        t1_lat_ewma_next = jnp.where(
-            has_prev,
-            (1.0 - d_ewma) * hier_state.tier1_lat_err_ewma + d_ewma * z_t1_lat_mse,
-            hier_state.tier1_lat_err_ewma,
-        )
-        t2_lat_ewma_next = jnp.where(
-            has_prev & jnp.asarray(config.enable_titans_hope) & t2_res.ready,
-            (1.0 - d_ewma) * hier_state.tier2_lat_err_ewma + d_ewma * z_t2_lat_mse,
-            hier_state.tier2_lat_err_ewma,
-        )
-        t25_lat_ewma_next = jnp.where(
-            has_prev & t25_ready,
-            (1.0 - d_ewma) * hier_state.tier25_lat_err_ewma + d_ewma * z_t25_lat_mse,
-            hier_state.tier25_lat_err_ewma,
-        )
-        t3_lat_ewma_next = jnp.where(
-            t3_hit,
-            (1.0 - d_ewma) * hier_state.tier3_lat_err_ewma + d_ewma * z_t3_lat_mse,
-            hier_state.tier3_lat_err_ewma,
-        )
+        if update_memory:
+            d_ewma = jnp.asarray(float(config.tier_ewma_decay), dtype=jnp.float32)
+            t1_ewma_next = jnp.where(
+                has_prev,
+                (1.0 - d_ewma) * hier_state.tier1_err_ewma + d_ewma * tier1_mse,
+                hier_state.tier1_err_ewma,
+            )
+            t2_ewma_next = jnp.where(
+                has_prev & t2_active_ready,
+                (1.0 - d_ewma) * hier_state.tier2_err_ewma + d_ewma * tier2_mse,
+                hier_state.tier2_err_ewma,
+            )
+            t25_ewma_next = jnp.where(
+                has_prev & t25_active_ready,
+                (1.0 - d_ewma) * hier_state.tier25_err_ewma + d_ewma * tier25_mse,
+                hier_state.tier25_err_ewma,
+            )
+            t3_hit_ewma_next = jnp.where(
+                t3_hit,
+                (1.0 - d_ewma) * hier_state.tier3_hit_err_ewma + d_ewma * tier3_mse,
+                hier_state.tier3_hit_err_ewma,
+            )
+            t1_on_t3_ewma_next = jnp.where(
+                t3_hit,
+                (1.0 - d_ewma) * hier_state.tier1_on_t3_err_ewma + d_ewma * tier1_mse,
+                hier_state.tier1_on_t3_err_ewma,
+            )
+            t3_hits_next = hier_state.tier3_hit_count + t3_hit.astype(jnp.int32)
+            t1_lat_ewma_next = jnp.where(
+                has_prev,
+                (1.0 - d_ewma) * hier_state.tier1_lat_err_ewma + d_ewma * z_t1_lat_mse,
+                hier_state.tier1_lat_err_ewma,
+            )
+            t2_lat_ewma_next = jnp.where(
+                has_prev & jnp.asarray(config.enable_titans_hope) & t2_res.ready,
+                (1.0 - d_ewma) * hier_state.tier2_lat_err_ewma + d_ewma * z_t2_lat_mse,
+                hier_state.tier2_lat_err_ewma,
+            )
+            t25_lat_ewma_next = jnp.where(
+                has_prev & t25_ready,
+                (1.0 - d_ewma) * hier_state.tier25_lat_err_ewma + d_ewma * z_t25_lat_mse,
+                hier_state.tier25_lat_err_ewma,
+            )
+            t3_lat_ewma_next = jnp.where(
+                t3_hit,
+                (1.0 - d_ewma) * hier_state.tier3_lat_err_ewma + d_ewma * z_t3_lat_mse,
+                hier_state.tier3_lat_err_ewma,
+            )
+        else:
+            t1_ewma_next = hier_state.tier1_err_ewma
+            t2_ewma_next = hier_state.tier2_err_ewma
+            t25_ewma_next = hier_state.tier25_err_ewma
+            t3_hit_ewma_next = hier_state.tier3_hit_err_ewma
+            t1_on_t3_ewma_next = hier_state.tier1_on_t3_err_ewma
+            t3_hits_next = hier_state.tier3_hit_count
+            t1_lat_ewma_next = hier_state.tier1_lat_err_ewma
+            t2_lat_ewma_next = hier_state.tier2_lat_err_ewma
+            t25_lat_ewma_next = hier_state.tier25_lat_err_ewma
+            t3_lat_ewma_next = hier_state.tier3_lat_err_ewma
 
         # 11. Pre-query updated memories for next step (trust-gated cached priors for inspection)
         mem_key_curr = build_pbn_memory_key(
@@ -1526,7 +1577,8 @@ def make_pbn_hierarchy_step(
 
         # Optional automatic periodic drift refresh of Tier-3 W-MCAHN anchors
         if (
-            config.auto_refresh_every > 0
+            update_memory
+            and config.auto_refresh_every > 0
             and config.enable_wmcahn
             and config.cache_obs_anchors
             and tick_fn is not None
@@ -1630,6 +1682,8 @@ def build_pbn_system(
     enable_precision: bool = False,
     precision_granularity: str = "auto",
     conv_decoder_kind: str = "conv_upsample",
+    coord_conv: bool = False,
+    pool_mode: str = "gap",
     enable_eligibility_traces: bool = True,
     highway_alpha: Optional[float] = None,
     highway_grid_size: Optional[int] = None,
@@ -1637,13 +1691,13 @@ def build_pbn_system(
     dropout_rate: float = 0.05,
     learning_rate: float = 3e-3,
     param_optim: Optional[optax.GradientTransformation] = None,
-    enable_titans_hope: bool = True,
-    enable_wmcahn: bool = True,
-    enable_dp_pam: bool = True,
-    enable_product_key: bool = False,
-    enable_stratified_novelty: bool = False,
-    enable_continual_anchor: bool = False,
-    enable_tier1_replay: bool = False,
+    enable_titans_hope: Optional[bool] = None,
+    enable_wmcahn: Optional[bool] = None,
+    enable_dp_pam: Optional[bool] = None,
+    enable_product_key: Optional[bool] = None,
+    enable_stratified_novelty: Optional[bool] = None,
+    enable_continual_anchor: Optional[bool] = None,
+    enable_tier1_replay: Optional[bool] = None,
     memory_scope: Optional[str] = None,
     decode_mode: Optional[str] = None,
     auto_refresh_every: Optional[int] = None,
@@ -1680,6 +1734,8 @@ def build_pbn_system(
         precision_granularity=precision_granularity,
         prior_merge=prior_merge,
         conv_decoder_kind=conv_decoder_kind,
+        coord_conv=coord_conv,
+        pool_mode=pool_mode,
         enable_eligibility_traces=enable_eligibility_traces,
         highway_alpha=highway_alpha,
         highway_grid_size=highway_grid_size,
@@ -1696,15 +1752,34 @@ def build_pbn_system(
     opt_state = optim.init(eqx.filter(model, eqx.is_array))
 
     base_hcfg = PbnMemoryHierarchyConfig() if hier_config is None else hier_config
+    eff_titans = base_hcfg.enable_titans_hope if enable_titans_hope is None else bool(enable_titans_hope)
+    eff_wmcahn = base_hcfg.enable_wmcahn if enable_wmcahn is None else bool(enable_wmcahn)
+    eff_dp_pam = (base_hcfg.enable_dp_pam if enable_dp_pam is None else bool(enable_dp_pam)) and eff_wmcahn
+    eff_pk = base_hcfg.enable_product_key if enable_product_key is None else bool(enable_product_key)
+    eff_strat = (
+        base_hcfg.enable_stratified_novelty
+        if enable_stratified_novelty is None
+        else bool(enable_stratified_novelty)
+    )
+    eff_anchor = (
+        base_hcfg.enable_continual_anchor
+        if enable_continual_anchor is None
+        else bool(enable_continual_anchor)
+    )
+    eff_replay = (
+        base_hcfg.enable_tier1_replay
+        if enable_tier1_replay is None
+        else bool(enable_tier1_replay)
+    )
     base_hcfg = replace(
         base_hcfg,
-        enable_titans_hope=bool(enable_titans_hope),
-        enable_wmcahn=bool(enable_wmcahn),
-        enable_dp_pam=bool(enable_dp_pam and enable_wmcahn),
-        enable_product_key=bool(enable_product_key or base_hcfg.enable_product_key),
-        enable_stratified_novelty=bool(enable_stratified_novelty or base_hcfg.enable_stratified_novelty),
-        enable_continual_anchor=bool(enable_continual_anchor or base_hcfg.enable_continual_anchor),
-        enable_tier1_replay=bool(enable_tier1_replay or base_hcfg.enable_tier1_replay),
+        enable_titans_hope=eff_titans,
+        enable_wmcahn=eff_wmcahn,
+        enable_dp_pam=eff_dp_pam,
+        enable_product_key=eff_pk,
+        enable_stratified_novelty=eff_strat,
+        enable_continual_anchor=eff_anchor,
+        enable_tier1_replay=eff_replay,
         memory_scope=base_hcfg.memory_scope if memory_scope is None else str(memory_scope),
         decode_mode=base_hcfg.decode_mode if decode_mode is None else str(decode_mode),
         auto_refresh_every=(

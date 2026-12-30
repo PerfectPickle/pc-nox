@@ -24,9 +24,10 @@ suggested alternatives: precision weighting, gating, scaling):
   * `"gated"`: learned channel-wise sigmoid gate
     $g = \\sigma(W_p \\text{primary} + W_s \\text{secondary} + b)$,
     output $g \\odot \\text{primary} + (1 - g) \\odot \\text{secondary}$.
-  * `"precision_weighted"`: learned positive precision modulation of the
-    prediction error, $\\text{primary} + \\pi(\\text{secondary}) \\odot
-    (\\text{secondary} - \\text{primary})$ (or residual scaling).
+  * `"kalman_precision"`: true Bayesian Kalman gain wired to `PrecisionHead`
+    and top-down `attention_gains`.
+  * `"precision_error_gate"`: non-destructive attentional precision-gated
+    prediction-error modulation.
   * `"concat_proj"`: channel-wise linear projection of `[primary, secondary]`.
 
 Register custom merges via `@register_merge("my_merge")`.
@@ -196,57 +197,6 @@ class GatedMerge(MergeBase):
         return g * primary + (1.0 - g) * secondary
 
 
-class PrecisionWeightedMerge(MergeBase):
-    """Precision-weighted predictive interaction (Discussion, Gütlin et al. 2026).
-
-    Computes a bounded positive per-channel precision gain
-    $\\pi = \\sigma(W_p x_1 + W_s x_2 + b)$ and modulates `primary` by the
-    precision-weighted prediction residual:
-        $y = x_1 + \\pi \\odot (x_2 - x_1)$  (when `mode="interpolate"`)
-    or
-        $y = \\pi \\odot (x_1 - x_2)$       (when `mode="weighted_residual"`).
-    """
-
-    w_primary: Array
-    w_secondary: Array
-    bias: Array
-    mode: str = eqx.field(static=True)
-
-    def __init__(
-        self,
-        shape: Tuple[int, ...],
-        *,
-        key: PRNGKeyArray,
-        mode: str = "interpolate",
-        init_bias: float = -1.0,
-    ):
-        if mode not in ("interpolate", "weighted_residual"):
-            raise ValueError(f"PrecisionWeightedMerge mode must be 'interpolate' or 'weighted_residual', got {mode!r}")
-        c = shape[0]
-        k1, k2 = jr.split(key, 2)
-        self.w_primary = _init_weight(c, c, k1, scale=0.05)
-        self.w_secondary = _init_weight(c, c, k2, scale=0.05)
-        self.bias = jnp.full((c,), float(init_bias), dtype=jnp.float32)
-        self.mode = mode
-
-    def __call__(
-        self,
-        primary: Array,
-        secondary: Array,
-        *,
-        key: Optional[PRNGKeyArray] = None,
-        inference: bool = False,
-    ) -> Array:
-        logits = (
-            _channel_linear(self.w_primary, None, primary)
-            + _channel_linear(self.w_secondary, self.bias, secondary)
-        )
-        prec = jnn.sigmoid(logits)
-        if self.mode == "weighted_residual":
-            return prec * (primary - secondary)
-        return primary + prec * (secondary - primary)
-
-
 class ConcatProjMerge(MergeBase):
     """Concatenates `[primary, secondary]` along channels and projects back to `C`."""
 
@@ -275,21 +225,30 @@ class KalmanPrecisionMerge(MergeBase):
     and top-down `attention_gains` directly in the forward pass.
 
     Given bottom-up input `primary` ($z_l^{(t)}$), top-down prior `secondary`
-    ($\hat{z}_l^{(t-1)}$), prior precision $\hat{\pi}_l = \exp(\log \hat{\pi}_l)$,
-    and attentional sensory gain $\gamma_{\text{att}} > 0$:
-        $$w_{\text{prior}} = \frac{\hat{\pi}_l}{\hat{\pi}_l + \gamma_{\text{att}}\,\pi_{\text{bu}}},
-          \qquad y = (1 - w_{\text{prior}})\,z_l^{(t)} + w_{\text{prior}}\,\hat{z}_l^{(t-1)}$$
-    where $\pi_{\text{bu}} = \exp(\log \pi_{\text{bu}})$ is a learnable per-channel
-    bottom-up baseline precision. When `precision` is omitted (e.g. `enable_precision=False`),
-    defaults cleanly to $\hat{\pi}_l = 1.0$.
+    ($\hat{z}_l^{(t-1)}$), predicted sensory/innovation precision
+    $\hat{\pi}_l = \exp(\log \hat{\pi}_l)$ (higher on clean/predictable regions,
+    lower on noisy regions), and attentional sensory gain $\gamma_{\text{att}} > 0$:
+        $$K_l = \frac{\gamma_{\text{att}}\,\hat{\pi}_l}{\gamma_{\text{att}}\,\hat{\pi}_l + \pi_{\text{prior}}},
+          \qquad y = \hat{z}_l^{(t-1)} + K_l \odot \big(z_l^{(t)} - \hat{z}_l^{(t-1)}\big)$$
+    where $\pi_{\text{prior}} = \exp(\log \pi_{\text{prior}})$ is a learnable
+    per-channel baseline prior precision (default `init_log_prior_prec=-1.0`,
+    giving $K_l \approx 0.73$ when $\hat{\pi}_l = \gamma_{\text{att}} = 1.0$).
+    High sensory precision or high attention increases $K_l \to 1$ (trusting
+    bottom-up sensory evidence), while low sensory precision decreases $K_l \to 0$
+    (relying on the top-down prior to filter sensory noise).
     """
 
-    log_bu_prec: Array
+    log_prior_prec: Array
     accepts_precision: bool = eqx.field(static=True)
 
-    def __init__(self, shape: Tuple[int, ...], *, init_log_bu_prec: float = 1.0):
+    def __init__(
+        self,
+        shape: Tuple[int, ...],
+        *,
+        init_log_prior_prec: float = -1.0,
+    ):
         c = shape[0]
-        self.log_bu_prec = jnp.full((c,), float(init_log_bu_prec), dtype=jnp.float32)
+        self.log_prior_prec = jnp.full((c,), float(init_log_prior_prec), dtype=jnp.float32)
         self.accepts_precision = True
 
     def __call__(
@@ -303,16 +262,16 @@ class KalmanPrecisionMerge(MergeBase):
         inference: bool = False,
     ) -> Array:
         bshape = (-1,) + (1,) * (primary.ndim - 1)
-        bu_prec = jnp.exp(jnp.clip(jnp.reshape(self.log_bu_prec, bshape), -4.0, 4.0))
-        if attention is not None:
-            bu_prec = bu_prec * jnp.maximum(jnp.asarray(attention, dtype=primary.dtype), 1e-4)
-        prior_prec = (
+        prior_prec = jnp.exp(jnp.clip(jnp.reshape(self.log_prior_prec, bshape), -4.0, 4.0))
+        bu_prec = (
             jnp.asarray(1.0, dtype=primary.dtype)
             if precision is None
             else jnp.maximum(jnp.asarray(precision, dtype=primary.dtype), 1e-4)
         )
-        w_prior = prior_prec / (prior_prec + bu_prec)
-        return (1.0 - w_prior) * primary + w_prior * secondary
+        if attention is not None:
+            bu_prec = bu_prec * jnp.maximum(jnp.asarray(attention, dtype=primary.dtype), 1e-4)
+        kalman_gain = bu_prec / (bu_prec + prior_prec)
+        return secondary + kalman_gain * (primary - secondary)
 
 
 class PrecisionErrorGateMerge(MergeBase):
@@ -409,16 +368,6 @@ def _build_gated(shape, key, opts) -> MergeBase:
     return GatedMerge(shape, key=key, init_bias=opts.get("init_bias", 0.0))
 
 
-@register_merge("precision_weighted")
-def _build_precision_weighted(shape, key, opts) -> MergeBase:
-    return PrecisionWeightedMerge(
-        shape,
-        key=key,
-        mode=opts.get("mode", "interpolate"),
-        init_bias=opts.get("init_bias", -1.0),
-    )
-
-
 @register_merge("concat_proj")
 def _build_concat_proj(shape, key, opts) -> MergeBase:
     return ConcatProjMerge(shape, key=key)
@@ -426,7 +375,8 @@ def _build_concat_proj(shape, key, opts) -> MergeBase:
 
 @register_merge("kalman_precision")
 def _build_kalman_precision(shape, key, opts) -> MergeBase:
-    return KalmanPrecisionMerge(shape, init_log_bu_prec=opts.get("init_log_bu_prec", 1.0))
+    init_val = opts.get("init_log_prior_prec", -float(opts.get("init_log_bu_prec", 1.0)))
+    return KalmanPrecisionMerge(shape, init_log_prior_prec=init_val)
 
 
 @register_merge("precision_error_gate")

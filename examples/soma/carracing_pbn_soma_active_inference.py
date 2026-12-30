@@ -237,12 +237,12 @@ def run(args: argparse.Namespace, run_dir: Path) -> None:
         soma_num_modes=12,
         soma_state_channels=24,
         soma_n_ensemble=4,
-        soma_head_hidden=64,
+        soma_head_hidden=96,
         soma_trace_mode="fast_local",
         soma_anchor_strength=float(args.soma_anchor_strength),
         soma_replay_every=int(args.soma_replay_every),
-        soma_replay_capacity=128,
-        soma_snippet_len=4,
+        soma_replay_capacity=256,
+        soma_snippet_len=int(args.efe_horizon),
         soma_lr=float(args.soma_lr),
         key=jr.PRNGKey(args.seed),
     )
@@ -292,7 +292,7 @@ def run(args: argparse.Namespace, run_dir: Path) -> None:
         None, PEDAL_DIM, feature_dim=belief_dim, config=cpol_cfg_in, key=jr.PRNGKey(args.seed + 7)
     )
 
-    intero_pref = jnp.array([1.2, 0.8, 1.0], dtype=jnp.float32)  # [progress, speed, on_track]
+    intero_pref = jnp.array([1.4, 0.9, 1.0], dtype=jnp.float32)  # [progress, speed, on_track]
     efe_weights = SomaEfeWeights(
         risk=1.0,
         ambiguity=float(args.w_ambiguity),
@@ -321,11 +321,12 @@ def run(args: argparse.Namespace, run_dir: Path) -> None:
         )
 
     @eqx.filter_jit
-    def act_and_plan_train_jit(cp, sm, s, obs_j, int_j, w_blend, do_plan, cached_plan_u, k):
+    def act_and_plan_train_jit(cp, sm, s, obs_j, int_j, w_blend, do_plan, cached_plan_u, noise_scale, k):
         k_act, k_plan = jr.split(k, 2)
         feat = build_hybrid_belief(obs_j, s.last_obs_err, int_j, s.last_z_pbn)
         cp_n, phi_t, mean_pedal, raw_u, std_t, v_t, pedal = act_bayesian_continuous_habitual_policy(
-            cp, None, features=feat, config=cpol_cfg, key=k_act, update_norm=True, greedy=False
+            cp, None, features=feat, config=cpol_cfg, key=k_act,
+            explore_noise_scale=noise_scale, update_norm=True, greedy=False,
         )
         mu_t = jnp.arctanh(jnp.clip(mean_pedal, -0.95, 0.95))
 
@@ -341,7 +342,7 @@ def run(args: argparse.Namespace, run_dir: Path) -> None:
                 init_mean=jnp.broadcast_to(pedal[None, :], (efe_horizon, PEDAL_DIM)),
                 init_std=0.35,
                 intero_preference=intero_pref,
-                intero_pref_precision=2.5,
+                intero_pref_precision=3.0,
                 weights=efe_weights,
                 key=k_plan,
             )
@@ -377,7 +378,7 @@ def run(args: argparse.Namespace, run_dir: Path) -> None:
                 init_mean=jnp.broadcast_to(pedal[None, :], (efe_horizon, PEDAL_DIM)),
                 init_std=0.35,
                 intero_preference=intero_pref,
-                intero_pref_precision=2.5,
+                intero_pref_precision=3.0,
                 weights=efe_weights,
                 key=k_plan,
             )
@@ -389,7 +390,7 @@ def run(args: argparse.Namespace, run_dir: Path) -> None:
         return pedal_exec, plan_u, car_a
 
     @eqx.filter_jit
-    def upd_pol_jit(cp, phi_anc, raw_u_anc, rets, v_anc, mu_anc, std_anc):
+    def upd_pol_jit(cp, phi_anc, raw_u_anc, rets, v_anc, mu_anc, std_anc, kl_prior_c, prior_u):
         return update_bayesian_continuous_habitual_policy(
             cp,
             cpol_optim,
@@ -400,6 +401,8 @@ def run(args: argparse.Namespace, run_dir: Path) -> None:
             value_preds_at_t=v_anc,
             behavior_mu=mu_anc,
             behavior_std=std_anc,
+            kl_prior_coef=kl_prior_c,
+            prior_raw_u=prior_u,
         )
 
     @eqx.filter_jit
@@ -427,7 +430,7 @@ def run(args: argparse.Namespace, run_dir: Path) -> None:
             bd = compute_soma_efe(
                 ro,
                 intero_preference=intero_pref,
-                intero_pref_precision=2.5,
+                intero_pref_precision=3.0,
                 weights=efe_weights,
             )
             tot_sd = jnp.sqrt(jnp.maximum(ro.intero_epistemic_var + ro.intero_aleatoric_var, 1e-6))
@@ -492,7 +495,6 @@ def run(args: argparse.Namespace, run_dir: Path) -> None:
                 if idx == 0 and args.save_imagination:
                     rgb42 = np.clip(obs_np + 0.5, 0.0, 1.0)
                     z_now_np = np.asarray(ev_st.soma_runtime.prev_z)
-                    frame_bank.add(z_now_np, rgb42)
                     tr0_z_hist.append(z_now_np)
                     tr0_a_hist.append(np.asarray(pedal))
                     if t % 5 == 0:
@@ -720,8 +722,19 @@ def run(args: argparse.Namespace, run_dir: Path) -> None:
         cached_plan = jnp.zeros((PEDAL_DIM,), dtype=jnp.float32)
         ep_steps = 0
 
-        efe_active = (float(args.efe_blend) > 0.0) and (ep >= int(args.efe_warmup_ep))
-        w_blend_j = jnp.asarray(float(args.efe_blend) if efe_active else 0.0, dtype=jnp.float32)
+        efe_ramp = min(1.0, max(0, ep - int(args.efe_warmup_ep)) / 20.0) if float(args.efe_blend) > 0.0 else 0.0
+        efe_active = efe_ramp > 1e-3
+        w_blend_j = jnp.asarray(float(args.efe_blend) * efe_ramp, dtype=jnp.float32)
+
+        n_frac = max(0.0, 1.0 - (ep - 1) / max(int(args.explore_decay_episodes), 1)) if int(args.explore_decay_episodes) > 0 else 0.0
+        noise_scale_j = jnp.asarray(float(args.explore_noise_end) + (1.0 - float(args.explore_noise_end)) * n_frac, dtype=jnp.float32)
+
+        p_frac = max(0.0, 1.0 - (ep - 1) / max(int(args.prior_decay_episodes), 1)) if int(args.prior_decay_episodes) > 0 else 1.0
+        kl_prior_j = jnp.asarray(
+            float(args.kl_prior_coef_end) + (float(args.kl_prior_coef) - float(args.kl_prior_coef_end)) * p_frac,
+            dtype=jnp.float32,
+        )
+        prior_raw_u_j = jnp.asarray((0.0, 0.35 * p_frac), dtype=jnp.float32)
 
         for t in range(int(args.max_steps)):
             # Periodic or gHGF-deliberation-triggered CRN-MPPI (pure JAX cond, zero host sync!)
@@ -731,7 +744,8 @@ def run(args: argparse.Namespace, run_dir: Path) -> None:
                 & (last_delib >= jnp.asarray(delib_thresh, dtype=jnp.float32))
             )
             cpol_state, phi_t, mu_t, raw_u, std_t, v_t, pedal, cached_plan, car_a_j = act_and_plan_train_jit(
-                cpol_state, soma, st, obs_j, int_j, w_blend_j, do_pl, cached_plan, jr.PRNGKey(100000 + global_step)
+                cpol_state, soma, st, obs_j, int_j, w_blend_j, do_pl, cached_plan,
+                noise_scale_j, jr.PRNGKey(100000 + global_step),
             )
             car_a = np.asarray(car_a_j)
 
@@ -746,6 +760,8 @@ def run(args: argparse.Namespace, run_dir: Path) -> None:
                     v_hist.popleft(),
                     mu_hist.popleft(),
                     std_hist.popleft(),
+                    kl_prior_j,
+                    prior_raw_u_j,
                 )
                 rew_hist.popleft()
 
@@ -800,6 +816,8 @@ def run(args: argparse.Namespace, run_dir: Path) -> None:
                 v_hist.popleft(),
                 mu_hist.popleft(),
                 std_hist.popleft(),
+                kl_prior_j,
+                prior_raw_u_j,
             )
             rew_hist.popleft()
 
@@ -873,25 +891,30 @@ def parse_args() -> argparse.Namespace:
     p.add_argument("--episodes", type=int, default=1000)
     p.add_argument("--obs-size", type=int, default=42)
     p.add_argument("--action-repeat", type=int, default=4)
-    p.add_argument("--max-steps", type=int, default=200)
-    p.add_argument("--stall-limit", type=int, default=80)
+    p.add_argument("--max-steps", type=int, default=250)
+    p.add_argument("--stall-limit", type=int, default=100)
     p.add_argument("--pbn-lr", type=float, default=5e-4)
-    p.add_argument("--soma-lr", type=float, default=2e-3)
+    p.add_argument("--soma-lr", type=float, default=3e-3)
     p.add_argument("--policy-lr", type=float, default=5e-4)
     p.add_argument("--probe-lr", type=float, default=2e-3)
     p.add_argument("--pbn-anchor-strength", type=float, default=0.015)
-    p.add_argument("--soma-anchor-strength", type=float, default=0.05)
-    p.add_argument("--soma-replay-every", type=int, default=12)
+    p.add_argument("--soma-anchor-strength", type=float, default=0.01)
+    p.add_argument("--soma-replay-every", type=int, default=8)
     p.add_argument("--no-ghgf-gating", dest="use_ghgf_gating", action="store_false", default=True)
     p.add_argument("--efe-blend", type=float, default=0.20)
-    p.add_argument("--efe-warmup-ep", type=int, default=3)
+    p.add_argument("--efe-warmup-ep", type=int, default=10)
     p.add_argument("--efe-horizon", type=int, default=5)
     p.add_argument("--efe-samples", type=int, default=24)
     p.add_argument("--efe-iters", type=int, default=2)
     p.add_argument("--plan-every", type=int, default=2, help="Run CRN-MPPI every K ticks (or immediately on high deliberation)")
     p.add_argument("--delib-plan-threshold", type=float, default=0.35, help="gHGF deliberation drive triggering immediate replan")
-    p.add_argument("--w-ambiguity", type=float, default=0.15)
-    p.add_argument("--w-epistemic-ig", type=float, default=0.15)
+    p.add_argument("--w-ambiguity", type=float, default=0.0, help="Aleatoric ambiguity weight (0.0 avoids braking bias on CarRacing)")
+    p.add_argument("--w-epistemic-ig", type=float, default=0.0, help="Epistemic BALD IG weight (0.0 for dense-reward CarRacing)")
+    p.add_argument("--explore-noise-end", type=float, default=0.35, help="Final continuous exploration noise multiplier after decay")
+    p.add_argument("--explore-decay-episodes", type=int, default=200, help="Episodes to anneal explore noise 1.0 -> explore-noise-end")
+    p.add_argument("--kl-prior-coef", type=float, default=0.020, help="Initial gas-prior KL weight")
+    p.add_argument("--kl-prior-coef-end", type=float, default=0.002, help="Final annealed gas-prior KL weight")
+    p.add_argument("--prior-decay-episodes", type=int, default=150, help="Episodes to anneal gas prior (0.35->0.0) & kl-prior-coef")
     p.add_argument("--noisy-tv-start", type=int, default=0, help="Start episode for Noisy-TV burst (0=off)")
     p.add_argument("--noisy-tv-end", type=int, default=0, help="End episode for Noisy-TV burst")
     p.add_argument("--noisy-tv-std", type=float, default=0.35, help="Noisy-TV visual static std")

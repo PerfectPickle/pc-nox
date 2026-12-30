@@ -107,6 +107,7 @@ class SomaConfig:
     var_min: float = 1e-3
     var_max: float = 4.0
     var_init: float = 0.05
+    nll_beta: float = 0.75  # Seitzer et al. (ICLR 2022) beta-NLL: preserves exact var=err^2 calibration while preventing 1/var downweighting of sharp transitions
     bootstrap_prob: float = 0.85
     intero_loss_weight: float = 2.0
     # gHGF meta-filter
@@ -122,6 +123,7 @@ class SomaConfig:
     replay_every: int = 8
     replay_batch_size: int = 4
     replay_lr_scale: float = 0.5
+    open_loop_replay_weight: float = 0.5
 
     @property
     def resolved_latent_dim(self) -> int:
@@ -145,12 +147,17 @@ class SomaConfig:
 
 
 class _HeteroscedasticHeadMember(eqx.Module):
-    """Single residual MLP ensemble member predicting `(z_next, log_var_z, intero_next, log_var_i)`."""
+    """Single residual MLP ensemble member predicting `(z_next, log_var_z, intero_next, log_var_i)`
+    with multiplicative + additive FiLM action conditioning when `action_dim > 0`."""
 
     w1: Array
     b1: Array
     w2: Array
     b2: Array
+    w_act_g1: Optional[Array]
+    w_act_b1: Optional[Array]
+    w_act_g2: Optional[Array]
+    w_act_b2: Optional[Array]
     w_dz: Array
     b_dz: Array
     w_lvz: Array
@@ -170,13 +177,14 @@ class _HeteroscedasticHeadMember(eqx.Module):
         intero_dim: int,
         hidden_dim: int,
         *,
+        action_dim: int = 0,
         var_min: float,
         var_max: float,
         var_init: float,
         residual_latent: bool,
         key: PRNGKeyArray,
     ):
-        k1, k2, k3, k4, k5, k6 = jr.split(key, 6)
+        k1, k2, k3, k4, k5, k6, ka1, ka2, ka3, ka4 = jr.split(key, 10)
         s1 = 1.0 / math.sqrt(max(in_dim, 1))
         s2 = 1.0 / math.sqrt(max(hidden_dim, 1))
 
@@ -184,6 +192,18 @@ class _HeteroscedasticHeadMember(eqx.Module):
         self.b1 = jnp.zeros((hidden_dim,), dtype=jnp.float32)
         self.w2 = jr.normal(k2, (hidden_dim, hidden_dim), dtype=jnp.float32) * s2
         self.b2 = jnp.zeros((hidden_dim,), dtype=jnp.float32)
+
+        if int(action_dim) > 0:
+            sa = 0.5 / math.sqrt(max(int(action_dim), 1))
+            self.w_act_g1 = jr.normal(ka1, (hidden_dim, int(action_dim)), dtype=jnp.float32) * sa
+            self.w_act_b1 = jr.normal(ka2, (hidden_dim, int(action_dim)), dtype=jnp.float32) * sa
+            self.w_act_g2 = jr.normal(ka3, (hidden_dim, int(action_dim)), dtype=jnp.float32) * sa
+            self.w_act_b2 = jr.normal(ka4, (hidden_dim, int(action_dim)), dtype=jnp.float32) * sa
+        else:
+            self.w_act_g1 = None
+            self.w_act_b1 = None
+            self.w_act_g2 = None
+            self.w_act_b2 = None
 
         # Diverse small randomized priors on output head -> calibrated epistemic disagreement OOD
         self.w_dz = jr.normal(k3, (latent_dim, hidden_dim), dtype=jnp.float32) * (0.25 * s2)
@@ -213,12 +233,21 @@ class _HeteroscedasticHeadMember(eqx.Module):
         self.log_var_max = float(lv_max)
         self.residual_latent = bool(residual_latent)
 
-    def __call__(self, feat: Array, z_base: Array) -> Tuple[Array, Array, Array, Array]:
+    def __call__(self, feat: Array, z_base: Array, action: Optional[Array] = None) -> Tuple[Array, Array, Array, Array]:
         h = jnp.matmul(self.w1, feat, precision=_HI) + self.b1
         h = h * jax.lax.rsqrt(jnp.mean(h * h) + jnp.asarray(1e-5, dtype=feat.dtype))
+        if self.w_act_g1 is not None and self.w_act_b1 is not None and action is not None:
+            g1 = jnp.tanh(jnp.matmul(self.w_act_g1, action, precision=_HI))
+            b1 = jnp.matmul(self.w_act_b1, action, precision=_HI)
+            h = h * (1.0 + g1) + b1
         h = jax.nn.silu(h)
+
         h2 = jnp.matmul(self.w2, h, precision=_HI) + self.b2
         h2 = h2 * jax.lax.rsqrt(jnp.mean(h2 * h2) + jnp.asarray(1e-5, dtype=feat.dtype))
+        if self.w_act_g2 is not None and self.w_act_b2 is not None and action is not None:
+            g2 = jnp.tanh(jnp.matmul(self.w_act_g2, action, precision=_HI))
+            b2 = jnp.matmul(self.w_act_b2, action, precision=_HI)
+            h2 = h2 * (1.0 + g2) + b2
         h = h + jax.nn.silu(h2)
 
         dz = jnp.matmul(self.w_dz, h, precision=_HI) + self.b_dz
@@ -297,6 +326,7 @@ class SomaModel(eqx.Module, ModelBase):
                 d_lat,
                 d_int,
                 int(config.head_hidden_dim),
+                action_dim=d_act,
                 var_min=config.var_min,
                 var_max=config.var_max,
                 var_init=config.var_init,
@@ -348,10 +378,10 @@ class SomaModel(eqx.Module, ModelBase):
                 else jnp.reshape(jnp.asarray(action, dtype=z_curr.dtype), (d_act,))
             )
             feat = jnp.concatenate([ssm_y, z_curr, u], axis=0)
+            z_e, lvz_e, i_e, lvi_e = jax.vmap(lambda mem: mem(feat, z_curr, u))(self.ensemble)
         else:
             feat = jnp.concatenate([ssm_y, z_curr], axis=0)
-
-        z_e, lvz_e, i_e, lvi_e = jax.vmap(lambda mem: mem(feat, z_curr))(self.ensemble)
+            z_e, lvz_e, i_e, lvi_e = jax.vmap(lambda mem: mem(feat, z_curr, None))(self.ensemble)
         return z_e, jnp.exp(lvz_e), i_e, jnp.exp(lvi_e)
 
     def step_dynamics(
@@ -540,14 +570,18 @@ def soma_online_step(
     def _ens_loss_of(ens_m: _HeteroscedasticHeadMember, ssm_y: Array):
         if d_act > 0:
             feat = jnp.concatenate([ssm_y, rt.prev_z, u_vec], axis=0)
+            z_e, lvz_e, i_e, lvi_e = jax.vmap(lambda m: m(feat, rt.prev_z, u_vec))(ens_m)
         else:
             feat = jnp.concatenate([ssm_y, rt.prev_z], axis=0)
-        z_e, lvz_e, i_e, lvi_e = jax.vmap(lambda m: m(feat, rt.prev_z))(ens_m)
+            z_e, lvz_e, i_e, lvi_e = jax.vmap(lambda m: m(feat, rt.prev_z, None))(ens_m)
         var_z = jnp.exp(lvz_e)
-        nll_z = 0.5 * jnp.mean(((z_e - z_curr[None, :]) ** 2) / var_z + lvz_e, axis=-1)
+        beta_nll = float(cfg.nll_beta)
+        wz = jax.lax.stop_gradient(var_z ** beta_nll) if beta_nll > 0.0 else 1.0
+        nll_z = 0.5 * jnp.mean(wz * (((z_e - z_curr[None, :]) ** 2) / var_z + lvz_e), axis=-1)
         if has_int:
             var_i = jnp.exp(lvi_e)
-            nll_i = 0.5 * jnp.mean(((i_e - i_tgt[None, :]) ** 2) / var_i + lvi_e, axis=-1)
+            wi = jax.lax.stop_gradient(var_i ** beta_nll) if beta_nll > 0.0 else 1.0
+            nll_i = 0.5 * jnp.mean(wi * (((i_e - i_tgt[None, :]) ** 2) / var_i + lvi_e), axis=-1)
             tot_e = nll_z + float(cfg.intero_loss_weight) * nll_i
         else:
             tot_e = nll_z
@@ -656,19 +690,43 @@ def soma_online_step(
             batch = sample_replay_snippets(buf_next, cfg.replay_batch_size, key=k_rep)
 
             def _replay_loss_fn(m: SomaModel) -> Array:
+                w_ol = float(min(max(cfg.open_loop_replay_weight, 0.0), 1.0))
+                beta_r = float(cfg.nll_beta)
+
                 def _one_snippet(o_seq, a_seq, t_seq, is_v):
                     st0 = m.ssm.init_state()
 
-                    def _scan_sn(st, xs):
+                    def _scan_tf(st, xs):
                         o_k, a_k, t_k = xs
                         z_k = m.encode(o_k)
                         u_k = a_k if d_act > 0 else None
                         st_n, _, ze_k, vz_k, _, _ = m.step_dynamics(st, z_k, u_k)
-                        nll = 0.5 * jnp.mean(((ze_k - t_k[None, :]) ** 2) / vz_k + jnp.log(vz_k))
+                        wb = jax.lax.stop_gradient(vz_k ** beta_r) if beta_r > 0.0 else 1.0
+                        nll = 0.5 * jnp.mean(wb * (((ze_k - t_k[None, :]) ** 2) / vz_k + jnp.log(vz_k)))
                         return st_n, nll
 
-                    _, nlls = jax.lax.scan(_scan_sn, st0, (o_seq, a_seq, t_seq))
-                    return jnp.where(is_v, jnp.mean(nlls), jnp.asarray(0.0, dtype=jnp.float32))
+                    _, tf_nlls = jax.lax.scan(_scan_tf, st0, (o_seq, a_seq, t_seq))
+                    sn_loss = jnp.mean(tf_nlls)
+
+                    # True open-loop multi-step dreaming loss on the replayed snippet:
+                    # starts from z_0 = encode(o_0) and feeds predicted mean z_hat_{k} forward!
+                    if w_ol > 0.0 and int(cfg.snippet_len) >= 2:
+                        z0 = m.encode(o_seq[0])
+
+                        def _scan_ol(carry, xs):
+                            st, z_cur = carry
+                            a_k, t_k = xs
+                            u_k = a_k if d_act > 0 else None
+                            st_n, _, ze_k, vz_k, _, _ = m.step_dynamics(st, z_cur, u_k)
+                            wb = jax.lax.stop_gradient(vz_k ** beta_r) if beta_r > 0.0 else 1.0
+                            nll = 0.5 * jnp.mean(wb * (((ze_k - t_k[None, :]) ** 2) / vz_k + jnp.log(vz_k)))
+                            z_pred_mean = jnp.mean(ze_k, axis=0)
+                            return (st_n, z_pred_mean), nll
+
+                        _, ol_nlls = jax.lax.scan(_scan_ol, (st0, z0), (a_seq, t_seq))
+                        sn_loss = (1.0 - w_ol) * sn_loss + w_ol * jnp.mean(ol_nlls)
+
+                    return jnp.where(is_v, sn_loss, jnp.asarray(0.0, dtype=jnp.float32))
 
                 sn_losses = jax.vmap(_one_snippet)(
                     batch.obs_seqs, batch.action_seqs, batch.target_seqs, batch.valid_mask

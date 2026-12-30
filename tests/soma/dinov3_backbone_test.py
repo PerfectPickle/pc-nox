@@ -139,6 +139,29 @@ def test_synthetic_dinov3_forward_bf16_matches_fp32_and_soma_step():
     assert jnp.all(jnp.isfinite(plan.action))
 
 
+def test_dinov3_spatial_projector_patch_pca_fitting_and_shapes():
+    """Verify `with_fitted_patch_pca` fits top-k spatial components with unit-RMS output."""
+    rng = jr.PRNGKey(11)
+    # Synthetic patch grids with 4 dominant low-rank spatial modes + small high-dim noise
+    k1, k2, k3 = jr.split(rng, 3)
+    basis = jr.normal(k1, (4, 32))
+    coeffs = jr.normal(k2, (40, 6, 6, 4))
+    pgs = jnp.einsum("nhwk,kd->nhwd", coeffs, basis) + 0.05 * jr.normal(k3, (40, 6, 6, 32))
+
+    proj = DinoV3SpatialProjector(
+        32, cls_out_dim=0, patch_out_dim=4, grid_hw=(4, 4), center_patches=True, per_cell_l2_norm=False
+    )
+    proj_pca = proj.with_fitted_patch_pca(pgs)
+    assert proj_pca.out_dim == 64
+    from pc_nox.models.soma.dinov3 import DinoV3Features
+
+    f = DinoV3Features(cls_token=jnp.zeros((32,)), patch_grid=pgs[0], storage_tokens=jnp.zeros((2, 32)))
+    z = proj_pca(f)
+    assert z.shape == (64,)
+    assert jnp.all(jnp.isfinite(z))
+    assert abs(float(jnp.sqrt(jnp.mean(z ** 2))) - 1.0) < 0.05
+
+
 def _find_local_vitb16() -> Path | None:
     for d in (Path("backbones"), Path(__file__).resolve().parents[2] / "backbones"):
         try:

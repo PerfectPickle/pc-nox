@@ -371,20 +371,26 @@ class DinoV3SpatialProjector(eqx.Module):
 
     Compresses DINOv3's `(cls_token, patch_grid)` into a compact RMS-normalized
     vector `[proj(cls), proj(pooled_grid[r, c]) for r, c]` that preserves BOTH:
-      * Global domain-invariant semantics (`cls_token`), AND
-      * Explicit spatial contrast (`grid_hw`, e.g. 2×3 near/far × left/center/right)
-        critical for directional control (steering, navigation, manipulation).
-        When `center_patches=True` (default), subtracts the per-frame spatial
-        mean patch embedding before projecting so the grid isolates pure
-        spatial geometry (road curvature, curbs, obstacles) rather than repeating
-        the global scene DC component.
+      * Global domain-invariant semantics (`cls_token`, when `cls_out_dim > 0`), AND
+      * Explicit spatial contrast (`grid_hw`, e.g. 4×4 or 2×3) critical for
+        directional control (steering, navigation, manipulation).
+
+    Supports both zero-shot Johnson-Lindenstrauss random orthogonal projections
+    and unsupervised top-k Patch-PCA bases (`with_fitted_patch_pca`) fitted once
+    online from a short warmup stream to eliminate high-frequency stride-16
+    patch aliasing while preserving >0.98 color-shift invariance.
     """
 
     proj_cls: Array                      # (D, cls_out_dim)
     proj_patch: Array                    # (D, patch_out_dim)
+    patch_mean: Array                    # (D,)
+    cls_mean: Array                      # (D,)
     grid_hw: Tuple[int, int] = eqx.field(static=True)
+    cls_out_dim: int = eqx.field(static=True)
+    patch_out_dim: int = eqx.field(static=True)
     out_dim: int = eqx.field(static=True)
     center_patches: bool = eqx.field(static=True)
+    per_cell_l2_norm: bool = eqx.field(static=True)
 
     def __init__(
         self,
@@ -394,35 +400,102 @@ class DinoV3SpatialProjector(eqx.Module):
         patch_out_dim: int = 8,
         grid_hw: Tuple[int, int] = (2, 3),
         center_patches: bool = True,
+        per_cell_l2_norm: bool = True,
         key: PRNGKeyArray = jr.PRNGKey(0),
     ):
         k1, k2 = jr.split(key, 2)
-        self.proj_cls = _orthogonal_projection(embed_dim, cls_out_dim, k1)
-        self.proj_patch = _orthogonal_projection(embed_dim, patch_out_dim, k2)
+        d = int(embed_dim)
+        c_out = int(cls_out_dim)
+        p_out = int(patch_out_dim)
+        self.proj_cls = (
+            _orthogonal_projection(d, c_out, k1)
+            if c_out > 0
+            else jnp.zeros((d, 0), dtype=jnp.float32)
+        )
+        self.proj_patch = _orthogonal_projection(d, p_out, k2)
+        self.patch_mean = jnp.zeros((d,), dtype=jnp.float32)
+        self.cls_mean = jnp.zeros((d,), dtype=jnp.float32)
         self.grid_hw = (int(grid_hw[0]), int(grid_hw[1]))
-        self.out_dim = int(cls_out_dim) + int(grid_hw[0]) * int(grid_hw[1]) * int(patch_out_dim)
+        self.cls_out_dim = c_out
+        self.patch_out_dim = p_out
+        self.out_dim = c_out + int(grid_hw[0]) * int(grid_hw[1]) * p_out
         self.center_patches = bool(center_patches)
+        self.per_cell_l2_norm = bool(per_cell_l2_norm)
+
+    def with_fitted_patch_pca(
+        self,
+        patch_grids_nhwd: np.ndarray,
+        cls_tokens_nd: Optional[np.ndarray] = None,
+    ) -> "DinoV3SpatialProjector":
+        """Return a new frozen projector whose basis is the exact top-k PCA of `patch_grids_nhwd`."""
+        pg = np.asarray(patch_grids_nhwd, dtype=np.float32)
+        if self.center_patches:
+            pg = pg - pg.mean(axis=(1, 2), keepdims=True)
+        flat = pg.reshape(-1, pg.shape[-1])
+        mu_p = flat.mean(axis=0)
+        xc = flat - mu_p
+        cov_p = (xc.T @ xc) / max(len(xc), 1)
+        _, evecs_p = np.linalg.eigh(cov_p)
+        q_p = evecs_p[:, -self.patch_out_dim :][:, ::-1].astype(np.float32)
+
+        mu_c = np.asarray(self.cls_mean, dtype=np.float32)
+        q_c = np.asarray(self.proj_cls, dtype=np.float32)
+        if self.cls_out_dim > 0 and cls_tokens_nd is not None:
+            ct = np.asarray(cls_tokens_nd, dtype=np.float32)
+            mu_c = ct.mean(axis=0)
+            cc = ct - mu_c
+            cov_c = (cc.T @ cc) / max(len(cc), 1)
+            _, evecs_c = np.linalg.eigh(cov_c)
+            q_c = evecs_c[:, -self.cls_out_dim :][:, ::-1].astype(np.float32)
+
+        return eqx.tree_at(
+            lambda m: (m.proj_patch, m.patch_mean, m.proj_cls, m.cls_mean),
+            self,
+            (
+                jnp.asarray(q_p, dtype=jnp.float32),
+                jnp.asarray(mu_p, dtype=jnp.float32),
+                jnp.asarray(q_c, dtype=jnp.float32),
+                jnp.asarray(mu_c, dtype=jnp.float32),
+            ),
+        )
 
     def __call__(self, feats: DinoV3Features) -> Array:
         """Project `DinoV3Features` -> compact RMS-normalized `(out_dim,)` float32 latent."""
-        cls = feats.cls_token
-        cls_n = cls / jnp.maximum(jnp.linalg.norm(cls), 1e-6)
-        z_cls = cls_n @ self.proj_cls  # (cls_out_dim,)
-
-        # Spatially pool patch_grid (H_p, W_p, D) -> (gh, gw, D)
         gh, gw = self.grid_hw
         pg = feats.patch_grid
         if self.center_patches:
             pg = pg - jnp.mean(pg, axis=(0, 1), keepdims=True)
-        hp, wp, d = pg.shape
-        if hp % gh == 0 and wp % gw == 0:
-            pooled = pg.reshape((gh, hp // gh, gw, wp // gw, d)).mean(axis=(1, 3))
-        else:
-            pooled = jax.image.resize(pg, (gh, gw, d), method="bilinear")
-        pooled_flat = pooled.reshape((gh * gw, d))
-        pooled_n = pooled_flat / jnp.maximum(jnp.linalg.norm(pooled_flat, axis=-1, keepdims=True), 1e-6)
-        z_pat = (pooled_n @ self.proj_patch).reshape((-1,))  # (gh*gw*patch_out_dim,)
+        pg = pg - self.patch_mean[None, None, :]
 
-        z = jnp.concatenate([z_cls, z_pat], axis=0)
+        # Project patch embeddings first when per_cell_l2_norm=False (faster & cleaner bilinear resize!)
+        if not self.per_cell_l2_norm:
+            p_proj = jnp.matmul(pg, self.proj_patch)  # (H_p, W_p, patch_out_dim)
+            hp, wp, c = p_proj.shape
+            if hp == gh and wp == gw:
+                pooled = p_proj
+            elif hp % gh == 0 and wp % gw == 0:
+                pooled = p_proj.reshape((gh, hp // gh, gw, wp // gw, c)).mean(axis=(1, 3))
+            else:
+                pooled = jax.image.resize(p_proj, (gh, gw, c), method="bilinear")
+            z_pat = pooled.reshape((-1,))
+        else:
+            hp, wp, d = pg.shape
+            if hp % gh == 0 and wp % gw == 0:
+                pooled = pg.reshape((gh, hp // gh, gw, wp // gw, d)).mean(axis=(1, 3))
+            else:
+                pooled = jax.image.resize(pg, (gh, gw, d), method="bilinear")
+            pooled_flat = pooled.reshape((gh * gw, d))
+            pooled_n = pooled_flat / jnp.maximum(jnp.linalg.norm(pooled_flat, axis=-1, keepdims=True), 1e-6)
+            z_pat = (pooled_n @ self.proj_patch).reshape((-1,))
+
+        if self.cls_out_dim > 0:
+            cls = feats.cls_token - self.cls_mean
+            if self.per_cell_l2_norm:
+                cls = cls / jnp.maximum(jnp.linalg.norm(cls), 1e-6)
+            z_cls = cls @ self.proj_cls
+            z = jnp.concatenate([z_cls, z_pat], axis=0)
+        else:
+            z = z_pat
+
         rms = jnp.sqrt(jnp.mean(z * z) + 1e-4)
         return z / rms

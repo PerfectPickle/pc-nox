@@ -247,6 +247,55 @@ def test_ssm_fast_local_wx_bx_match_exact_bptt(mimo_rank):
     assert float(jnp.max(jnp.abs(g_bx - bptt_grads.rec.b_x))) < 2e-4
 
 
+def test_ssm_fast_local_phase_and_damping_traces_match_exact_bptt():
+    """When `use_delta_rule=False`, `fast_local` traces for `a_base, theta_base, b_theta, w_theta`
+    MUST match exact full-sequence BPTT to machine precision in O(M*P*D_phase) memory!"""
+    cfg = OscillatoryDeltaSsmConfig(
+        in_dim=4,
+        out_dim=3,
+        num_modes=5,
+        state_channels=4,
+        phase_dim=2,
+        mimo_rank=1,
+        use_delta_rule=False,
+        use_trapezoidal=True,
+        trace_mode="fast_local",
+        trace_selective_phase=True,
+    )
+    ssm = OscillatoryDeltaSSM(cfg, key=jr.PRNGKey(31))
+    t_steps = 10
+    us = jr.normal(jr.PRNGKey(11), (t_steps, 4))
+    ps = jr.normal(jr.PRNGKey(12), (t_steps, 2))
+    tgts = jr.normal(jr.PRNGKey(13), (t_steps, 3))
+
+    def _bptt_loss(model: OscillatoryDeltaSSM) -> jax.Array:
+        st = model.init_state()
+        total = jnp.asarray(0.0, dtype=jnp.float32)
+        for t in range(t_steps):
+            out = model.step(st, us[t], phase_ctrl=ps[t])
+            st = out.state
+            total = total + 0.5 * jnp.sum((out.y - tgts[t]) ** 2)
+        return total
+
+    bptt_grads = eqx.filter_grad(_bptt_loss)(ssm)
+
+    st = ssm.init_state()
+    tr = ssm.init_traces()
+    acc = jax.tree_util.tree_map(lambda a: jnp.zeros_like(a) if eqx.is_inexact_array(a) else a, ssm.rec)
+    for t in range(t_steps):
+        out, tr, _, g_t = ssm.step_with_traced_grad(
+            st, tr, us[t], lambda y, tgt=tgts[t]: 0.5 * jnp.sum((y - tgt) ** 2),
+            phase_ctrl=ps[t],
+            apply_phase_lr_scale=False,
+        )
+        st = out.state
+        acc = jax.tree_util.tree_map(lambda a, b: (a + b) if eqx.is_inexact_array(a) else a, acc, g_t.rec)
+
+    for attr in ("w_x", "b_x", "a_base", "w_a", "theta_base", "b_theta", "w_theta"):
+        err = float(jnp.max(jnp.abs(getattr(acc, attr) - getattr(bptt_grads.rec, attr))))
+        assert err < 2e-4, f"fast_local {attr} mismatch vs exact BPTT: {err}"
+
+
 def test_ssm_bibo_stability_and_exact_snapshot_branching():
     """Verify infinite-horizon constant-forcing norm bound and exact O(1) snapshot cloning."""
     cfg = OscillatoryDeltaSsmConfig(

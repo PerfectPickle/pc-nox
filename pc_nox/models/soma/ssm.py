@@ -103,6 +103,8 @@ class OscillatoryDeltaSsmConfig:
     init_delta_bias: float = -2.0
     phase_lr_scale: float = 0.25
     trace_mode: str = "fast_local"
+    trace_selective_phase: bool = True
+    trace_selective_damping: bool = True
 
     def __post_init__(self):
         if self.in_dim < 1 or self.out_dim < 1:
@@ -146,16 +148,29 @@ class SsmStepOutput(NamedTuple):
 
 
 class FastLocalTraces(eqx.Module):
-    """Compact $O(M(P + R D_{\text{in}}))$ complex eligibility traces for `trace_mode='fast_local'`."""
+    r"""Compact $O(M(P(1 + D_{\text{phase}}) + R D_{\text{in}}))$ complex eligibility traces
+    for `trace_mode='fast_local'`.
 
-    e_wx_re: Array     # (M, R, D_in) exact complex trace for w_x
-    e_wx_im: Array     # (M, R, D_in)
-    e_bx_re: Array     # (M, R) exact complex trace for b_x
-    e_bx_im: Array     # (M, R)
-    e_abase_re: Array  # (M, P) exact complex trace for a_base
-    e_abase_im: Array  # (M, P)
-    e_tbase_re: Array  # (M, P) exact complex trace for theta_base
-    e_tbase_im: Array  # (M, P)
+    Tracks exact infinite-horizon traces for `(w_x, b_x)` (even with Delta-Rule +
+    Trapezoidal + MIMO) AND exact per-mode traces for `(a_base, theta_base, b_theta, w_theta)`.
+    """
+
+    e_wx_re: Array                  # (M, R, D_in) exact complex trace for w_x
+    e_wx_im: Array                  # (M, R, D_in)
+    e_bx_re: Array                  # (M, R) exact complex trace for b_x
+    e_bx_im: Array                  # (M, R)
+    e_abase_re: Array               # (M, P) exact complex trace for a_base
+    e_abase_im: Array               # (M, P)
+    e_tbase_re: Array               # (M, P) exact complex trace for theta_base
+    e_tbase_im: Array               # (M, P)
+    e_btheta_re: Array              # (M, P) exact per-mode trace for b_theta
+    e_btheta_im: Array              # (M, P)
+    e_wtheta_re: Optional[Array]    # (M, P, D_phase) exact per-mode trace for w_theta
+    e_wtheta_im: Optional[Array]    # (M, P, D_phase)
+    e_wa_re: Optional[Array]        # (M, P, D_in) exact per-mode trace for selective damping w_a
+    e_wa_im: Optional[Array]        # (M, P, D_in)
+    e_beta_re: Optional[Array]      # (M, P) exact trace for Delta-Rule erasure bias b_eta
+    e_beta_im: Optional[Array]      # (M, P)
 
 
 class ExactRtrlTraces(eqx.Module):
@@ -421,11 +436,15 @@ class OscillatoryDeltaSSM(eqx.Module):
         """Create zero-initialized online eligibility traces matched to `config.trace_mode`."""
         cfg = self.config
         m, p, r, d_in = cfg.num_modes, cfg.state_channels, cfg.mimo_rank, cfg.in_dim
+        d_ph = int(cfg.phase_dim) if cfg.phase_dim > 0 else d_in
         if cfg.trace_mode == "exact_rtrl":
             rec_arr = eqx.filter(self.rec, eqx.is_inexact_array)
             e_re = jax.tree_util.tree_map(lambda a: jnp.zeros((m, p) + a.shape, dtype=dtype), rec_arr)
             e_im = jax.tree_util.tree_map(lambda a: jnp.zeros((m, p) + a.shape, dtype=dtype), rec_arr)
             return ExactRtrlTraces(e_re=e_re, e_im=e_im)
+        use_wth = bool(cfg.trace_selective_phase)
+        use_wa = bool(cfg.trace_selective_damping) and (m * p * d_in <= 65536)
+        use_beta = bool(cfg.use_delta_rule)
         return FastLocalTraces(
             e_wx_re=jnp.zeros((m, r, d_in), dtype=dtype),
             e_wx_im=jnp.zeros((m, r, d_in), dtype=dtype),
@@ -435,6 +454,14 @@ class OscillatoryDeltaSSM(eqx.Module):
             e_abase_im=jnp.zeros((m, p), dtype=dtype),
             e_tbase_re=jnp.zeros((m, p), dtype=dtype),
             e_tbase_im=jnp.zeros((m, p), dtype=dtype),
+            e_btheta_re=jnp.zeros((m, p), dtype=dtype),
+            e_btheta_im=jnp.zeros((m, p), dtype=dtype),
+            e_wtheta_re=jnp.zeros((m, p, d_ph), dtype=dtype) if use_wth else None,
+            e_wtheta_im=jnp.zeros((m, p, d_ph), dtype=dtype) if use_wth else None,
+            e_wa_re=jnp.zeros((m, p, d_in), dtype=dtype) if use_wa else None,
+            e_wa_im=jnp.zeros((m, p, d_in), dtype=dtype) if use_wa else None,
+            e_beta_re=jnp.zeros((m, p), dtype=dtype) if use_beta else None,
+            e_beta_im=jnp.zeros((m, p), dtype=dtype) if use_beta else None,
         )
 
     # ------------------------------------------------------------------ #
@@ -490,9 +517,8 @@ class OscillatoryDeltaSSM(eqx.Module):
         a_t = float(cfg.min_damping) + jax.nn.softplus(a_raw)
         alpha = jnp.exp(-dt * a_t)  # (M,) in (0, exp(-dt * min_damping)]
 
-        theta_mod = float(cfg.max_omega) * jnp.tanh(
-            jnp.matmul(rec.w_theta, phase_inp, precision=_HI) + rec.b_theta
-        )
+        theta_tanh = jnp.tanh(jnp.matmul(rec.w_theta, phase_inp, precision=_HI) + rec.b_theta)
+        theta_mod = float(cfg.max_omega) * theta_tanh
         theta = rec.theta_base + theta_mod  # (M,)
         ang = dt * theta
         cos_t = jnp.cos(ang)
@@ -514,9 +540,12 @@ class OscillatoryDeltaSSM(eqx.Module):
 
         # 3. Complex Delta-Rule erasure gain eta_t in [0, delta_max]
         if cfg.use_delta_rule and rec.w_eta is not None and rec.b_eta is not None:
-            eta = float(cfg.delta_max) * jax.nn.sigmoid(jnp.dot(rec.w_eta, u_curr) + rec.b_eta)
+            eta_sig = jax.nn.sigmoid(jnp.dot(rec.w_eta, u_curr) + rec.b_eta)
+            eta = float(cfg.delta_max) * eta_sig
+            eta_deriv = eta * (1.0 - eta_sig)
         else:
             eta = jnp.asarray(0.0, dtype=dtype)
+            eta_deriv = jnp.asarray(0.0, dtype=dtype)
 
         # Scale k_hat by 1/sqrt(R) so spectral norm ||k_hat||_2 <= 1 even when R > 1
         inv_sqrt_r = 1.0 / math.sqrt(float(r))
@@ -524,9 +553,23 @@ class OscillatoryDeltaSSM(eqx.Module):
         k_hat_im = k_im * inv_sqrt_r
 
         # 4. Apply strictly contractive linear operator T_t(H_{t-1})
+        a_col = alpha[:, None]
+        c_col_r = cos_t[:, None]
+        s_col_r = sin_t[:, None]
+        h_rot_re = a_col * (c_col_r * h_re_prev - s_col_r * h_im_prev)
+        h_rot_im = a_col * (s_col_r * h_re_prev + c_col_r * h_im_prev)
         h_erased_re, h_erased_im = _apply_linear_operator_T(
             h_re_prev, h_im_prev, alpha, cos_t, sin_t, k_hat_re, k_hat_im, eta, cfg.use_delta_rule
         )
+        # Exact erasure delta k_hat (k_hat^H H_rot) = (H_rot - H_erased) / eta (computed directly via projection!)
+        if cfg.use_delta_rule:
+            v_re = jnp.matmul(k_hat_re.T, h_rot_re, precision=_HI) + jnp.matmul(k_hat_im.T, h_rot_im, precision=_HI)
+            v_im = jnp.matmul(k_hat_re.T, h_rot_im, precision=_HI) - jnp.matmul(k_hat_im.T, h_rot_re, precision=_HI)
+            erase_proj_re = jnp.matmul(k_hat_re, v_re, precision=_HI) - jnp.matmul(k_hat_im, v_im, precision=_HI)
+            erase_proj_im = jnp.matmul(k_hat_re, v_im, precision=_HI) + jnp.matmul(k_hat_im, v_re, precision=_HI)
+        else:
+            erase_proj_re = jnp.zeros_like(h_rot_re)
+            erase_proj_im = jnp.zeros_like(h_rot_im)
 
         # 5. Exponential-Trapezoidal state injection:
         #    beta_t * exp(i*dt*theta_t) * (k_{t-1} x_{t-1}^T) + gamma_t * (k_t x_t^T)
@@ -551,9 +594,13 @@ class OscillatoryDeltaSSM(eqx.Module):
         aux = {
             "alpha": alpha,
             "theta": theta,
+            "theta_tanh": theta_tanh,
             "cos_t": cos_t,
             "sin_t": sin_t,
             "eta": eta,
+            "eta_deriv": eta_deriv,
+            "erase_proj_re": erase_proj_re,
+            "erase_proj_im": erase_proj_im,
             "beta": beta,
             "gamma": gamma,
             "a_raw": a_raw,
@@ -835,25 +882,91 @@ class OscillatoryDeltaSSM(eqx.Module):
                     g_h_im.T, ebx_im_n[:, 0], precision=_HI
                 )
 
-            # (c) Exact infinite-horizon compact traces for a_base and theta_base: shape (M, P)
-            ea_re_p, ea_im_p = _apply_linear_operator_T(
-                traces.e_abase_re, traces.e_abase_im, alpha, cos_t, sin_t, k_hat_re, k_hat_im, eta, cfg.use_delta_rule
-            )
-            et_re_p, et_im_p = _apply_linear_operator_T(
-                traces.e_tbase_re, traces.e_tbase_im, alpha, cos_t, sin_t, k_hat_re, k_hat_im, eta, cfg.use_delta_rule
-            )
+            # (c) Exact per-mode traces for a_base, theta_base, b_theta, and selective w_theta!
+            # When use_delta_rule=True, diagonal mode retention (1 - eta * sum_r |k_hat[m, r]|^2)
+            # keeps each mode's parameter trace strictly contractive and aligned to mode m.
+            if cfg.use_delta_rule:
+                diag_keep = 1.0 - eta * jnp.sum(k_hat_re * k_hat_re + k_hat_im * k_hat_im, axis=-1)
+                a_diag = alpha * diag_keep
+            else:
+                a_diag = alpha
+
+            def _prop_diag(tr_re, tr_im):
+                bsh = (a_diag.shape[0],) + (1,) * (tr_re.ndim - 1)
+                ab = jnp.reshape(a_diag, bsh)
+                cb = jnp.reshape(cos_t, bsh)
+                sb = jnp.reshape(sin_t, bsh)
+                return ab * (cb * tr_re - sb * tr_im), ab * (sb * tr_re + cb * tr_im)
+
+            ea_re_p, ea_im_p = _prop_diag(traces.e_abase_re, traces.e_abase_im)
+            et_re_p, et_im_p = _prop_diag(traces.e_tbase_re, traces.e_tbase_im)
+            ebt_re_p, ebt_im_p = _prop_diag(traces.e_btheta_re, traces.e_btheta_im)
+
             # d(H_t)/d(a_base_m) = -dt * sigmoid(a_raw_m) * (h_erased + inj_prev)
             da_scale = (-dt_arr * jax.nn.sigmoid(aux["a_raw"]))[:, None]
             ea_re_n = ea_re_p + da_scale * (aux["h_erased_re"] + aux["inj_prev_re"])
             ea_im_n = ea_im_p + da_scale * (aux["h_erased_im"] + aux["inj_prev_im"])
 
-            # d(H_t)/d(theta_base_m) = i * dt * (h_erased_before_erasure -> exact via i*dt*(h_erased + inj_prev))
-            # (exact when delta_rule=False; accurate contractive approx when delta_rule=True)
-            et_re_n = et_re_p - dt_arr * (aux["h_erased_im"] + aux["inj_prev_im"])
-            et_im_n = et_im_p + dt_arr * (aux["h_erased_re"] + aux["inj_prev_re"])
+            # d(H_t)/d(theta_m) = i * dt * (h_erased + inj_prev)
+            dtheta_re = -dt_arr * (aux["h_erased_im"] + aux["inj_prev_im"])
+            dtheta_im = dt_arr * (aux["h_erased_re"] + aux["inj_prev_re"])
+            et_re_n = et_re_p + dtheta_re
+            et_im_n = et_im_p + dtheta_im
+
+            # d(theta_m)/d(b_theta_m) = max_omega * sech^2(z_theta_m)
+            sech2 = 1.0 - aux["theta_tanh"] ** 2
+            dth_dz = (float(cfg.max_omega) * sech2)[:, None]  # (M, 1)
+            ebt_re_n = ebt_re_p + dth_dz * dtheta_re
+            ebt_im_n = ebt_im_p + dth_dz * dtheta_im
 
             g_abase = jnp.sum(g_h_re * ea_re_n + g_h_im * ea_im_n, axis=-1)
             g_tbase = jnp.sum(g_h_re * et_re_n + g_h_im * et_im_n, axis=-1)
+            g_btheta = jnp.sum(g_h_re * ebt_re_n + g_h_im * ebt_im_n, axis=-1)
+
+            g_rec_local = eqx.combine(g_rec_local_dyn, rec_stat)
+
+            g_rec = eqx.tree_at(
+                lambda r: (r.w_x, r.b_x, r.a_base, r.theta_base, r.b_theta),
+                g_rec_local,
+                (g_wx, g_bx, g_abase, g_tbase, g_btheta),
+            )
+
+            if cfg.trace_selective_phase and traces.e_wtheta_re is not None and traces.e_wtheta_im is not None:
+                ewt_re_p, ewt_im_p = _prop_diag(traces.e_wtheta_re, traces.e_wtheta_im)
+                ewt_re_n = ewt_re_p + (dth_dz * dtheta_re)[:, :, None] * p_inp[None, None, :]
+                ewt_im_n = ewt_im_p + (dth_dz * dtheta_im)[:, :, None] * p_inp[None, None, :]
+                g_wtheta = jnp.einsum("mp,mpd->md", g_h_re, ewt_re_n, precision=_HI) + jnp.einsum(
+                    "mp,mpd->md", g_h_im, ewt_im_n, precision=_HI
+                )
+                g_rec = eqx.tree_at(lambda r: r.w_theta, g_rec, g_wtheta)
+            else:
+                ewt_re_n, ewt_im_n = traces.e_wtheta_re, traces.e_wtheta_im
+
+            # (d) Exact per-mode trace for selective damping w_a (when compact: M*P*D_in <= 65536)
+            if traces.e_wa_re is not None and traces.e_wa_im is not None:
+                ewa_re_p, ewa_im_p = _prop_diag(traces.e_wa_re, traces.e_wa_im)
+                da_re = da_scale * (aux["h_erased_re"] + aux["inj_prev_re"])
+                da_im = da_scale * (aux["h_erased_im"] + aux["inj_prev_im"])
+                ewa_re_n = ewa_re_p + da_re[:, :, None] * u[None, None, :]
+                ewa_im_n = ewa_im_p + da_im[:, :, None] * u[None, None, :]
+                g_wa = jnp.einsum("mp,mpd->md", g_h_re, ewa_re_n, precision=_HI) + jnp.einsum(
+                    "mp,mpd->md", g_h_im, ewa_im_n, precision=_HI
+                )
+                g_rec = eqx.tree_at(lambda r: r.w_a, g_rec, g_wa)
+            else:
+                ewa_re_n, ewa_im_n = traces.e_wa_re, traces.e_wa_im
+
+            # (e) Exact infinite-horizon trace for Delta-Rule erasure bias b_eta: shape (M, P)
+            if cfg.use_delta_rule and traces.e_beta_re is not None and traces.e_beta_im is not None:
+                ebeta_re_p, ebeta_im_p = _apply_linear_operator_T(
+                    traces.e_beta_re, traces.e_beta_im, alpha, cos_t, sin_t, k_hat_re, k_hat_im, eta, True
+                )
+                ebeta_re_n = ebeta_re_p - aux["eta_deriv"] * aux["erase_proj_re"]
+                ebeta_im_n = ebeta_im_p - aux["eta_deriv"] * aux["erase_proj_im"]
+                g_beta = jnp.sum(g_h_re * ebeta_re_n + g_h_im * ebeta_im_n)
+                g_rec = eqx.tree_at(lambda r: r.b_eta, g_rec, g_beta)
+            else:
+                ebeta_re_n, ebeta_im_n = traces.e_beta_re, traces.e_beta_im
 
             traces_next = FastLocalTraces(
                 e_wx_re=ewx_re_n,
@@ -864,13 +977,14 @@ class OscillatoryDeltaSSM(eqx.Module):
                 e_abase_im=ea_im_n,
                 e_tbase_re=et_re_n,
                 e_tbase_im=et_im_n,
-            )
-
-            g_rec_local = eqx.combine(g_rec_local_dyn, rec_stat)
-            g_rec = eqx.tree_at(
-                lambda r: (r.w_x, r.b_x, r.a_base, r.theta_base),
-                g_rec_local,
-                (g_wx, g_bx, g_abase, g_tbase),
+                e_btheta_re=ebt_re_n,
+                e_btheta_im=ebt_im_n,
+                e_wtheta_re=ewt_re_n,
+                e_wtheta_im=ewt_im_n,
+                e_wa_re=ewa_re_n,
+                e_wa_im=ewa_im_n,
+                e_beta_re=ebeta_re_n,
+                e_beta_im=ebeta_im_n,
             )
 
         # Two-timescale phase protection to avoid mid-episode phase-drift corruption

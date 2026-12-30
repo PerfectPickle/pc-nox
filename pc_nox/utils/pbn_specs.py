@@ -606,6 +606,8 @@ def make_agentic_pbn_config(
     prior_merge: Optional[str] = None,
     posterior_merge: Optional[str] = None,
     conv_decoder_kind: str = "conv_upsample",
+    coord_conv: bool = False,
+    pool_mode: str = "gap",
     enable_eligibility_traces: bool = True,
     highway_alpha: Optional[float] = None,
     highway_grid_size: Optional[int] = None,
@@ -665,6 +667,8 @@ def make_agentic_pbn_config(
         if memory_kind == "dpc_cgc":
             lvl_mem_opts["max_horizon"] = float(max_horizon)
             lvl_mem_opts["mod_rank"] = auto_mod_rank(lvl_mem_dim)
+        elif memory_kind == "mamba3":
+            lvl_mem_opts["max_horizon"] = float(max_horizon)
         elif memory_kind == "cgc":
             lvl_mem_opts["log_spaced_init"] = True
             lvl_mem_opts["max_horizon"] = float(max_horizon)
@@ -683,7 +687,11 @@ def make_agentic_pbn_config(
         if is_conv_in:
             enc_kind = "conv_res"
             dec_kind = str(conv_decoder_kind)
-            enc_opts: Dict[str, Any] = {"num_blocks": 1}
+            enc_opts: Dict[str, Any] = {
+                "num_blocks": 1,
+                "coord_conv": bool(coord_conv),
+                "pool_mode": str(pool_mode),
+            }
             dec_opts: Dict[str, Any] = {}
         else:
             enc_kind = "mlp"

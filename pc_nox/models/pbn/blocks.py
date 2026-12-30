@@ -306,6 +306,8 @@ class ConvResEncoder(BlockBase):
     out_shape: Tuple[int, ...] = eqx.field(static=True)
     target_hw: Optional[Tuple[int, int]] = eqx.field(static=True)
     use_gap: bool = eqx.field(static=True)
+    coord_conv: bool = eqx.field(static=True)
+    pool_mode: str = eqx.field(static=True)
 
     def __init__(
         self,
@@ -323,10 +325,17 @@ class ConvResEncoder(BlockBase):
         conv_channels: Optional[int] = None,
         downsample_stride: Optional[int] = None,
         fc_hidden_dims: Sequence[int] = (),
+        coord_conv: bool = False,
+        pool_mode: str = "gap",
     ):
         if len(in_shape) != 3:
             raise ValueError(f"ConvResEncoder requires 3-D (C, H, W) in_shape, got {in_shape}")
+        if pool_mode not in ("gap", "spatial_softmax", "gap_and_softmax"):
+            raise ValueError(
+                f"pool_mode must be 'gap', 'spatial_softmax', or 'gap_and_softmax', got {pool_mode!r}"
+            )
         c_in, h_in, w_in = in_shape
+        c_in_eff = c_in + (2 if coord_conv else 0)
         use_gap = len(out_shape) == 1
         if not use_gap and len(out_shape) != 3:
             raise ValueError(f"ConvResEncoder out_shape must be 1-D or 3-D, got {out_shape}")
@@ -358,7 +367,7 @@ class ConvResEncoder(BlockBase):
 
         k_stem, k_blocks, k_head = jr.split(key, 3)
         self.stem_conv = eqx.nn.Conv2d(
-            c_in, c_mid, kernel_size=(kh, kw), stride=(sh, sw), padding=(pad_h, pad_w), key=k_stem
+            c_in_eff, c_mid, kernel_size=(kh, kw), stride=(sh, sw), padding=(pad_h, pad_w), key=k_stem
         )
         self.stem_norm = build_norm(norm_name, (c_mid,)) if int(num_blocks) == 0 else build_norm("none", (c_mid,))
 
@@ -378,11 +387,13 @@ class ConvResEncoder(BlockBase):
         )
 
         if use_gap:
-            if c_mid == out_shape[0] and not fc_hidden_dims:
+            pool_mult = 1 if pool_mode == "gap" else (2 if pool_mode == "spatial_softmax" else 3)
+            pooled_dim = c_mid * pool_mult
+            if pooled_dim == out_shape[0] and not fc_hidden_dims:
                 self.head = None
             else:
                 self.head = MlpBlock(
-                    (c_mid,),
+                    (pooled_dim,),
                     out_shape,
                     key=k_head,
                     act_fn=act_fn,
@@ -398,6 +409,23 @@ class ConvResEncoder(BlockBase):
         self.out_shape = out_shape
         self.target_hw = target_hw
         self.use_gap = use_gap
+        self.coord_conv = bool(coord_conv)
+        self.pool_mode = str(pool_mode)
+
+    @staticmethod
+    def _spatial_soft_argmax(h: Array) -> Array:
+        """Per-channel 2-D Spatial Soft-Argmax returning expected `(y, x)` in `[-1, 1]`."""
+        c, hh, ww = h.shape
+        logits = jnp.reshape(h, (c, hh * ww))
+        attn = jax.nn.softmax(logits, axis=-1)
+        ys = jnp.linspace(-1.0, 1.0, hh, dtype=h.dtype) if hh > 1 else jnp.zeros((1,), dtype=h.dtype)
+        xs = jnp.linspace(-1.0, 1.0, ww, dtype=h.dtype) if ww > 1 else jnp.zeros((1,), dtype=h.dtype)
+        gy, gx = jnp.meshgrid(ys, xs, indexing="ij")
+        gy_flat = jnp.reshape(gy, (hh * ww,))
+        gx_flat = jnp.reshape(gx, (hh * ww,))
+        ey = attn @ gy_flat
+        ex = attn @ gx_flat
+        return jnp.concatenate([ey, ex], axis=0)
 
     def __call__(
         self,
@@ -407,6 +435,12 @@ class ConvResEncoder(BlockBase):
         inference: bool = False,
         batch_axis_name: Optional[str] = None,
     ) -> Array:
+        if self.coord_conv:
+            _, hh, ww = x.shape
+            ys = jnp.linspace(-1.0, 1.0, hh, dtype=x.dtype) if hh > 1 else jnp.zeros((1,), dtype=x.dtype)
+            xs = jnp.linspace(-1.0, 1.0, ww, dtype=x.dtype) if ww > 1 else jnp.zeros((1,), dtype=x.dtype)
+            gy, gx = jnp.meshgrid(ys, xs, indexing="ij")
+            x = jnp.concatenate([x, gy[None, :, :], gx[None, :, :]], axis=0)
         h = self.stem_conv(x)
         if self.target_hw is not None and h.shape[1:] != self.target_hw:
             h = jax.image.resize(h, (h.shape[0], *self.target_hw), method="bilinear")
@@ -420,7 +454,12 @@ class ConvResEncoder(BlockBase):
             h = block(h, key=keys[i], inference=inference, batch_axis_name=batch_axis_name)
 
         if self.use_gap:
-            h = jnp.mean(h, axis=(1, 2))
+            if self.pool_mode == "gap":
+                h = jnp.mean(h, axis=(1, 2))
+            elif self.pool_mode == "spatial_softmax":
+                h = self._spatial_soft_argmax(h)
+            else:
+                h = jnp.concatenate([jnp.mean(h, axis=(1, 2)), self._spatial_soft_argmax(h)], axis=0)
             if self.head is not None:
                 h = self.head(h, key=keys[len(self.blocks)], inference=inference, batch_axis_name=batch_axis_name)
         return h
@@ -724,6 +763,8 @@ def _build_conv_res_enc(ctx: BlockBuildContext) -> BlockBase:
         conv_channels=ctx.options.get("conv_channels", None),
         downsample_stride=ctx.options.get("downsample_stride", None),
         fc_hidden_dims=ctx.options.get("fc_hidden_dims", ()),
+        coord_conv=bool(ctx.options.get("coord_conv", False)),
+        pool_mode=str(ctx.options.get("pool_mode", "gap")),
     )
 
 

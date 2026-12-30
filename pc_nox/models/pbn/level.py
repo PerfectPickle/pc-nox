@@ -154,18 +154,28 @@ class PbnLevel(eqx.Module):
             `(memory_output, mem_next, posterior, decoder_output, mem_aux_loss, log_prec, trace_info)`.
         """
         k_mem, k_post, k_dec = jr.split(key, 3) if key is not None else (None, None, None)
-        mem_out, mem_next, mem_aux_loss, trace_info = self.memory.call_with_aux(
-            encoded,
-            mem_prev,
-            control_input=control_input,
-            key=k_mem,
-            inference=inference,
-        )
-        # Optional zero-valued probe injected into `mem_next -> delta` for exact single-pass
-        # e-prop eligibility gradient extraction (zero runtime effect when `dh_probe is None`).
-        if dh_probe is not None and hasattr(self.memory, "w_out"):
-            from .memory import _channel_linear
-            mem_out = mem_out + _channel_linear(self.memory.w_out, None, dh_probe)
+        if getattr(self.memory, "handles_dh_probe", False):
+            mem_out, mem_next, mem_aux_loss, trace_info = self.memory.call_with_aux(
+                encoded,
+                mem_prev,
+                control_input=control_input,
+                dh_probe=dh_probe,
+                key=k_mem,
+                inference=inference,
+            )
+        else:
+            mem_out, mem_next, mem_aux_loss, trace_info = self.memory.call_with_aux(
+                encoded,
+                mem_prev,
+                control_input=control_input,
+                key=k_mem,
+                inference=inference,
+            )
+            # Optional zero-valued probe injected into `mem_next -> delta` for exact single-pass
+            # e-prop eligibility gradient extraction (zero runtime effect when `dh_probe is None`).
+            if dh_probe is not None and hasattr(self.memory, "w_out"):
+                from .memory import _channel_linear
+                mem_out = mem_out + _channel_linear(self.memory.w_out, None, dh_probe)
 
         skip_in = jax.lax.stop_gradient(mem_out) if stop_grad_posterior_skip else mem_out
         posterior = call_merge(

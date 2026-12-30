@@ -32,6 +32,19 @@ from .ghgf import (
     pool_residuals_for_ghgf,
     step_ghgf,
 )
+from .pbn_bridge import (
+    PbnSomaBundle,
+    PbnSomaConfig,
+    PbnSomaState,
+    build_pbn_soma_system,
+    compute_pbn_latent_dim,
+    extract_pbn_soma_latent,
+    pbn_soma_online_step,
+    plan_pbn_soma_continuous_efe,
+    plan_pbn_soma_discrete_efe,
+    reset_pbn_soma_episode,
+    resolve_pbn_latent_levels,
+)
 from .ssm import (
     ExactRtrlTraces,
     FastLocalTraces,
@@ -114,4 +127,16 @@ __all__ = [
     "plan_soma_continuous_efe",
     "SomaDiscreteHabit",
     "distill_efe_to_habit",
+    # PBN + SOMA Multimodal Visual Bridge
+    "PbnSomaConfig",
+    "PbnSomaState",
+    "PbnSomaBundle",
+    "resolve_pbn_latent_levels",
+    "compute_pbn_latent_dim",
+    "extract_pbn_soma_latent",
+    "build_pbn_soma_system",
+    "reset_pbn_soma_episode",
+    "pbn_soma_online_step",
+    "plan_pbn_soma_discrete_efe",
+    "plan_pbn_soma_continuous_efe",
 ]

@@ -28,10 +28,6 @@ Built-in memory kinds:
                       PBN's posterior memory slot! Performs fast local PC
                       settling (`settle_scan`), emits its local VFE as an aux
                       loss, and outputs a predictive dynamical prior.
-  * `"titans_slot"` : In-slot Titans + HOPE Continuum Neural Memory
-                      (`TitansHopeMemoryState`, multi-frequency CMS `(1, 4, 16)`
-                      with surprise-momentum & adaptive forgetting), updated
-                      100% online at test time with zero outer backprop.
   * `"none"` / `"identity"`: Stateless pass-through (used in `PBN classic PC`).
 
 Register custom memory cells via `@register_memory("my_cell", state_shape=...)`.
@@ -44,20 +40,11 @@ import zlib
 
 import equinox as eqx
 import jax
-import jax.flatten_util
 import jax.nn as jnn
 import jax.numpy as jnp
 import jax.random as jr
 import optax
 from jaxtyping import Array, PRNGKeyArray
-
-from pc_nox.memory.titans_hope import (
-    TitansHopeConfig,
-    init_titans_hope_memory,
-    query_titans_hope_memory,
-    resolve_titans_config,
-    update_titans_hope_memory,
-)
 from pc_nox.models.graph.config import GraphModelConfig, NodeSpec
 from pc_nox.models.graph.model import GraphModel
 from pc_nox.models.graph.nodes.modulation import (
@@ -700,139 +687,6 @@ class TpchGraphMemoryCell(MemoryCellBase):
         return out, h_next
 
 
-def _titans_slot_template(mem_dim: int, action_dim: int, opts: Mapping[str, Any]):
-    cfg = resolve_titans_config(
-        mem_dim,
-        TitansHopeConfig(
-            hidden_dim=opts.get("hidden_dim", None),
-            num_layers=int(opts.get("num_layers", 2)),
-            chunk_periods=tuple(int(c) for c in opts.get("chunk_periods", (1, 4, 16))),
-            base_lr=float(opts.get("base_lr", 0.25)),
-            momentum_base=float(opts.get("momentum_base", 0.45)),
-            forget_base=float(opts.get("forget_base", 0.015)),
-        ),
-    )
-    key_dim = int(mem_dim) + int(action_dim)
-    seed = int(opts.get("seed", 0))
-    mem = init_titans_hope_memory(mem_dim, cfg, key_dim=key_dim, key=jr.PRNGKey(seed))
-    flat_mem, unravel_fn = jax.flatten_util.ravel_pytree(mem)
-    return cfg, key_dim, flat_mem, unravel_fn
-
-
-class TitansHopeMemoryCell(MemoryCellBase):
-    r"""In-slot Titans + HOPE Continuum Neural Memory (`"titans_slot"`).
-
-    Embeds `pc_nox.memory.titans_hope.TitansHopeMemoryState` directly inside a
-    PBN level's posterior memory slot!
-      * Updates fast multi-frequency CMS weights (`chunk_periods=(1, 4, 16)`)
-        online at test time via Titans surprise-momentum & adaptive forgetting
-        on transitions `(prev_key -> u_t)` with ZERO outer backprop required.
-      * Queries the fast neural memory with `(u_t, action_t)` to predict the
-        next compressed latent `u_next_hat` and adds it residually to `x`.
-      * Packs the entire `TitansHopeMemoryState` + `prev_key` + `has_prev` flag
-        into a single flat 1-D vector in `PbnState.memories[l]` so `vmap`,
-        `scan`, and `ModelBase` checkpointing work seamlessly.
-    """
-
-    w_in: Array
-    b_in: Array
-    w_out: Array
-    b_out: Array
-    titans_config: TitansHopeConfig = eqx.field(static=True)
-    mem_dim: int = eqx.field(static=True)
-    action_dim: int = eqx.field(static=True)
-    key_dim: int = eqx.field(static=True)
-    flat_mem_len: int = eqx.field(static=True)
-    unravel_fn: Callable = eqx.field(static=True)
-    residual: bool = eqx.field(static=True)
-    supports_trace: bool = eqx.field(static=True)
-
-    def __init__(
-        self,
-        latent_shape: Tuple[int, ...],
-        *,
-        key: PRNGKeyArray,
-        mem_dim: int = 16,
-        action_dim: int = 0,
-        residual: bool = True,
-        opts: Optional[Mapping[str, Any]] = None,
-    ):
-        c = latent_shape[0]
-        m = int(mem_dim)
-        act_d = int(action_dim)
-        k_in, k_out = jr.split(key, 2)
-        self.w_in = _init_weight(c, m, k_in)
-        self.b_in = jnp.zeros((m,), dtype=jnp.float32)
-        self.w_out = _init_weight(m, c, k_out, scale=0.1 / (m ** 0.5))
-        self.b_out = jnp.zeros((c,), dtype=jnp.float32)
-
-        cfg, key_dim, flat_mem, unravel_fn = _titans_slot_template(m, act_d, dict(opts or {}))
-        self.titans_config = cfg
-        self.mem_dim = m
-        self.action_dim = act_d
-        self.key_dim = key_dim
-        self.flat_mem_len = int(flat_mem.shape[0])
-        self.unravel_fn = unravel_fn
-        self.residual = bool(residual)
-        self.supports_trace = False
-
-    def __call__(
-        self,
-        x: Array,
-        h_prev: Array,
-        *,
-        control_input: Optional[Array] = None,
-        context: Optional[Array] = None,
-        key: Optional[PRNGKeyArray] = None,
-        inference: bool = False,
-    ) -> Tuple[Array, Array]:
-        x_vec = _spatial_mean(x)
-        u_t = self.w_in @ x_vec + self.b_in
-        if self.action_dim > 0:
-            act = (
-                jnp.zeros((self.action_dim,), dtype=x.dtype)
-                if control_input is None
-                else jnp.reshape(control_input, (self.action_dim,))
-            )
-            curr_key = jnp.concatenate([u_t, act], axis=0)
-        else:
-            curr_key = u_t
-
-        h_sg = jax.lax.stop_gradient(h_prev)
-        flat_mem = h_sg[: self.flat_mem_len]
-        prev_key = h_sg[self.flat_mem_len : self.flat_mem_len + self.key_dim]
-        has_prev = h_sg[-1] > 0.5
-
-        mem_state = self.unravel_fn(flat_mem)
-        # Online fast-weight Titans/HOPE update on completed transition (prev_key -> u_t)
-        if not inference:
-            mem_state, _ = update_titans_hope_memory(
-                mem_state,
-                prev_key,
-                jax.lax.stop_gradient(u_t),
-                self.titans_config,
-                should_update=has_prev,
-            )
-
-        recall = query_titans_hope_memory(mem_state, curr_key, self.titans_config)
-        # Gate recalled delta by `recall.ready` so warmup steps remain clean
-        u_pred = jnp.where(recall.ready, recall.value, u_t)
-        delta_vec = self.w_out @ u_pred + self.b_out
-        delta = _broadcast_channel(delta_vec, x.ndim)
-        out = (x + delta) if self.residual else delta
-
-        flat_next, _ = jax.flatten_util.ravel_pytree(mem_state)
-        h_next = jnp.concatenate(
-            [
-                jax.lax.stop_gradient(flat_next),
-                jax.lax.stop_gradient(curr_key),
-                jnp.asarray([1.0], dtype=x.dtype),
-            ],
-            axis=0,
-        )
-        return out, h_next
-
-
 # --------------------------------------------------------------------------- #
 # Registry
 # --------------------------------------------------------------------------- #
@@ -882,23 +736,6 @@ def _tpch_state_shape(latent_shape: Tuple[int, ...], opts: Mapping[str, Any]) ->
     mem_dim = int(opts.get("mem_dim", 16))
     hidden_dim = int(opts.get("hidden_dim", 0))
     return (mem_dim + hidden_dim,)
-
-
-def _titans_slot_state_shape(latent_shape: Tuple[int, ...], opts: Mapping[str, Any]) -> Tuple[int, ...]:
-    mem_dim = int(opts.get("mem_dim", 16))
-    action_dim = int(opts.get("action_dim", 0))
-    _, key_dim, flat_mem, _ = _titans_slot_template(mem_dim, action_dim, opts)
-    return (int(flat_mem.shape[0]) + key_dim + 1,)
-
-
-def _titans_slot_init_state(latent_shape: Tuple[int, ...], opts: Mapping[str, Any]) -> Array:
-    mem_dim = int(opts.get("mem_dim", 16))
-    action_dim = int(opts.get("action_dim", 0))
-    _, key_dim, flat_mem, _ = _titans_slot_template(mem_dim, action_dim, opts)
-    return jnp.concatenate(
-        [flat_mem, jnp.zeros((key_dim,), dtype=jnp.float32), jnp.asarray([0.0], dtype=jnp.float32)],
-        axis=0,
-    )
 
 
 @register_memory("none", state_shape=_none_state_shape)
@@ -964,18 +801,6 @@ def _build_tpch_memory(latent_shape, key, opts) -> MemoryCellBase:
         max_delay=float(opts.get("max_delay", opts.get("max_horizon", 16.0))),
         orthogonal_penalty=float(opts.get("orthogonal_penalty", 0.02)),
         residual=bool(opts.get("residual", True)),
-    )
-
-
-@register_memory("titans_slot", state_shape=_titans_slot_state_shape, init_state=_titans_slot_init_state)
-def _build_titans_slot(latent_shape, key, opts) -> MemoryCellBase:
-    return TitansHopeMemoryCell(
-        latent_shape,
-        key=key,
-        mem_dim=int(opts.get("mem_dim", 16)),
-        action_dim=int(opts.get("action_dim", 0)),
-        residual=bool(opts.get("residual", True)),
-        opts=opts,
     )
 
 

@@ -30,7 +30,6 @@ from pc_nox.core.model_base import ModelBase
 from pc_nox.models.pbn import (
     DpcGatedCell,
     PredictiveBrainNetwork,
-    TitansHopeMemoryCell,
     TpchGraphMemoryCell,
     auto_cgc_gate_biases,
     auto_highway_sigma,
@@ -168,27 +167,6 @@ class TestAgenticMemoryCells:
                 aux_seen.append(float(met["level_0/mem_aux"]))
         assert max(aux_seen) > 0.0, "TpchGraphMemoryCell should emit positive local PC VFE aux_loss"
 
-    def test_titans_slot_adapts_at_test_time_without_outer_backprop(self):
-        cfg = make_agentic_pbn_config(
-            6,
-            widths=[6, 8],
-            memory_kind="titans_slot",
-            action_dim=2,
-            enable_eligibility_traces=False,
-            dropout_rate=0.0,
-        )
-        model = PredictiveBrainNetwork(cfg, key=jr.PRNGKey(3))
-        assert isinstance(model.levels[0].memory, TitansHopeMemoryCell)
-
-        st0 = model.init_state()
-        x1 = jnp.ones((6,))
-        x2 = -jnp.ones((6,))
-        st1, _ = model.step(x1, st0, control_input=jnp.array([1.0, 0.0]), inference=True)
-        st2, out2 = model.step(x2, st1, control_input=jnp.array([0.0, 1.0]), inference=True)
-        assert jnp.all(jnp.isfinite(out2.decoder_outputs[0]))
-        # Fast-weight memory state updated online strictly during inference!
-        assert not jnp.allclose(st0.memories[0], st2.memories[0])
-
 
 class TestPrecisionHighwaysInteroAndLocality:
     def test_strict_cross_level_gradient_locality_with_all_agentic_features(self):
@@ -302,7 +280,7 @@ class TestPrecisionHighwaysInteroAndLocality:
         assert float(jnp.max(jnp.abs(ts.eligibility_traces[0][0]))) > 0.0
         assert not jnp.allclose(model.levels[0].memory.w_in, w_in_before)
 
-    @pytest.mark.parametrize("memory_kind", ["dpc_cgc", "tpch_memory", "titans_slot"])
+    @pytest.mark.parametrize("memory_kind", ["dpc_cgc", "tpch_memory"])
     def test_checkpoint_roundtrip_all_new_memory_cells(self, memory_kind, tmp_path: Path):
         cfg = make_agentic_pbn_config(
             6,

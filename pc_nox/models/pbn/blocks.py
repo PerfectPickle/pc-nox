@@ -14,9 +14,9 @@ Built-in encoders (`ENCODER_REGISTRY`, `@register_encoder`):
   * `"conv_res"`    : Vision PBN ConvNeXt-like convolutional stage (Gütlin et
                       al., 2026, Methods p. 16): projection/downsampling conv +
                       `num_blocks` residual depthwise/standard conv blocks with
-                      norm & MC dropout, plus automatic Global Average Pooling
-                      + dense head when `out_shape` is 1-D.
-  * `"conv_simple"` : Lightweight strided Conv2d encoder (+ optional GAP).
+                      norm & MC dropout (use `num_blocks=0` for a lightweight
+                      strided conv stem), plus pooling + dense head when
+                      `out_shape` is 1-D.
 
 Built-in decoders (`DECODER_REGISTRY`, `@register_decoder`):
   * `"linear"`        : Single linear projection (supports 1-D or 3-D shapes).
@@ -426,87 +426,6 @@ class ConvResEncoder(BlockBase):
         return h
 
 
-class ConvSimpleEncoder(BlockBase):
-    """Lightweight strided Conv2d encoder (+ optional GAP for 1-D outputs)."""
-
-    conv: eqx.nn.Conv2d
-    norm: NormBase
-    proj: Optional[eqx.nn.Linear]
-    act_fn: Callable = eqx.field(static=True)
-    dropout_rate: float = eqx.field(static=True)
-    target_hw: Optional[Tuple[int, int]] = eqx.field(static=True)
-    use_gap: bool = eqx.field(static=True)
-
-    def __init__(
-        self,
-        in_shape: Tuple[int, ...],
-        out_shape: Tuple[int, ...],
-        *,
-        key: PRNGKeyArray,
-        act_fn: Callable,
-        norm_name: str = "batch",
-        dropout_rate: float = 0.1,
-        kernel_size: int = 3,
-    ):
-        if len(in_shape) != 3:
-            raise ValueError(f"ConvSimpleEncoder requires 3-D (C, H, W) in_shape, got {in_shape}")
-        c_in, h_in, w_in = in_shape
-        use_gap = len(out_shape) == 1
-        k_conv, k_proj = jr.split(key, 2)
-        if use_gap:
-            c_mid = out_shape[0]
-            s = 2 if min(h_in, w_in) >= 4 else 1
-            self.conv = eqx.nn.Conv2d(
-                c_in, c_mid, kernel_size=kernel_size, stride=s, padding=kernel_size // 2, key=k_conv
-            )
-            self.norm = build_norm(norm_name, (c_mid,))
-            self.proj = None
-            self.target_hw = None
-        else:
-            if len(out_shape) != 3:
-                raise ValueError(f"ConvSimpleEncoder out_shape must be 1-D or 3-D, got {out_shape}")
-            c_out, h_out, w_out = out_shape
-            if h_in >= h_out and w_in >= w_out and (h_in % h_out == 0) and (w_in % w_out == 0):
-                sh, sw = h_in // h_out, w_in // w_out
-                kh, kw = (sh, sw) if (sh > 1 or sw > 1) else (kernel_size, kernel_size)
-                pad_h = 0 if (sh > 1 or sw > 1) else kernel_size // 2
-                pad_w = 0 if (sh > 1 or sw > 1) else kernel_size // 2
-                target_hw = None
-            else:
-                sh = max(1, h_in // max(h_out, 1))
-                sw = max(1, w_in // max(w_out, 1))
-                kh, kw = kernel_size, kernel_size
-                pad_h, pad_w = kernel_size // 2, kernel_size // 2
-                target_hw = (h_out, w_out)
-            self.conv = eqx.nn.Conv2d(
-                c_in, c_out, kernel_size=(kh, kw), stride=(sh, sw), padding=(pad_h, pad_w), key=k_conv
-            )
-            self.norm = build_norm(norm_name, (c_out,))
-            self.proj = None
-            self.target_hw = target_hw
-        self.act_fn = act_fn
-        self.dropout_rate = float(dropout_rate)
-        self.use_gap = use_gap
-
-    def __call__(
-        self,
-        x: Array,
-        *,
-        key: Optional[PRNGKeyArray] = None,
-        inference: bool = False,
-        batch_axis_name: Optional[str] = None,
-    ) -> Array:
-        h = self.conv(x)
-        if self.target_hw is not None and h.shape[1:] != self.target_hw:
-            h = jax.image.resize(h, (h.shape[0], *self.target_hw), method="bilinear")
-        h = self.norm(h, batch_axis_name=batch_axis_name)
-        h = self.act_fn(h)
-        h = _apply_dropout(h, self.dropout_rate, key, inference)
-        if self.use_gap:
-            h = jnp.mean(h, axis=(1, 2))
-        return h
-
-
 class ConvTransposeDecoder(BlockBase):
     """Vision PBN mirrored convolutional decoder (Gütlin et al., 2026, p. 16).
 
@@ -805,19 +724,6 @@ def _build_conv_res_enc(ctx: BlockBuildContext) -> BlockBase:
         conv_channels=ctx.options.get("conv_channels", None),
         downsample_stride=ctx.options.get("downsample_stride", None),
         fc_hidden_dims=ctx.options.get("fc_hidden_dims", ()),
-    )
-
-
-@register_encoder("conv_simple")
-def _build_conv_simple_enc(ctx: BlockBuildContext) -> BlockBase:
-    return ConvSimpleEncoder(
-        ctx.in_shape,
-        ctx.out_shape,
-        key=ctx.key,
-        act_fn=ctx.act_fn,
-        norm_name=ctx.norm_name,
-        dropout_rate=ctx.dropout_rate,
-        kernel_size=int(ctx.options.get("kernel_size", 3)),
     )
 
 

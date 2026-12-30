@@ -62,7 +62,12 @@ from pc_nox.models.graph.policy import (
     shift_discrete_cem_state,
 )
 
-from .agentic import PbnMultiHorizonState, predict_pbn_multihorizon
+from .agentic import (
+    PbnMultiHorizonState,
+    _solve_continuous_efe_plan,
+    _solve_discrete_efe_plan,
+    predict_pbn_multihorizon,
+)
 from .memory_hierarchy import (
     PbnMemoryHierarchyConfig,
     PbnMemoryHierarchyState,
@@ -777,69 +782,25 @@ def plan_pbn_latent_discrete_efe(
 
         return jax.vmap(eval_one)(ctrl_seqs)
 
-    use_exact = (n_act ** h_int) <= int(max_exact_policies)
-    k_plan, k_act = jr.split(key)
-
-    if use_exact:
-        seqs = enumerate_discrete_sequences(n_act, h_int)
-        efes = eval_sequences(seqs)
-        next_cem = cem_state
-    else:
-        st_cem = (
-            shift_discrete_cem_state(cem_state)
-            if cem_state is not None
-            else init_discrete_cem_state(n_act, h_int)
-        )
-        probs = st_cem.proposal_probs
-        iter_keys = jr.split(k_plan, max(1, int(n_cem_iters)))
-        seqs = jnp.zeros((int(n_cem_samples), h_int), dtype=jnp.int32)
-        efes = None
-        for i in range(max(1, int(n_cem_iters))):
-            logits = jnp.log(jnp.maximum(probs, 1e-6))
-            step_keys = jr.split(iter_keys[i], h_int)
-            sampled = jax.vmap(
-                lambda k_h, l_h: jr.categorical(k_h, l_h, shape=(int(n_cem_samples),))
-            )(step_keys, logits).T
-            seqs = jnp.where(st_cem.initialized, sampled.at[0].set(st_cem.prev_best_seq), sampled)
-            efes = eval_sequences(seqs)
-            elite_idx = jnp.argsort(efes.total_efe)[: min(int(n_cem_elites), int(n_cem_samples))]
-            elites = seqs[elite_idx]
-            elite_oh = jax.nn.one_hot(elites, n_act, dtype=jnp.float32)
-            probs = 0.5 * probs + 0.5 * jnp.mean(elite_oh, axis=0)
-            probs = jnp.clip(probs, 0.02, 1.0)
-            probs = probs / jnp.sum(probs, axis=-1, keepdims=True)
-        best_i = jnp.argmin(efes.total_efe)
-        next_cem = DiscreteCEMState(
-            proposal_probs=probs,
-            prev_best_seq=seqs[best_i],
-            initialized=jnp.asarray(True),
-        )
-
-    log_q_pi = -float(beta) * efes.total_efe
-    if habit_logits is not None:
-        hl = jnp.asarray(habit_logits, dtype=log_q_pi.dtype)
-        log_q_pi = log_q_pi + hl[seqs[:, 0]]
-    q_pi = jax.nn.softmax(log_q_pi)
-    first_oh = jax.nn.one_hot(seqs[:, 0], n_act, dtype=q_pi.dtype)
-    q_a0 = jnp.matmul(q_pi, first_oh, precision=_HI)
-    q_a0 = q_a0 / jnp.maximum(jnp.sum(q_a0), 1e-8)
-
-    mean_efe = jnp.mean(efes.total_efe)
-    act_counts = jnp.sum(first_oh, axis=0)
-    act_sums = jnp.matmul(efes.total_efe, first_oh, precision=_HI)
-    action_efe = jnp.where(act_counts > 0.0, act_sums / jnp.maximum(act_counts, 1.0), mean_efe)
-
-    best_idx = jnp.argmin(efes.total_efe)
-    chosen = (
-        jnp.argmax(q_a0).astype(jnp.int32)
-        if deterministic
-        else jr.categorical(k_act, jnp.log(jnp.maximum(q_a0, 1e-8))).astype(jnp.int32)
+    chosen, q_a0, best_seq, best_efe, next_cem, action_efe = _solve_discrete_efe_plan(
+        lambda seqs, _k: eval_sequences(seqs),
+        num_actions=n_act,
+        horizon=h_int,
+        beta=beta,
+        max_exact_policies=max_exact_policies,
+        n_cem_samples=n_cem_samples,
+        n_cem_elites=n_cem_elites,
+        n_cem_iters=n_cem_iters,
+        cem_state=cem_state,
+        deterministic=deterministic,
+        habit_logits=habit_logits,
+        key=key,
     )
     return PbnLatentDiscretePlanResult(
         action=chosen,
         action_probs=q_a0,
-        best_sequence=seqs[best_idx],
-        best_efe=jax.tree_util.tree_map(lambda a: a[best_idx], efes),
+        best_sequence=best_seq,
+        best_efe=best_efe,
         cem_state=next_cem,
         action_efe=action_efe,
     )
@@ -888,14 +849,6 @@ def plan_pbn_latent_continuous_efe(
     if act_dim <= 0:
         raise ValueError("plan_pbn_latent_continuous_efe requires ens.action_dim > 0")
     h_int = int(horizon)
-    low = jnp.asarray(action_low, dtype=jnp.float32)
-    high = jnp.asarray(action_high, dtype=jnp.float32)
-    mean = (
-        jnp.zeros((h_int, act_dim), dtype=jnp.float32)
-        if init_mean is None
-        else jnp.broadcast_to(jnp.asarray(init_mean, dtype=jnp.float32), (h_int, act_dim))
-    )
-    std = jnp.broadcast_to(jnp.asarray(init_std, dtype=jnp.float32), (h_int, act_dim))
 
     def eval_batch(c_seqs: Array) -> PbnLatentEFEBreakdown:
         def eval_one(c_seq):
@@ -926,30 +879,24 @@ def plan_pbn_latent_continuous_efe(
 
         return jax.vmap(eval_one)(c_seqs)
 
-    iter_keys = jr.split(key, max(1, int(n_iters)))
-    best_seq = mean
-    best_efe = None
-    n_el = min(int(n_elites), int(n_samples))
-    for i in range(max(1, int(n_iters))):
-        eps = jr.normal(iter_keys[i], (int(n_samples), h_int, act_dim), dtype=jnp.float32)
-        cand = jnp.clip(mean[None, :, :] + std[None, :, :] * eps, low, high)
-        cand = cand.at[0].set(jnp.clip(mean, low, high))
-        efes = eval_batch(cand)
-        elite_idx = jnp.argsort(efes.total_efe)[:n_el]
-        elites = cand[elite_idx]
-        elite_g = efes.total_efe[elite_idx]
-        # Importance-weighted MPPI-style CEM update (focuses sharper on lowest-EFE elites)
-        w_el = jax.nn.softmax(-float(beta_elite) * (elite_g - jnp.min(elite_g)))
-        w_mean = jnp.sum(w_el[:, None, None] * elites, axis=0)
-        w_var = jnp.sum(w_el[:, None, None] * ((elites - w_mean[None, :, :]) ** 2), axis=0)
-        mean = 0.25 * mean + 0.75 * w_mean
-        std = jnp.maximum(0.25 * std + 0.75 * jnp.sqrt(w_var + 1e-6), 0.04)
-        best_i = elite_idx[0]
-        best_seq = cand[best_i]
-        best_efe = jax.tree_util.tree_map(lambda a: a[best_i], efes)
-
+    action, mean, std, best_seq, best_efe = _solve_continuous_efe_plan(
+        lambda c_seqs, _k: eval_batch(c_seqs),
+        horizon=h_int,
+        action_dim=act_dim,
+        action_low=action_low,
+        action_high=action_high,
+        n_samples=n_samples,
+        n_elites=n_elites,
+        n_iters=n_iters,
+        init_mean=init_mean,
+        init_std=init_std,
+        beta_elite=beta_elite,
+        min_std=0.04,
+        ema_alpha=0.75,
+        key=key,
+    )
     return PbnLatentContinuousPlanResult(
-        action=best_seq[0],
+        action=action,
         plan_mean=mean,
         plan_std=std,
         best_sequence=best_seq,

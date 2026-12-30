@@ -24,9 +24,10 @@ suggested alternatives: precision weighting, gating, scaling):
   * `"gated"`: learned channel-wise sigmoid gate
     $g = \\sigma(W_p \\text{primary} + W_s \\text{secondary} + b)$,
     output $g \\odot \\text{primary} + (1 - g) \\odot \\text{secondary}$.
-  * `"precision_weighted"`: learned positive precision modulation of the
-    prediction error, $\\text{primary} + \\pi(\\text{secondary}) \\odot
-    (\\text{secondary} - \\text{primary})$ (or residual scaling).
+  * `"kalman_precision"`: true Bayesian Kalman gain wired to `PrecisionHead`
+    and top-down `attention_gains`.
+  * `"precision_error_gate"`: non-destructive attentional precision-gated
+    prediction-error modulation.
   * `"concat_proj"`: channel-wise linear projection of `[primary, secondary]`.
 
 Register custom merges via `@register_merge("my_merge")`.
@@ -194,57 +195,6 @@ class GatedMerge(MergeBase):
         )
         g = jnn.sigmoid(gate_logits)
         return g * primary + (1.0 - g) * secondary
-
-
-class PrecisionWeightedMerge(MergeBase):
-    """Precision-weighted predictive interaction (Discussion, Gütlin et al. 2026).
-
-    Computes a bounded positive per-channel precision gain
-    $\\pi = \\sigma(W_p x_1 + W_s x_2 + b)$ and modulates `primary` by the
-    precision-weighted prediction residual:
-        $y = x_1 + \\pi \\odot (x_2 - x_1)$  (when `mode="interpolate"`)
-    or
-        $y = \\pi \\odot (x_1 - x_2)$       (when `mode="weighted_residual"`).
-    """
-
-    w_primary: Array
-    w_secondary: Array
-    bias: Array
-    mode: str = eqx.field(static=True)
-
-    def __init__(
-        self,
-        shape: Tuple[int, ...],
-        *,
-        key: PRNGKeyArray,
-        mode: str = "interpolate",
-        init_bias: float = -1.0,
-    ):
-        if mode not in ("interpolate", "weighted_residual"):
-            raise ValueError(f"PrecisionWeightedMerge mode must be 'interpolate' or 'weighted_residual', got {mode!r}")
-        c = shape[0]
-        k1, k2 = jr.split(key, 2)
-        self.w_primary = _init_weight(c, c, k1, scale=0.05)
-        self.w_secondary = _init_weight(c, c, k2, scale=0.05)
-        self.bias = jnp.full((c,), float(init_bias), dtype=jnp.float32)
-        self.mode = mode
-
-    def __call__(
-        self,
-        primary: Array,
-        secondary: Array,
-        *,
-        key: Optional[PRNGKeyArray] = None,
-        inference: bool = False,
-    ) -> Array:
-        logits = (
-            _channel_linear(self.w_primary, None, primary)
-            + _channel_linear(self.w_secondary, self.bias, secondary)
-        )
-        prec = jnn.sigmoid(logits)
-        if self.mode == "weighted_residual":
-            return prec * (primary - secondary)
-        return primary + prec * (secondary - primary)
 
 
 class ConcatProjMerge(MergeBase):
@@ -416,16 +366,6 @@ def _build_weighted_add(shape, key, opts) -> MergeBase:
 @register_merge("gated")
 def _build_gated(shape, key, opts) -> MergeBase:
     return GatedMerge(shape, key=key, init_bias=opts.get("init_bias", 0.0))
-
-
-@register_merge("precision_weighted")
-def _build_precision_weighted(shape, key, opts) -> MergeBase:
-    return PrecisionWeightedMerge(
-        shape,
-        key=key,
-        mode=opts.get("mode", "interpolate"),
-        init_bias=opts.get("init_bias", -1.0),
-    )
 
 
 @register_merge("concat_proj")

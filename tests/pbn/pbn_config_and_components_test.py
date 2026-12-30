@@ -165,9 +165,8 @@ class TestMerges:
         assert jnp.allclose(build_merge("pass_through", (3,), key=k)(a, b), a)
         assert jnp.allclose(build_merge("subtract", (3,), key=k)(a, b), a - b)
         assert jnp.allclose(build_merge("add", (3,), key=k)(a, b), a + b)
-
-        pw = build_merge("precision_weighted", (3,), key=k, options={"mode": "weighted_residual"})
-        out = pw(a, b)
+        gm = build_merge("gated", (3,), key=k)
+        out = gm(a, b)
         assert out.shape == (3,)
         assert jnp.all(jnp.isfinite(out))
 
@@ -216,15 +215,15 @@ class TestEncodersAndDecoders:
             ("conv_res", "conv_transpose", (3, 16, 16), (8, 4, 4)),
             ("conv_res", "conv_transpose", (8, 4, 4), (16, 4, 4)),
             ("conv_res", "conv_transpose", (16, 4, 4), (12,)),
-            ("conv_simple", "conv_upsample", (3, 12, 12), (8, 6, 6)),
-            ("conv_simple", "conv_upsample", (8, 6, 6), (10,)),
+            ("conv_res", "conv_upsample", (3, 12, 12), (8, 6, 6)),
+            ("conv_res", "conv_upsample", (8, 6, 6), (10,)),
         ],
     )
     def test_encoder_decoder_pairs_and_mc_dropout(self, enc_kind, dec_kind, in_shape, out_shape):
         enc = build_encoder(
             enc_kind, in_shape, out_shape,
             act_fn_name="gelu", norm_name="layer", dropout_rate=0.25,
-            options={"num_blocks": 1} if enc_kind == "conv_res" else {},
+            options={"num_blocks": 0 if dec_kind == "conv_upsample" else 1} if enc_kind == "conv_res" else {},
             key=jr.PRNGKey(0),
         )
         dec = build_decoder(

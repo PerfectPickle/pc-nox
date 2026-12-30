@@ -531,19 +531,11 @@ def pbn_soma_online_step(
                     if delta_h.ndim == 1
                     else jnp.sum(delta_h, axis=tuple(range(1, delta_h.ndim)))
                 )
-                info_i = trace_infos[i]
-                keep_bar = (
-                    jax.lax.stop_gradient(info_i[0])
-                    if len(info_i) == 3
-                    else (1.0 - jax.lax.stop_gradient(info_i[0]))
-                )
-                e_w_prev, e_b_prev = traces_prev[i]
-                g_w_live = pbn_grads.levels[i].memory.w_in
-                g_b_live = pbn_grads.levels[i].memory.b_in
-                where_fns.append(lambda g, idx=i: g.levels[idx].memory.w_in)
-                replacements.append(g_w_live + delta_vec[:, None] * (keep_bar[:, None] * e_w_prev))
-                where_fns.append(lambda g, idx=i: g.levels[idx].memory.b_in)
-                replacements.append(g_b_live + delta_vec * (keep_bar * e_b_prev))
+                augs = lvl.memory.trace_grad_augmentation(delta_vec, traces_prev[i], trace_infos[i])
+                for attr_name, hist_delta in augs:
+                    g_live = getattr(pbn_grads.levels[i].memory, attr_name)
+                    where_fns.append(lambda g, idx=i, an=attr_name: getattr(g.levels[idx].memory, an))
+                    replacements.append(g_live + hist_delta)
         if where_fns:
             pbn_grads = eqx.tree_at(lambda g: tuple(fn(g) for fn in where_fns), pbn_grads, tuple(replacements))
 

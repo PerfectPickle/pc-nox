@@ -1,14 +1,155 @@
-"""Shared live-preview, video, visual diagnostic, and metrics/plot helpers for SOMA CarRacing."""
+"""Shared live-preview, video, detached pixel probe, counterfactual storyboards,
+nearest-neighbor visual recall, and metrics/plot helpers for SOMA CarRacing."""
 
 from __future__ import annotations
 
 import json
 import os
 from pathlib import Path
-from typing import Any, Dict, List, Optional, Tuple
+from typing import Any, Dict, List, Optional, Sequence, Tuple
 
+import equinox as eqx
+import jax
+import jax.numpy as jnp
+import jax.random as jr
 import numpy as np
+import optax
 
+# Four canonical continuous pedal counterfactuals `[steer, accel]` in `[-1, 1]^2`
+CANONICAL_COUNTERFACTUALS: Tuple[Tuple[str, Tuple[float, float]], ...] = (
+    ("Left + Gas", (-0.85, 0.65)),
+    ("Straight + Gas", (0.00, 0.80)),
+    ("Right + Gas", (0.85, 0.65)),
+    ("Hard Brake", (0.00, -0.85)),
+)
+
+
+# --------------------------------------------------------------------------- #
+# 1. Detached Lightweight Visual Pixel Probe (`stop_gradient(z) -> (3, 42, 42)`)
+# --------------------------------------------------------------------------- #
+
+class DetachedVisualProbe(eqx.Module):
+    """Lightweight diagnostic decoder `z -> (3, 42, 42)` RGB in `[0, 1]`.
+
+    Trained strictly with `jax.lax.stop_gradient(z)` so gradients NEVER flow
+    into SOMA, DINOv3, or PBN. Uses bilinear upsampling + 3×3 convolutions
+    (zero transpose-conv checkerboards) and runs in < 0.5 ms/step on GPU.
+    """
+
+    fc: eqx.nn.Linear
+    conv1: eqx.nn.Conv2d
+    conv2: eqx.nn.Conv2d
+    conv3: eqx.nn.Conv2d
+    latent_dim: int = eqx.field(static=True)
+    out_size: int = eqx.field(static=True)
+
+    def __init__(self, latent_dim: int, *, out_size: int = 42, key: jax.Array = jr.PRNGKey(0)):
+        k0, k1, k2, k3 = jr.split(key, 4)
+        self.latent_dim = int(latent_dim)
+        self.out_size = int(out_size)
+        self.fc = eqx.nn.Linear(self.latent_dim, 24 * 7 * 7, key=k0)
+        self.conv1 = eqx.nn.Conv2d(24, 24, kernel_size=3, padding=1, key=k1)
+        self.conv2 = eqx.nn.Conv2d(24, 16, kernel_size=3, padding=1, key=k2)
+        self.conv3 = eqx.nn.Conv2d(16, 3, kernel_size=3, padding=1, key=k3)
+
+    def __call__(self, z: jax.Array) -> jax.Array:
+        z_sg = jax.lax.stop_gradient(jnp.reshape(jnp.asarray(z, dtype=jnp.float32), (self.latent_dim,)))
+        h = jax.nn.silu(self.fc(z_sg)).reshape((24, 7, 7))
+        h = jax.image.resize(h, (24, 14, 14), method="bilinear")
+        h = jax.nn.silu(self.conv1(h))
+        h = jax.image.resize(h, (24, 28, 28), method="bilinear")
+        h = jax.nn.silu(self.conv2(h))
+        h = jax.image.resize(h, (16, self.out_size, self.out_size), method="bilinear")
+        return jax.nn.sigmoid(self.conv3(h))
+
+
+def init_visual_probe(
+    latent_dim: int,
+    *,
+    lr: float = 2e-3,
+    out_size: int = 42,
+    key: jax.Array = jr.PRNGKey(123),
+) -> Tuple[DetachedVisualProbe, optax.GradientTransformation, Any]:
+    probe = DetachedVisualProbe(latent_dim, out_size=out_size, key=key)
+    optim = optax.chain(optax.clip_by_global_norm(2.0), optax.adamw(float(lr), weight_decay=1e-4))
+    opt_state = optim.init(eqx.filter(probe, eqx.is_inexact_array))
+    return probe, optim, opt_state
+
+
+def update_visual_probe(
+    probe: DetachedVisualProbe,
+    opt_state: Any,
+    optim: optax.GradientTransformation,
+    z: jax.Array,
+    rgb_01_chw: jax.Array,
+) -> Tuple[DetachedVisualProbe, Any, jax.Array]:
+    """Single online `B=1` update of the detached visual probe (`stop_gradient(z)` enforced)."""
+    z_sg = jax.lax.stop_gradient(jnp.asarray(z, dtype=jnp.float32))
+    tgt = jax.lax.stop_gradient(jnp.clip(jnp.asarray(rgb_01_chw, dtype=jnp.float32), 0.0, 1.0))
+
+    def _loss(m: DetachedVisualProbe) -> jax.Array:
+        pred = m(z_sg)
+        return jnp.mean((pred - tgt) ** 2)
+
+    loss, grads = eqx.filter_value_and_grad(_loss)(probe)
+    updates, opt_next = optim.update(grads, opt_state, eqx.filter(probe, eqx.is_inexact_array))
+    probe_next = eqx.apply_updates(probe, updates)
+    return probe_next, opt_next, loss
+
+
+# --------------------------------------------------------------------------- #
+# 2. Non-Parametric Nearest-Neighbor Visual Retrieval Bank (Zero Decoder!)
+# --------------------------------------------------------------------------- #
+
+class FrameMemoryBank:
+    """Compact NumPy ring buffer of `(z_unit, rgb_42_01)` for decoder-free NN visual recall."""
+
+    def __init__(self, latent_dim: int, capacity: int = 512, img_size: int = 42):
+        self.capacity = int(capacity)
+        self.latent_dim = int(latent_dim)
+        self.img_size = int(img_size)
+        self.keys = np.zeros((self.capacity, self.latent_dim), dtype=np.float32)
+        self.frames = np.zeros((self.capacity, 3, self.img_size, self.img_size), dtype=np.float32)
+        self.count = 0
+        self.ptr = 0
+
+    def add(self, z: np.ndarray, rgb_01_chw: np.ndarray) -> None:
+        zv = np.asarray(z, dtype=np.float32).reshape(-1)
+        norm = float(np.linalg.norm(zv))
+        if norm < 1e-6 or not np.all(np.isfinite(zv)):
+            return
+        self.keys[self.ptr] = zv / norm
+        self.frames[self.ptr] = np.clip(np.asarray(rgb_01_chw, dtype=np.float32), 0.0, 1.0)
+        self.ptr = (self.ptr + 1) % self.capacity
+        self.count = min(self.count + 1, self.capacity)
+
+    def query(self, z: np.ndarray) -> Tuple[np.ndarray, float]:
+        if self.count == 0:
+            return np.zeros((3, self.img_size, self.img_size), dtype=np.float32), 0.0
+        zv = np.asarray(z, dtype=np.float32).reshape(-1)
+        zn = zv / max(float(np.linalg.norm(zv)), 1e-6)
+        sims = self.keys[: self.count] @ zn
+        idx = int(np.argmax(sims))
+        return self.frames[idx], float(sims[idx])
+
+
+def resize_chw_01(rgb_01_chw: np.ndarray, out_size: int = 42) -> np.ndarray:
+    """Fast NumPy resize of `(3, H, W)` in `[0, 1]` -> `(3, out_size, out_size)`."""
+    arr = np.asarray(rgb_01_chw, dtype=np.float32)
+    _, h, w = arr.shape
+    s = int(out_size)
+    if h == s and w == s:
+        return arr
+    if h % s == 0 and w % s == 0:
+        return arr.reshape(3, s, h // s, s, w // s).mean(axis=(2, 4)).astype(np.float32)
+    ys = np.clip((np.arange(s) * h) // s, 0, h - 1)
+    xs = np.clip((np.arange(s) * w) // s, 0, w - 1)
+    return arr[:, ys][:, :, xs].astype(np.float32)
+
+
+# --------------------------------------------------------------------------- #
+# 3. Logging, Live Viewer, Video & Tile Assembly
+# --------------------------------------------------------------------------- #
 
 class Tee:
     """Mirror stdout/stderr to both terminal and `run.log`."""
@@ -129,7 +270,6 @@ def make_pbn_pred_strip(
     t_prd = chw_to_uint8_tile(pred_chw, tile_size, offset=0.5)
     err_mag = np.sqrt(np.mean(np.asarray(err_chw, dtype=np.float32) ** 2, axis=0))
     err_norm = np.clip(err_mag * 4.0, 0.0, 1.0)
-    # Warm red-yellow-white heatmap for prediction residual
     r = np.clip(err_norm * 2.0, 0.0, 1.0)
     g = np.clip(err_norm * 2.0 - 0.7, 0.0, 1.0)
     b = np.clip(err_norm * 2.0 - 1.4, 0.0, 1.0)
@@ -137,6 +277,30 @@ def make_pbn_pred_strip(
     t_err = _resize_nn_uint8(err_rgb, tile_size)
     sep = np.full((tile_size, border, 3), 30, dtype=np.uint8)
     return np.concatenate([t_act, sep, t_prd, sep, t_err], axis=1)
+
+
+def make_probe_imagination_strip(
+    actual_01_chw: np.ndarray,
+    recon_01_chw: np.ndarray,
+    imag_h_01_chw: np.ndarray,
+    *,
+    tile_size: int = 126,
+    border: int = 4,
+) -> np.ndarray:
+    """Assemble `[Actual t | Probe(z_t) | Imag t+1 .. t+H]` horizontal strip."""
+    tiles = [
+        chw_to_uint8_tile(actual_01_chw, tile_size, offset=0.0),
+        chw_to_uint8_tile(recon_01_chw, tile_size, offset=0.0),
+    ]
+    for h_i in range(imag_h_01_chw.shape[0]):
+        tiles.append(chw_to_uint8_tile(imag_h_01_chw[h_i], tile_size, offset=0.0))
+    sep = np.full((tile_size, border, 3), 30, dtype=np.uint8)
+    parts: List[np.ndarray] = []
+    for i, tile in enumerate(tiles):
+        if i > 0:
+            parts.append(sep)
+        parts.append(tile)
+    return np.concatenate(parts, axis=1)
 
 
 def make_dinov3_patch_strip(
@@ -152,13 +316,11 @@ def make_dinov3_patch_strip(
     hp, wp, d = pg.shape
     pg_c = pg - np.mean(pg, axis=(0, 1), keepdims=True)
 
-    # 1. Centered spatial L2 energy (highlights salient road/curb/car structure)
     en = np.linalg.norm(pg_c, axis=-1)
     en = (en - en.min()) / max(float(en.max() - en.min()), 1e-6)
     en_rgb = (np.stack([en, np.clip(en * 1.4 - 0.2, 0.0, 1.0), 1.0 - 0.6 * en], axis=-1) * 255.0).astype(np.uint8)
     t_en = _resize_nn_uint8(en_rgb, tile_size)
 
-    # 2. Per-frame top-3 SVD spatial PCA mapped to RGB (classic DINOv2/v3 patch visualization!)
     flat = pg_c.reshape((hp * wp, d))
     try:
         u, s, _ = np.linalg.svd(flat, full_matrices=False)
@@ -177,6 +339,161 @@ def make_dinov3_patch_strip(
     sep = np.full((tile_size, border, 3), 30, dtype=np.uint8)
     return np.concatenate([t_act, sep, t_en, sep, t_pca], axis=1)
 
+
+# --------------------------------------------------------------------------- #
+# 4. Multi-Step Counterfactual Storyboards (Probe, NN Retrieval, & EFE/Intero)
+# --------------------------------------------------------------------------- #
+
+def save_visual_counterfactual_storyboard(
+    actual_01_chw: np.ndarray,
+    rows: Sequence[Tuple[str, np.ndarray, Optional[Sequence[str]]]],
+    path: Path,
+    *,
+    title: str = "",
+) -> Optional[Path]:
+    """Save an `N_actions × (H + 1)` pixel grid comparing imagined `t+1..t+H` frames across counterfactuals.
+
+    Each element of `rows` is `(row_label, frames_h_chw_01, optional_per_step_subtitles)`.
+    Used for both `DetachedVisualProbe` pixel dreams and decoder-free NN visual retrieval!
+    """
+    if not rows:
+        return None
+    path.parent.mkdir(parents=True, exist_ok=True)
+    try:
+        os.environ.setdefault("MPLCONFIGDIR", "/tmp/matplotlib")
+        import matplotlib
+
+        matplotlib.use("Agg")
+        import matplotlib.pyplot as plt
+
+        n_rows = len(rows)
+        n_h = int(rows[0][1].shape[0])
+        fig, axes = plt.subplots(n_rows, n_h + 1, figsize=(2.15 * (n_h + 1), 2.3 * n_rows), squeeze=False)
+        actual_tile = chw_to_uint8_tile(actual_01_chw, 126, offset=0.0)
+        for r_idx, (act_label, roll_chw, step_notes) in enumerate(rows):
+            axes[r_idx, 0].imshow(actual_tile)
+            axes[r_idx, 0].set_ylabel(act_label, fontsize=9, fontweight="bold")
+            if r_idx == 0:
+                axes[r_idx, 0].set_title("Actual t", fontsize=10)
+            axes[r_idx, 0].set_xticks([])
+            axes[r_idx, 0].set_yticks([])
+            for h_i in range(n_h):
+                axes[r_idx, h_i + 1].imshow(chw_to_uint8_tile(roll_chw[h_i], 126, offset=0.0))
+                if r_idx == 0:
+                    axes[r_idx, h_i + 1].set_title(f"Imag t+{h_i + 1}", fontsize=10)
+                if step_notes is not None and h_i < len(step_notes):
+                    axes[r_idx, h_i + 1].set_xlabel(step_notes[h_i], fontsize=8)
+                axes[r_idx, h_i + 1].set_xticks([])
+                axes[r_idx, h_i + 1].set_yticks([])
+        if title:
+            fig.suptitle(title, fontsize=11, fontweight="bold")
+        fig.tight_layout()
+        fig.savefig(str(path), dpi=130)
+        plt.close(fig)
+        return path
+    except Exception as exc:
+        print(f"  [counterfactual] Could not save visual storyboard ({exc})", flush=True)
+        return None
+
+
+def save_counterfactual_efe_storyboard(
+    actual_01_chw: np.ndarray,
+    action_labels: Sequence[str],
+    intero_mean: np.ndarray,        # (A, H, 3) [progress, speed, on_track]
+    intero_std: np.ndarray,         # (A, H, 3) total std = sqrt(ep + alea)
+    efe_terms: Dict[str, np.ndarray],  # keys: risk, ambiguity, epistemic_ig, total -> (A,)
+    multistep_lat_mse: Optional[np.ndarray],  # (H,) open-loop rollout MSE at t+1..t+H
+    path: Path,
+    *,
+    title: str = "",
+) -> Optional[Path]:
+    """Save quantitative counterfactual `t+1..t+H` interoception + uncertainty + EFE + open-loop rollout plot."""
+    path.parent.mkdir(parents=True, exist_ok=True)
+    try:
+        os.environ.setdefault("MPLCONFIGDIR", "/tmp/matplotlib")
+        import matplotlib
+
+        matplotlib.use("Agg")
+        import matplotlib.pyplot as plt
+
+        n_a, n_h, _ = intero_mean.shape
+        hs = np.arange(1, n_h + 1)
+        colors = ["#1f77b4", "#2ca02c", "#ff7f0e", "#d62728", "#9467bd"]
+
+        fig, axes = plt.subplots(2, 2, figsize=(11.0, 7.8))
+
+        # Top-Left: Anchor frame at t
+        ax = axes[0, 0]
+        ax.imshow(chw_to_uint8_tile(actual_01_chw, 168, offset=0.0))
+        ax.set_title("Anchor Frame at t", fontsize=10, fontweight="bold")
+        ax.set_xticks([])
+        ax.set_yticks([])
+
+        # Top-Right: Counterfactual predicted progress & on-track trajectories (t+1..t+H) with ±1σ bands
+        ax = axes[0, 1]
+        for a_i in range(n_a):
+            c = colors[a_i % len(colors)]
+            mu_p = intero_mean[a_i, :, 0]
+            sd_p = intero_std[a_i, :, 0]
+            ax.plot(hs, mu_p, "o-", color=c, linewidth=1.8, label=f"{action_labels[a_i]} (G={efe_terms['total'][a_i]:.2f})")
+            ax.fill_between(hs, mu_p - sd_p, mu_p + sd_p, color=c, alpha=0.14)
+        ax.set_title("Counterfactual Progress Forecast (t+1..t+H, ±1σ)", fontsize=10)
+        ax.set_xlabel("Imagination Horizon k")
+        ax.set_ylabel("Predicted Progress (Intero[0])")
+        ax.set_xticks(hs)
+        ax.legend(fontsize=8, loc="best")
+        ax.grid(alpha=0.25)
+
+        # Bottom-Left: EFE Decomposition across counterfactuals
+        ax = axes[1, 0]
+        x = np.arange(n_a)
+        w = 0.22
+        ax.bar(x - w, efe_terms["risk"], width=w, color="#d62728", label="Risk")
+        ax.bar(x, efe_terms["ambiguity"], width=w, color="#ff7f0e", label="Ambiguity")
+        ax.bar(x + w, -efe_terms["epistemic_ig"], width=w, color="#1f77b4", label="-Epistemic IG")
+        ax.plot(x, efe_terms["total"], "ko--", linewidth=1.6, markersize=6, label="Total EFE (lower=better)")
+        ax.set_xticks(x)
+        ax.set_xticklabels(action_labels, fontsize=8, rotation=10)
+        ax.set_title("Expected Free Energy (EFE) Breakdown", fontsize=10)
+        ax.set_ylabel("EFE Contribution")
+        ax.legend(fontsize=8)
+        ax.grid(axis="y", alpha=0.25)
+
+        # Bottom-Right: Multi-step Open-Loop Latent MSE (t+1..t+H) vs Actual Future (or On-Track forecast)
+        ax = axes[1, 1]
+        if multistep_lat_mse is not None and len(multistep_lat_mse) == n_h:
+            ax.plot(hs, multistep_lat_mse, "s-", color="#9467bd", linewidth=2.2, markersize=6, label="Open-Loop Latent MSE")
+            ax.set_title("Actual Open-Loop Multi-Step Rollout Error (t+1..t+H)", fontsize=10)
+            ax.set_xlabel("Rollout Horizon k")
+            ax.set_ylabel("Latent MSE ||z_hat(t+k) - z(t+k)||²")
+            ax.set_xticks(hs)
+            ax.legend(fontsize=8)
+            ax.grid(alpha=0.25)
+        else:
+            for a_i in range(n_a):
+                c = colors[a_i % len(colors)]
+                ax.plot(hs, intero_mean[a_i, :, 2], "o-", color=c, linewidth=1.8, label=action_labels[a_i])
+            ax.set_title("Counterfactual On-Track Forecast (t+1..t+H)", fontsize=10)
+            ax.set_xlabel("Imagination Horizon k")
+            ax.set_ylabel("Predicted On-Track (Intero[2])")
+            ax.set_xticks(hs)
+            ax.legend(fontsize=8)
+            ax.grid(alpha=0.25)
+
+        if title:
+            fig.suptitle(title, fontsize=11, fontweight="bold")
+        fig.tight_layout()
+        fig.savefig(str(path), dpi=130)
+        plt.close(fig)
+        return path
+    except Exception as exc:
+        print(f"  [counterfactual] Could not save EFE storyboard ({exc})", flush=True)
+        return None
+
+
+# --------------------------------------------------------------------------- #
+# 5. Structured Metrics JSON & Multi-Panel Summary Plot
+# --------------------------------------------------------------------------- #
 
 def save_metrics_and_summary_plot(
     run_dir: Path,
@@ -226,7 +543,6 @@ def save_metrics_and_summary_plot(
             if domain_shift_ep > 0:
                 ax.axvline(domain_shift_ep, color="#9467bd", linestyle="--", linewidth=1.3, label="Domain Shift")
 
-        # Panel 1: Online Returns + Unseen Eval markers
         ax = axes[0]
         _shade(ax)
         ax.plot(eps, rets, color="#1f77b4", alpha=0.35, linewidth=1.0, label="Train Return")
@@ -250,7 +566,6 @@ def save_metrics_and_summary_plot(
         ax.legend(loc="upper left", fontsize=8, ncol=3)
         ax.grid(alpha=0.25)
 
-        # Panel 2: World-Model Prediction MSE
         ax = axes[1]
         _shade(ax)
         ax.plot(eps, soma_mse, color="#17becf", linewidth=1.8, label="SOMA Latent MSE")
@@ -260,7 +575,6 @@ def save_metrics_and_summary_plot(
         ax.legend(loc="upper left", fontsize=8)
         ax.grid(alpha=0.25)
 
-        # Panel 3: gHGF Plasticity Gain & Deliberation Drive
         ax = axes[2]
         _shade(ax)
         ax.plot(eps, pg, color="#2ca02c", linewidth=1.8, label="gHGF Plasticity Gain")

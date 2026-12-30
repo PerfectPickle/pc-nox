@@ -44,11 +44,18 @@ import numpy as np
 if str(Path(__file__).resolve().parent) not in sys.path:
     sys.path.insert(0, str(Path(__file__).resolve().parent))
 from _carracing_viz import (
+    CANONICAL_COUNTERFACTUALS,
+    FrameMemoryBank,
     LiveFrameViewer,
     Tee,
+    init_visual_probe,
     make_pbn_pred_strip,
+    make_probe_imagination_strip,
+    save_counterfactual_efe_storyboard,
     save_metrics_and_summary_plot,
     save_video,
+    save_visual_counterfactual_storyboard,
+    update_visual_probe,
 )
 
 from pc_nox.models.graph import (
@@ -61,9 +68,11 @@ from pc_nox.models.graph import (
 from pc_nox.models.soma import (
     SomaEfeWeights,
     build_pbn_soma_system,
+    compute_soma_efe,
     pbn_soma_online_step,
     plan_pbn_soma_continuous_efe,
     reset_pbn_soma_episode,
+    rollout_soma_single,
 )
 
 # Exact CarRacing-v3 constants matching carracing_pbn_active_inference.py
@@ -240,9 +249,17 @@ def run(args: argparse.Namespace, run_dir: Path) -> None:
     pbn, soma, st = bundle.pbn_model, bundle.soma_model, bundle.state
     pbn_params = count_params(pbn)
     soma_params = count_params(soma)
+
+    # Optional detached diagnostic pixel probe (`stop_gradient(z) -> (3, 42, 42)`, ON by default)
+    z_dim = int(bundle.config.soma_config.obs_dim)
+    probe, probe_optim, probe_opt_state = init_visual_probe(
+        z_dim, lr=float(args.probe_lr), out_size=42, key=jr.PRNGKey(int(args.seed) + 42)
+    )
+    probe_params = count_params(probe) if args.visual_probe else 0
+    frame_bank = FrameMemoryBank(z_dim, capacity=512, img_size=42)
     print(
         f"Model params: PBN={pbn_params:,d} + SOMA={soma_params:,d} = {pbn_params + soma_params:,d} total "
-        f"(vs GraphModel 510,000–600,000)"
+        f"(detached_probe={probe_params:,d}; vs GraphModel 510,000–600,000)"
     )
 
     # System-1 Continuous Squashed-Gaussian AWR Habitual Policy
@@ -385,6 +402,40 @@ def run(args: argparse.Namespace, run_dir: Path) -> None:
             behavior_std=std_anc,
         )
 
+    @eqx.filter_jit
+    def upd_probe_jit(pr, pr_opt, z_pbn, rgb_42_01):
+        return update_visual_probe(pr, pr_opt, probe_optim, z_pbn, rgb_42_01)
+
+    cf_labels = [lbl for lbl, _ in CANONICAL_COUNTERFACTUALS]
+    cf_actions_j = jnp.stack(
+        [jnp.broadcast_to(jnp.asarray(u, dtype=jnp.float32)[None, :], (efe_horizon, PEDAL_DIM))
+         for _, u in CANONICAL_COUNTERFACTUALS],
+        axis=0,
+    )
+
+    @eqx.filter_jit
+    def rollout_openloop_jit(sm, ssm_st, z_init, act_seq, pr):
+        ro = rollout_soma_single(sm, ssm_st, z_init, act_seq)
+        recon_0 = pr(z_init)
+        imag_rgb = jax.vmap(pr)(ro.z_mean)
+        return ro.z_mean, recon_0, imag_rgb
+
+    @eqx.filter_jit
+    def rollout_counterfactuals_jit(sm, ssm_st, z_init, pr):
+        def _one(a_seq):
+            ro = rollout_soma_single(sm, ssm_st, z_init, a_seq)
+            bd = compute_soma_efe(
+                ro,
+                intero_preference=intero_pref,
+                intero_pref_precision=2.5,
+                weights=efe_weights,
+            )
+            tot_sd = jnp.sqrt(jnp.maximum(ro.intero_epistemic_var + ro.intero_aleatoric_var, 1e-6))
+            imgs = jax.vmap(pr)(ro.z_mean)
+            return ro.z_mean, ro.intero_mean, tot_sd, bd.risk, bd.ambiguity, bd.epistemic_ig, bd.total_efe, imgs
+
+        return jax.vmap(_one)(cf_actions_j)
+
     plan_every = max(1, int(args.plan_every))
     delib_thresh = float(args.delib_plan_threshold)
     disc_vec = {h: np.power(0.99, np.arange(h, dtype=np.float32)) for h in value_horizons}
@@ -402,7 +453,7 @@ def run(args: argparse.Namespace, run_dir: Path) -> None:
     train_history: List[Dict[str, Any]] = []
     eval_history: List[Dict[str, Any]] = []
 
-    def _evaluate(ep_completed: int, pm, sm, base_st, cp) -> Tuple[float, float, float]:
+    def _evaluate(ep_completed: int, pm, sm, base_st, cp, pr) -> Tuple[float, float, float]:
         eval_env = CarRacingWrapper(
             obs_size=obs_size,
             action_repeat=args.action_repeat,
@@ -412,10 +463,16 @@ def run(args: argparse.Namespace, run_dir: Path) -> None:
         rets, speeds_all, ontracks_all = [], [], []
         video_frames: List[np.ndarray] = []
         imag_frames: List[np.ndarray] = []
+        pbn_pred_frames: List[np.ndarray] = []
         om_sum = jnp.asarray(0.0, dtype=jnp.float32)
         lm_sum = jnp.asarray(0.0, dtype=jnp.float32)
         n_steps = 0
         w_b = jnp.asarray(float(args.efe_blend), dtype=jnp.float32)
+        anchor_target_t = min(35, max(5, int(args.max_steps) // 3))
+        cf_anchor = None
+        tr0_z_hist: List[np.ndarray] = []
+        tr0_a_hist: List[np.ndarray] = []
+        tr0_ssm_hist: List[Any] = []
         for idx, seed in enumerate((9001, 9002, 9003)[: int(args.eval_episodes)]):
             ev_st = reset_pbn_soma_episode(pm, sm, base_st)
             obs_np, int_np = eval_env.reset(seed=seed)
@@ -432,6 +489,24 @@ def run(args: argparse.Namespace, run_dir: Path) -> None:
                 pedal, cached_plan, car_a_j = act_and_plan_eval_jit(
                     cp, sm, ev_st, obs_j, int_j, w_b, do_pl, cached_plan, jr.PRNGKey(81000 + idx * 500 + t)
                 )
+                if idx == 0 and args.save_imagination:
+                    rgb42 = np.clip(obs_np + 0.5, 0.0, 1.0)
+                    z_now_np = np.asarray(ev_st.soma_runtime.prev_z)
+                    frame_bank.add(z_now_np, rgb42)
+                    tr0_z_hist.append(z_now_np)
+                    tr0_a_hist.append(np.asarray(pedal))
+                    if t % 5 == 0:
+                        tr0_ssm_hist.append((t, ev_st.soma_runtime.ssm_state, ev_st.soma_runtime.prev_z))
+                    if cf_anchor is None and (t == anchor_target_t or t == 5):
+                        cf_anchor = (t, ev_st.soma_runtime.ssm_state, ev_st.soma_runtime.prev_z, rgb42)
+                    elif t == anchor_target_t:
+                        cf_anchor = (t, ev_st.soma_runtime.ssm_state, ev_st.soma_runtime.prev_z, rgb42)
+                    if args.visual_probe:
+                        act_h = jnp.broadcast_to(pedal[None, :], (efe_horizon, PEDAL_DIM))
+                        _, rec0, im_h = rollout_openloop_jit(sm, ev_st.soma_runtime.ssm_state, ev_st.soma_runtime.prev_z, act_h, pr)
+                        rec0_np, im_h_np = jax.device_get((rec0, im_h))
+                        imag_frames.append(make_probe_imagination_strip(rgb42, np.asarray(rec0_np), np.asarray(im_h_np)))
+
                 car_a = np.asarray(car_a_j)
                 obs_np, int_np, raw_r, _, term, trunc, spd, rgbs = eval_env.step(car_a)
                 ep_ret += raw_r
@@ -456,22 +531,97 @@ def run(args: argparse.Namespace, run_dir: Path) -> None:
                         )
                     if args.save_imagination:
                         pred_np, err_np = jax.device_get((ev_st.last_obs_pred, ev_st.last_obs_err))
-                        imag_frames.append(make_pbn_pred_strip(obs_np, np.asarray(pred_np), np.asarray(err_np)))
+                        pbn_pred_frames.append(make_pbn_pred_strip(obs_np, np.asarray(pred_np), np.asarray(err_np)))
                 if term or trunc:
+                    if idx == 0 and args.save_imagination:
+                        tr0_z_hist.append(np.asarray(ev_st.soma_runtime.prev_z))
                     break
             rets.append(ep_ret)
         eval_env.close()
+
+        ol_mses_h: Optional[np.ndarray] = None
+        if args.save_imagination and tr0_ssm_hist and len(tr0_z_hist) > efe_horizon:
+            errs = []
+            for t0, ssm0, z0 in tr0_ssm_hist:
+                if t0 + efe_horizon < len(tr0_z_hist) and t0 + efe_horizon <= len(tr0_a_hist):
+                    a_seq = jnp.asarray(np.stack(tr0_a_hist[t0 : t0 + efe_horizon], axis=0), dtype=jnp.float32)
+                    z_hat_h, _, _ = rollout_openloop_jit(sm, ssm0, z0, a_seq, pr)
+                    z_true_h = np.stack(tr0_z_hist[t0 + 1 : t0 + 1 + efe_horizon], axis=0)
+                    errs.append(np.mean((np.asarray(z_hat_h) - z_true_h) ** 2, axis=-1))
+            if errs:
+                ol_mses_h = np.mean(np.stack(errs, axis=0), axis=0)
 
         saved_paths: List[Path] = []
         if args.save_videos and video_frames:
             vp = save_video(video_frames, run_dir / "videos" / f"eval_ep{ep_completed:04d}.mp4", fps=30)
             if vp is not None:
                 saved_paths.append(vp)
+        imag_fps = max(6, round(30 / max(int(args.action_repeat), 1)))
         if args.save_imagination and imag_frames:
-            imag_fps = max(6, round(30 / max(int(args.action_repeat), 1)))
             ip = save_video(imag_frames, run_dir / "videos" / f"eval_ep{ep_completed:04d}_imagination.mp4", fps=imag_fps)
             if ip is not None:
                 saved_paths.append(ip)
+        if args.save_imagination and pbn_pred_frames:
+            pp_v = save_video(pbn_pred_frames, run_dir / "videos" / f"eval_ep{ep_completed:04d}_pbn_pred.mp4", fps=imag_fps)
+            if pp_v is not None:
+                saved_paths.append(pp_v)
+
+        if args.save_imagination and cf_anchor is not None:
+            anc_t, anc_ssm, anc_z, anc_rgb42 = cf_anchor
+            cf_z, cf_im, cf_isd, cf_rk, cf_am, cf_ig, cf_tot, cf_pr_imgs = jax.device_get(
+                rollout_counterfactuals_jit(sm, anc_ssm, anc_z, pr)
+            )
+            efe_dict = {
+                "risk": np.asarray(cf_rk),
+                "ambiguity": np.asarray(cf_am),
+                "epistemic_ig": np.asarray(cf_ig),
+                "total": np.asarray(cf_tot),
+            }
+            p_efe = save_counterfactual_efe_storyboard(
+                anc_rgb42,
+                cf_labels,
+                np.asarray(cf_im),
+                np.asarray(cf_isd),
+                efe_dict,
+                ol_mses_h,
+                run_dir / f"eval_ep{ep_completed:04d}_counterfactuals_efe.png",
+                title=f"PBN + SOMA Counterfactuals @ ep {ep_completed} (t={anc_t})",
+            )
+            if p_efe is not None:
+                saved_paths.append(p_efe)
+
+            if frame_bank.count > 0:
+                nn_rows = []
+                for a_i, lbl in enumerate(cf_labels):
+                    nn_imgs, nn_notes = [], []
+                    for h_i in range(efe_horizon):
+                        fr_nn, sim = frame_bank.query(np.asarray(cf_z[a_i, h_i]))
+                        nn_imgs.append(fr_nn)
+                        nn_notes.append(f"cos={sim:.2f}")
+                    nn_rows.append((f"{lbl}\n(G={efe_dict['total'][a_i]:.2f})", np.stack(nn_imgs, axis=0), nn_notes))
+                p_nn = save_visual_counterfactual_storyboard(
+                    anc_rgb42,
+                    nn_rows,
+                    run_dir / f"eval_ep{ep_completed:04d}_counterfactuals_nn.png",
+                    title=f"PBN + SOMA Nearest-Neighbor Counterfactual Recall @ ep {ep_completed}",
+                )
+                if p_nn is not None:
+                    saved_paths.append(p_nn)
+
+            if args.visual_probe:
+                pr_rows = []
+                for a_i, lbl in enumerate(cf_labels):
+                    notes = [f"v={float(cf_im[a_i, h_i, 1]):.2f} trk={float(cf_im[a_i, h_i, 2]):.2f}" for h_i in range(efe_horizon)]
+                    pr_rows.append((f"{lbl}\n(G={efe_dict['total'][a_i]:.2f})", np.asarray(cf_pr_imgs[a_i]), notes))
+                p_pr = save_visual_counterfactual_storyboard(
+                    anc_rgb42,
+                    pr_rows,
+                    run_dir / f"eval_ep{ep_completed:04d}_counterfactuals_probe.png",
+                    title=f"PBN + SOMA Detached Pixel-Probe Counterfactuals @ ep {ep_completed}",
+                )
+                if p_pr is not None:
+                    saved_paths.append(p_pr)
+
         if args.save_checkpoints:
             ckpt = sm.save_checkpoint(
                 path=run_dir / "checkpoints" / f"soma_ep{ep_completed:04d}",
@@ -492,14 +642,20 @@ def run(args: argparse.Namespace, run_dir: Path) -> None:
                 "track_returns": [float(r) for r in rets],
                 "val_rgb_mse": mean_om,
                 "soma_lat_mse": mean_lm,
+                "openloop_lat_mse": [float(v) for v in ol_mses_h] if ol_mses_h is not None else [],
                 "mean_speed": mean_spd,
                 "on_track": mean_ot,
             }
         )
+        ol_str = (
+            " | openloop_mse=[" + ", ".join(f"t+{k+1}:{v:.3f}" for k, v in enumerate(ol_mses_h)) + "]"
+            if ol_mses_h is not None
+            else ""
+        )
         print(
             f"  [EVAL ep{ep_completed:03d}] mean_return={mean_r:+6.1f} {[round(r, 1) for r in rets]} | "
             f"speed={mean_spd:4.1f} | on_track={mean_ot:.2f} | "
-            f"val_rgb_mse={mean_om:.4f} | soma_lat_mse={mean_lm:.4f}",
+            f"val_rgb_mse={mean_om:.4f} | soma_lat_mse={mean_lm:.4f}{ol_str}",
             flush=True,
         )
         for sp in saved_paths:
@@ -610,6 +766,11 @@ def run(args: argparse.Namespace, run_dir: Path) -> None:
                 pbn, soma, st, obs_j, pedal, int_j,
                 jnp.asarray(done_ep, dtype=jnp.bool_), jr.PRNGKey(300000 + global_step),
             )
+            if args.visual_probe and (not in_noisy_tv) and (not done_ep):
+                rgb42_j = jnp.clip(obs_j + 0.5, 0.0, 1.0)
+                probe, probe_opt_state, _ = upd_probe_jit(probe, probe_opt_state, st.soma_runtime.prev_z, rgb42_j)
+            if args.save_imagination and (not in_noisy_tv) and (not done_ep) and (global_step % 10 == 0):
+                frame_bank.add(np.asarray(st.soma_runtime.prev_z), np.clip(obs_np + 0.5, 0.0, 1.0))
             obs_mse_sum = obs_mse_sum + m["obs_mse"]
             lat_mse_sum = lat_mse_sum + m["soma_lat_mse"]
             pg_sum = pg_sum + m["pbn_plasticity_gain"]
@@ -679,7 +840,7 @@ def run(args: argparse.Namespace, run_dir: Path) -> None:
 
         if int(args.eval_every) > 0 and ep % int(args.eval_every) == 0:
             t_ev0 = time.perf_counter()
-            _evaluate(ep, pbn, soma, st, cpol_state)
+            _evaluate(ep, pbn, soma, st, cpol_state, probe)
             save_metrics_and_summary_plot(
                 run_dir,
                 train_history,
@@ -709,7 +870,7 @@ def run(args: argparse.Namespace, run_dir: Path) -> None:
 
 def parse_args() -> argparse.Namespace:
     p = argparse.ArgumentParser(description="CarRacing-v3 Online PBN + SOMA Active Inference Benchmark")
-    p.add_argument("--episodes", type=int, default=60)
+    p.add_argument("--episodes", type=int, default=1000)
     p.add_argument("--obs-size", type=int, default=42)
     p.add_argument("--action-repeat", type=int, default=4)
     p.add_argument("--max-steps", type=int, default=200)
@@ -717,6 +878,7 @@ def parse_args() -> argparse.Namespace:
     p.add_argument("--pbn-lr", type=float, default=5e-4)
     p.add_argument("--soma-lr", type=float, default=2e-3)
     p.add_argument("--policy-lr", type=float, default=5e-4)
+    p.add_argument("--probe-lr", type=float, default=2e-3)
     p.add_argument("--pbn-anchor-strength", type=float, default=0.015)
     p.add_argument("--soma-anchor-strength", type=float, default=0.05)
     p.add_argument("--soma-replay-every", type=int, default=12)
@@ -734,8 +896,11 @@ def parse_args() -> argparse.Namespace:
     p.add_argument("--noisy-tv-end", type=int, default=0, help="End episode for Noisy-TV burst")
     p.add_argument("--noisy-tv-std", type=float, default=0.35, help="Noisy-TV visual static std")
     p.add_argument("--domain-shift-ep", type=int, default=0, help="Episode to switch domain_randomize=True (0=off)")
-    p.add_argument("--eval-every", type=int, default=30)
+    p.add_argument("--eval-every", type=int, default=100)
     p.add_argument("--eval-episodes", type=int, default=3)
+    p.add_argument("--visual-probe", dest="visual_probe", action="store_true", default=True,
+                   help="Train detached stop_gradient pixel probe (z -> 42x42 RGB) for multi-step dream & counterfactual visuals (default: on)")
+    p.add_argument("--no-visual-probe", dest="visual_probe", action="store_false")
     p.add_argument("--render-eval", dest="render_eval", action="store_true", default=True)
     p.add_argument("--no-render-eval", dest="render_eval", action="store_false")
     p.add_argument("--save-videos", dest="save_videos", action="store_true", default=True)

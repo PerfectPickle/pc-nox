@@ -145,6 +145,11 @@ class PbnLatentEnsembleConfig:
         bootstrap_prob: Bernoulli bootstrap mask probability per member per tick
             (diversifies members online so epistemic disagreement stays calibrated).
         residual_latent: If True, predicts $\\hat{z}' = z + \\Delta z(z, u)$.
+        max_latent_rms: Optional smooth RMS ceiling on predicted `z_next` (default
+            `4.0`, matching Online SIGReg's $\\mathcal{N}(0, I)$ shell where typical
+            RMS is ~1.0). Prevents unbounded open-loop drift over long rollouts while
+            acting as a near-exact identity inside the normal operating range.
+            Set `<= 0` to disable.
     """
 
     n_members: int = 4
@@ -158,6 +163,7 @@ class PbnLatentEnsembleConfig:
     var_init: float = 0.05
     bootstrap_prob: float = 0.85
     residual_latent: bool = True
+    max_latent_rms: float = 4.0
 
     def __post_init__(self):
         if self.n_members < 2:
@@ -189,6 +195,7 @@ class _LatentDynamicsMember(eqx.Module):
     log_var_min: float = eqx.field(static=True)
     log_var_max: float = eqx.field(static=True)
     residual_latent: bool = eqx.field(static=True)
+    max_latent_rms: float = eqx.field(static=True)
 
     def __init__(
         self,
@@ -201,6 +208,7 @@ class _LatentDynamicsMember(eqx.Module):
         var_max: float,
         var_init: float,
         residual_latent: bool,
+        max_latent_rms: float = 4.0,
         key: PRNGKeyArray,
     ):
         in_d = int(z_dim) + int(action_dim)
@@ -233,6 +241,7 @@ class _LatentDynamicsMember(eqx.Module):
         self.log_var_min = float(lv_min)
         self.log_var_max = float(lv_max)
         self.residual_latent = bool(residual_latent)
+        self.max_latent_rms = float(max_latent_rms)
 
     def __call__(self, z: Array, u: Optional[Array]) -> Tuple[Array, Array, Array]:
         inp = jnp.concatenate([z, u], axis=0) if (u is not None and u.size > 0) else z
@@ -245,6 +254,11 @@ class _LatentDynamicsMember(eqx.Module):
 
         dz = jnp.matmul(self.w_dz, h, precision=_HI) + self.b_dz
         z_next = (z + dz) if self.residual_latent else dz
+        if self.max_latent_rms > 0.0:
+            cap = jnp.asarray(self.max_latent_rms, dtype=z.dtype)
+            rms = jnp.sqrt(jnp.mean(z_next * z_next) + jnp.asarray(1e-8, dtype=z.dtype))
+            rms_capped = cap - jax.nn.softplus(4.0 * (cap - rms)) * 0.25
+            z_next = z_next * (rms_capped / rms)
         lv_raw = jnp.matmul(self.w_lv, h, precision=_HI) + self.b_lv
         log_var = self.log_var_min + (self.log_var_max - self.log_var_min) * jax.nn.sigmoid(lv_raw)
         if self.w_int is not None and self.b_int is not None:
@@ -294,6 +308,7 @@ def init_pbn_latent_ensemble(
             var_max=config.var_max,
             var_init=config.var_init,
             residual_latent=config.residual_latent,
+            max_latent_rms=config.max_latent_rms,
             key=k,
         )
 
@@ -500,12 +515,17 @@ def rollout_pbn_latent_imagination(
         t25_ok = jnp.asarray(False)
         h_vec0 = None
 
-    def scan_body(z_e_prev, u_step):
+    def scan_body(z_e_prev, inp):
+        u_step, step_idx = inp
         u_in = u_step if ens.action_dim > 0 else None
         z_next_e, lv_e, int_e = jax.vmap(lambda mem, ze: mem(ze, u_in))(ens.members, z_e_prev)
         alea_e = jnp.exp(lv_e)
 
         if use_hier:
+            # When the memory key includes recurrent state `h_vec`, `h_vec0` is only phase-valid
+            # at rollout step 0 (at h > 0, z has advanced while h_vec0 is frozen at t-1).
+            has_h_in_key = bool(hier_config.include_memory_state_in_key and h_vec0 is not None and h_vec0.size > 0)
+            step_mem_ok = (step_idx == 0) if has_h_in_key else jnp.asarray(True)
             z_mean_prev = jnp.mean(z_e_prev, axis=0)
             mkey = build_pbn_memory_key(z_mean_prev, u_in, model_for_key, hier_config, h_vec=h_vec0)
             t3 = query_whitened_sequence_memory(hier_state.wmcahn, mkey, hier_config.wmcahn_config)
@@ -515,18 +535,20 @@ def rollout_pbn_latent_imagination(
                 if use_pk
                 else None
             )
-            u_t3 = jnp.asarray(hier_config.enable_wmcahn) & t3.hit & (
+            u_t3 = step_mem_ok & jnp.asarray(hier_config.enable_wmcahn) & t3.hit & (
                 t3_base_ok if hier_config.adaptive_tier3_trust else jnp.asarray(True)
             )
-            u_t25 = (~u_t3) & t25_ok
-            u_t2 = (~u_t3) & (~u_t25) & t2_ok & t2.ready
+            u_t25 = step_mem_ok & (~u_t3) & t25_ok
+            u_t2 = step_mem_ok & (~u_t3) & (~u_t25) & t2_ok & t2.ready
             z_rec = jnp.where(u_t3, t3.value, jnp.where(u_t25, pk.value if pk is not None else t2.value, t2.value))
             b_val = jnp.where(u_t3, 0.35, jnp.where(u_t25 | u_t2, 0.20, 0.0))
             z_next_e = (1.0 - b_val) * z_next_e + b_val * z_rec[None, :]
 
         return z_next_e, (z_next_e, alea_e, int_e)
 
-    _, (z_traj, alea_traj, int_traj) = jax.lax.scan(scan_body, z_e0, ctrl_arr)
+    _, (z_traj, alea_traj, int_traj) = jax.lax.scan(
+        scan_body, z_e0, (ctrl_arr, jnp.arange(h_int, dtype=jnp.int32))
+    )
     # Transpose (H, E, D) -> (E, H, D)
     z_p = jnp.swapaxes(z_traj, 0, 1)
     alea_p = jnp.swapaxes(alea_traj, 0, 1)

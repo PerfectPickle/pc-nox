@@ -669,7 +669,7 @@ def make_agentic_pbn_config(
             lvl_mem_opts["log_spaced_init"] = True
             lvl_mem_opts["max_horizon"] = float(max_horizon)
         elif memory_kind == "tpch_memory":
-            lvl_mem_opts["max_horizon"] = float(max_horizon)
+            lvl_mem_opts["max_delay"] = float(max_horizon)
         lvl_mem_opts.update(dict(memory_options or {}))
 
         n_slices = auto_sigreg_slices(out_ch)

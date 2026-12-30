@@ -627,8 +627,8 @@ class TpchGraphMemoryCell(MemoryCellBase):
         key: Optional[PRNGKeyArray] = None,
         inference: bool = False,
     ) -> Tuple[Array, Array, Array, Optional[Tuple[Array, Array]]]:
-        x_vec = _spatial_mean(x)
-        u_t = self.w_in @ x_vec + self.b_in
+        x_vec_sg = jax.lax.stop_gradient(_spatial_mean(x))
+        u_t = self.w_in @ x_vec_sg + self.b_in
         ctrl = (
             None
             if self.action_dim == 0
@@ -657,9 +657,25 @@ class TpchGraphMemoryCell(MemoryCellBase):
         ) / float(max(u_t.shape[0], 1))
         aux_loss = self.vfe_weight * vfe
 
+        # 1-step straight-through implicit/phantom differentiation at the settled fixed point:
+        # keeps forward dynamics identical to `states_curr`, enforces exact 0.0 cross-level
+        # leakage (via `x_vec_sg`) and 0.0 BPTT (via `states_prev`/`states_curr`), and gives
+        # `(w_in, b_in)` non-collapsing predictive gradients driven by next-step accuracy.
+        graph_sg = jax.lax.stop_gradient(self.graph)
+        e_grads = jax.grad(
+            lambda s_in: graph_sg.energy_fn(
+                states_prev, s_in, {"obs": u_t}, control_input=ctrl
+            )
+        )(states_curr)
+        states_curr_eff = jax.tree_util.tree_map(
+            lambda s, g: s + ((-self.settle_lr * g) - jax.lax.stop_gradient(-self.settle_lr * g)),
+            states_curr,
+            e_grads,
+        )
+
         # Predictive rollout of next latent observation from settled temporal state
-        states_next_pred = self.graph.init_activities(states_curr, control_input=ctrl)
-        _, y_next = self.graph.predict(states_curr, states_next_pred, control_input=ctrl)
+        states_next_pred = self.graph.init_activities(states_curr_eff, control_input=ctrl)
+        _, y_next = self.graph.predict(states_curr_eff, states_next_pred, control_input=ctrl)
         u_pred = y_next["obs"]
 
         delta_vec = self.w_out @ u_pred + self.b_out
@@ -945,7 +961,7 @@ def _build_tpch_memory(latent_shape, key, opts) -> MemoryCellBase:
         n_settle_steps=int(opts.get("n_settle_steps", 6)),
         settle_lr=float(opts.get("settle_lr", 0.15)),
         vfe_weight=float(opts.get("vfe_weight", 0.25)),
-        max_delay=float(opts.get("max_delay", 16.0)),
+        max_delay=float(opts.get("max_delay", opts.get("max_horizon", 16.0))),
         orthogonal_penalty=float(opts.get("orthogonal_penalty", 0.02)),
         residual=bool(opts.get("residual", True)),
     )

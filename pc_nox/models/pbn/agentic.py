@@ -330,18 +330,46 @@ def update_pbn_multihorizon(
     *,
     control_input: Optional[Array] = None,
     episode_id: Array = jnp.asarray(0, dtype=jnp.int32),
+    control_timing: str = "prev_step",
 ) -> PbnMultiHorizonState:
     """Zero-leakage online delayed update: updates each horizon $h$ head on its
-    buffered lag-$h$ anchor (only if from the same `episode_id`), then pushes `z_curr`."""
+    buffered lag-$h$ anchor (only if from the same `episode_id`), then pushes `z_curr`.
+
+    Args:
+        mh: Current `PbnMultiHorizonState`.
+        z_curr: Current packed PBN latent $z_t$.
+        target_curr: Current target observation/interoception/latent $y_t$.
+        control_input: Optional action vector arriving at step $t$.
+        episode_id: Current episode identifier (updates are gated to same episode).
+        control_timing: Action alignment convention:
+            * ``"prev_step"`` (default): ``control_input`` at step $t$ is $u_t$
+              taken at $z_t$, so the actions driving $z_{t-h} \\to z_t$ are stored
+              at buffer slots ``[t-h, ..., t-1]``.
+            * ``"transition"`` (standard RL / Active Inference loop):
+              ``control_input`` at step $t$ is $u_{t-1}$ that just caused
+              $z_{t-1} \\to z_t$, so the actions driving $z_{t-h} \\to z_t$ are
+              stored at ``[t-h+1, ..., t-1]`` plus the current ``control_input``
+              at slot ``t``.
+    """
+    if control_timing not in ("prev_step", "transition"):
+        raise ValueError(
+            f"control_timing must be 'prev_step' or 'transition', got {control_timing!r}"
+        )
     buf = mh.buffer
     cap = buf.capacity
     ep = jnp.asarray(episode_id, dtype=jnp.int32)
     y_flat = jnp.reshape(jnp.asarray(target_curr, dtype=z_curr.dtype), (-1,))
 
+    w_idx = buf.write_idx
+    ctrl_pad = jnp.zeros((max(mh.action_dim, 1),), dtype=z_curr.dtype)
+    if mh.action_dim > 0 and control_input is not None:
+        ctrl_pad = jnp.reshape(jnp.asarray(control_input, dtype=z_curr.dtype), (mh.action_dim,))
+    controls_next = buf.controls.at[w_idx].set(jax.lax.stop_gradient(ctrl_pad))
+
     new_heads = []
     for idx, h in enumerate(mh.horizons):
         # Anchor stored h steps ago sits at (write_idx - h) % cap
-        anc_slot = (buf.write_idx - h) % cap
+        anc_slot = (w_idx - h) % cap
         has_enough = buf.count >= h
         same_ep = buf.episode_ids[anc_slot] == ep
         valid = has_enough & same_ep
@@ -349,9 +377,14 @@ def update_pbn_multihorizon(
 
         u_avg = None
         if mh.action_dim > 0:
-            # Average control occupancy over [t-h, ..., t-1]
-            offsets = (buf.write_idx - h + jnp.arange(h)) % cap
-            u_seq = buf.controls[offsets, : mh.action_dim]
+            if control_timing == "transition":
+                # Actions driving z_{t-h} -> z_t live at [t-h+1, ..., t] in controls_next
+                offsets = (w_idx - h + 1 + jnp.arange(h)) % cap
+                u_seq = controls_next[offsets, : mh.action_dim]
+            else:
+                # Actions driving z_{t-h} -> z_t live at [t-h, ..., t-1] in buf.controls
+                offsets = (w_idx - h + jnp.arange(h)) % cap
+                u_seq = buf.controls[offsets, : mh.action_dim]
             u_avg = jnp.mean(u_seq, axis=0)
 
         phi = _pbn_mh_feature(mh, z_anc, h, u_avg)
@@ -360,13 +393,9 @@ def update_pbn_multihorizon(
         new_heads.append(gated)
 
     # Push current latent & control into circular buffer
-    w_idx = buf.write_idx
-    ctrl_pad = jnp.zeros((max(mh.action_dim, 1),), dtype=z_curr.dtype)
-    if mh.action_dim > 0 and control_input is not None:
-        ctrl_pad = jnp.reshape(jnp.asarray(control_input, dtype=z_curr.dtype), (mh.action_dim,))
     buf_next = PbnHorizonBuffer(
         latents=buf.latents.at[w_idx].set(jax.lax.stop_gradient(z_curr)),
-        controls=buf.controls.at[w_idx].set(jax.lax.stop_gradient(ctrl_pad)),
+        controls=controls_next,
         episode_ids=buf.episode_ids.at[w_idx].set(ep),
         write_idx=(w_idx + jnp.asarray(1, dtype=jnp.int32)) % cap,
         count=jnp.minimum(buf.count + jnp.asarray(1, dtype=jnp.int32), jnp.asarray(cap, dtype=jnp.int32)),

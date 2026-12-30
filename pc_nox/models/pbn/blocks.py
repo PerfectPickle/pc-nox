@@ -360,7 +360,7 @@ class ConvResEncoder(BlockBase):
         self.stem_conv = eqx.nn.Conv2d(
             c_in, c_mid, kernel_size=(kh, kw), stride=(sh, sw), padding=(pad_h, pad_w), key=k_stem
         )
-        self.stem_norm = build_norm(norm_name, (c_mid,))
+        self.stem_norm = build_norm(norm_name, (c_mid,)) if int(num_blocks) == 0 else build_norm("none", (c_mid,))
 
         block_keys = jr.split(k_blocks, max(1, int(num_blocks)))
         self.blocks = tuple(

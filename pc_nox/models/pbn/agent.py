@@ -559,6 +559,7 @@ def pbn_agent_observe(
     intero_target: Optional[Array] = None,
     goal_salience_fn: Optional[Callable[[Array], Array]] = None,
     train: bool = True,
+    update_memory: Optional[bool] = None,
     key: PRNGKeyArray = jr.PRNGKey(0),
 ) -> Tuple[PbnAgentState, Dict[str, Array]]:
     """Run one online ($B=1, T=1$) perception, continual memory, attention, and dynamics-learning step.
@@ -573,6 +574,11 @@ def pbn_agent_observe(
             for top-down goal-gradient sensory attention.
         train: If `True`, updates Tier-1 PBN, continual anchor/replay, Tier-2/2.5/3
             memory, latent dynamics ensemble, and multi-horizon forecaster.
+        update_memory: Optional override controlling whether Tier-2/2.5/3 episodic
+            and parametric memories (plus replay buffer / EWMAs) are updated on this
+            tick. Defaults to `train` (so pure evaluation with `train=False` does not
+            mutate memories; pass `train=False, update_memory=True` to opt in to
+            test-time episodic adaptation).
         key: JAX PRNG key.
 
     Returns:
@@ -585,6 +591,9 @@ def pbn_agent_observe(
         if action_taken is None
         else _encode_action_control(action_taken, agent.config, agent.action_dim)
     )
+    eff_update_mem = bool(train) if update_memory is None else bool(update_memory)
+    ctrl_timing = agent.pbn_system.hier_config.control_timing
+    u_trans_ens = ctrl if ctrl_timing == "transition" else state.prev_ctrl
     intero_j = (
         jnp.asarray(intero_target, dtype=jnp.float32)
         if intero_target is not None
@@ -600,6 +609,7 @@ def pbn_agent_observe(
         control_input=ctrl,
         attention_gains=state.attention_gains,
         intero_target=intero_j,
+        update_memory=eff_update_mem,
         key=k_step,
     )
     wm_opt_next = opt_out if train else state.wm_opt_state
@@ -622,13 +632,13 @@ def pbn_agent_observe(
     else:
         next_att = state.attention_gains
 
-    # 3. Update online bootstrapped latent dynamics ensemble on (prev_z, ctrl) -> (z_curr, intero_j)
+    # 3. Update online bootstrapped latent dynamics ensemble on (prev_z, u_trans) -> (z_curr, intero_j)
     if train:
         ens_next, ens_metrics = update_pbn_latent_ensemble(
             state.latent_ens,
             state.prev_z,
             z_curr,
-            control=ctrl,
+            control=u_trans_ens,
             intero_target=intero_j,
             should_update=state.has_prev,
             key=k_ens,
@@ -650,6 +660,7 @@ def pbn_agent_observe(
             mh_tgt,
             control_input=ctrl,
             episode_id=state.episode_id,
+            control_timing=ctrl_timing,
         )
 
     obs_err = (

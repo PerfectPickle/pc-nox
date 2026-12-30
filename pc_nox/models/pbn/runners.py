@@ -10,6 +10,7 @@ Supports:
     when `model.config.enable_eligibility_traces=True` (zero BPTT!).
 """
 
+import warnings
 from typing import Dict, Optional, Tuple
 
 import equinox as eqx
@@ -224,6 +225,25 @@ def make_online_tick(
         memory_priors=None,
         memory_priors_curr=None,
     ):
+        for lvl_spec in model.config.level_specs:
+            p_loss = lvl_spec.prior_loss if lvl_spec.prior_loss is not None else model.config.prior_loss
+            e_reg = lvl_spec.encoder_reg if lvl_spec.encoder_reg is not None else model.config.encoder_reg
+            if p_loss == "cpc" and float(lvl_spec.prior_loss_weight) > 0.0:
+                warnings.warn(
+                    f"Level {lvl_spec.name!r} uses batch-only prior_loss='cpc' inside B=1, T=1 "
+                    "make_online_tick where it evaluates to 0. Use 'mse' + online SIGReg instead.",
+                    UserWarning,
+                    stacklevel=2,
+                )
+            if e_reg in ("variance", "covariance") and float(lvl_spec.encoder_reg_weight) > 0.0:
+                warnings.warn(
+                    f"Level {lvl_spec.name!r} uses batch-only encoder_reg={e_reg!r} inside B=1, T=1 "
+                    "make_online_tick where it evaluates to 0. "
+                    "Use an online SIGReg variant ('online_sigreg_ema' or 'online_sigreg_reservoir') instead.",
+                    UserWarning,
+                    stacklevel=2,
+                )
+
         state_in = jax.lax.stop_gradient(tick_state.pbn_state)
         prev_x = jax.lax.stop_gradient(tick_state.prev_x)
         prev_ctrl = (

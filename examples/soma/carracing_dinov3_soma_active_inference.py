@@ -31,9 +31,12 @@ os.environ.setdefault("XLA_PYTHON_CLIENT_PREALLOCATE", "false")
 
 import argparse
 from collections import deque
+from contextlib import redirect_stderr, redirect_stdout
+from datetime import datetime
 from pathlib import Path
+import sys
 import time
-from typing import List, Tuple
+from typing import Any, Dict, List, Optional, Tuple
 
 import equinox as eqx
 import gymnasium as gym
@@ -42,6 +45,16 @@ import jax.numpy as jnp
 import jax.random as jr
 import numpy as np
 import optax
+
+if str(Path(__file__).resolve().parent) not in sys.path:
+    sys.path.insert(0, str(Path(__file__).resolve().parent))
+from _carracing_viz import (
+    LiveFrameViewer,
+    Tee,
+    make_dinov3_patch_strip,
+    save_metrics_and_summary_plot,
+    save_video,
+)
 
 from pc_nox.models.graph import (
     BayesianContinuousHabitualPolicyConfig,
@@ -123,18 +136,20 @@ class CarRacingWrapper:
         speed_bonus: float = 0.05,
         reward_scale: float = 0.1,
         domain_randomize: bool = False,
+        capture_rgb: bool = False,
     ):
         self.img_size = int(img_size)
         self.action_repeat = int(action_repeat)
         self.stall_limit = int(stall_limit)
         self.speed_bonus = float(speed_bonus)
         self.reward_scale = float(reward_scale)
+        self.capture_rgb = bool(capture_rgb)
         self.env = gym.make(
             "CarRacing-v3",
             continuous=True,
             lap_complete_percent=0.95,
             domain_randomize=domain_randomize,
-            render_mode=None,
+            render_mode="rgb_array" if capture_rgb else None,
         )
         self.stall = 0
 
@@ -148,11 +163,14 @@ class CarRacingWrapper:
         intero = np.asarray([0.0, 0.0, estimate_on_track(frame)], dtype=np.float32)
         return obs, intero
 
-    def step(self, car_action_3d: np.ndarray) -> Tuple[np.ndarray, np.ndarray, float, float, bool, bool]:
+    def step(
+        self, car_action_3d: np.ndarray
+    ) -> Tuple[np.ndarray, np.ndarray, float, float, bool, bool, float, List[np.ndarray]]:
         raw_reward = 0.0
         bonus = 0.0
         terminated = truncated = False
         speeds: List[float] = []
+        rgbs: List[np.ndarray] = []
         frame = None
         env_act = np.clip(
             np.asarray(car_action_3d, dtype=np.float32).reshape(3),
@@ -161,6 +179,8 @@ class CarRacingWrapper:
         )
         for _ in range(self.action_repeat):
             frame, r, terminated, truncated, _ = self.env.step(env_act)
+            if self.capture_rgb:
+                rgbs.append(self.env.render())
             raw_reward += float(r)
             v = self.env.unwrapped.car.hull.linearVelocity
             spd = float(np.hypot(v[0], v[1]))
@@ -184,7 +204,7 @@ class CarRacingWrapper:
             dtype=np.float32,
         )
         shaped_reward = self.reward_scale * (raw_reward + on_track * bonus)
-        return preprocess_frame_rgb01(frame, self.img_size), intero, raw_reward, shaped_reward, terminated, truncated
+        return preprocess_frame_rgb01(frame, self.img_size), intero, raw_reward, shaped_reward, terminated, truncated, mean_speed, rgbs
 
     def close(self) -> None:
         self.env.close()
@@ -194,7 +214,7 @@ def count_params(model) -> int:
     return int(sum(int(a.size) for a in jax.tree_util.tree_leaves(eqx.filter(model, eqx.is_inexact_array))))
 
 
-def run(args: argparse.Namespace) -> None:
+def run(args: argparse.Namespace, run_dir: Path) -> None:
     print(f"JAX devices: {jax.devices()}")
 
     # 1. Load frozen pure-JAX DINOv3 backbone (zero PyTorch CUDA memory!)
@@ -329,7 +349,7 @@ def run(args: argparse.Namespace) -> None:
         sm_n, rt_n, metrics = soma_online_step(
             sm, rt, z_wm, soma_optim, action_prev=action_prev, intero_t=int_j, done=done_j, learn=False, key=k
         )
-        return sm_n, rt_n, z_pol, z_delta, metrics
+        return sm_n, rt_n, z_pol, z_delta, feats.patch_grid, metrics
 
     @eqx.filter_jit
     def act_and_plan_train_jit(cp, sm, rt, z_pol, z_delta, int_j, w_blend, do_plan, cached_plan_u, k):
@@ -430,14 +450,23 @@ def run(args: argparse.Namespace) -> None:
             out[idx_h] = float(np.dot(arr[:k_n], disc_vec[h][:k_n]))
         return jnp.asarray(out, dtype=jnp.float32)
 
-    def _evaluate(ep_label: str, sm, base_rt, cp, *, domain_randomize: bool = False) -> Tuple[float, float]:
+    viewer = LiveFrameViewer(enabled=bool(args.render_eval))
+    train_history: List[Dict[str, Any]] = []
+    eval_history: List[Dict[str, Any]] = []
+
+    def _evaluate(ep_completed: int, sm, base_rt, cp, *, domain_randomize: bool = False) -> Tuple[float, float]:
         eval_env = CarRacingWrapper(
             img_size=int(args.img_size),
             action_repeat=args.action_repeat,
             stall_limit=args.stall_limit,
             domain_randomize=domain_randomize,
+            capture_rgb=bool(args.save_videos or args.render_eval),
         )
-        rets = []
+        dom_tag = "DR" if domain_randomize else "ORIG"
+        dom_sfx = "_dr" if domain_randomize else ""
+        rets, speeds_all, ontracks_all = [], [], []
+        video_frames: List[np.ndarray] = []
+        patch_frames: List[np.ndarray] = []
         lm_sum = jnp.asarray(0.0, dtype=jnp.float32)
         n_steps = 0
         w_b = jnp.asarray(float(args.efe_blend), dtype=jnp.float32)
@@ -446,7 +475,7 @@ def run(args: argparse.Namespace) -> None:
             obs_np, int_np = eval_env.reset(seed=seed)
             obs_j = jnp.asarray(obs_np)
             int_j = jnp.asarray(int_np)
-            _, ev_rt, z_pol, z_delta, _ = encode_and_step_eval_jit(
+            _, ev_rt, z_pol, z_delta, _, _ = encode_and_step_eval_jit(
                 sm, ev_rt, obs_j, jnp.zeros((PEDAL_DIM,), dtype=jnp.float32), int_j,
                 jnp.asarray(False, dtype=jnp.bool_), jr.PRNGKey(80000 + idx),
             )
@@ -458,28 +487,76 @@ def run(args: argparse.Namespace) -> None:
                     cp, sm, ev_rt, z_pol, z_delta, int_j, w_b, do_pl, cached_plan, jr.PRNGKey(81000 + idx * 500 + t)
                 )
                 car_a = np.asarray(car_a_j)
-                obs_np, int_np, raw_r, _, term, trunc = eval_env.step(car_a)
+                obs_np, int_np, raw_r, _, term, trunc, spd, rgbs = eval_env.step(car_a)
                 ep_ret += raw_r
+                speeds_all.append(spd)
+                ontracks_all.append(float(int_np[2]))
                 obs_j = jnp.asarray(obs_np)
                 int_j = jnp.asarray(int_np)
-                _, ev_rt, z_pol, z_delta, m = encode_and_step_eval_jit(
+                _, ev_rt, z_pol, z_delta, patch_grid, m = encode_and_step_eval_jit(
                     sm, ev_rt, obs_j, pedal, int_j,
                     jnp.asarray(False, dtype=jnp.bool_), jr.PRNGKey(83000 + idx * 500 + t),
                 )
                 lm_sum = lm_sum + m["pred_mse"]
                 n_steps += 1
+                if idx == 0:
+                    if rgbs:
+                        if args.save_videos:
+                            video_frames.extend(rgbs)
+                        viewer.show(
+                            rgbs[-1],
+                            caption=f"pc-nox DINOv3({args.backbone})+SOMA Eval {dom_tag} | Ep {ep_completed} | Ret {ep_ret:.1f}",
+                        )
+                    if args.save_imagination:
+                        patch_frames.append(make_dinov3_patch_strip(obs_np, np.asarray(patch_grid)))
                 if term or trunc:
                     break
             rets.append(ep_ret)
         eval_env.close()
+
+        saved_paths: List[Path] = []
+        if args.save_videos and video_frames:
+            vp = save_video(video_frames, run_dir / "videos" / f"eval_ep{ep_completed:04d}{dom_sfx}.mp4", fps=30)
+            if vp is not None:
+                saved_paths.append(vp)
+        if args.save_imagination and patch_frames:
+            p_fps = max(6, round(30 / max(int(args.action_repeat), 1)))
+            pp_vid = save_video(
+                patch_frames,
+                run_dir / "videos" / f"eval_ep{ep_completed:04d}{dom_sfx}_dinov3_patches.mp4",
+                fps=p_fps,
+            )
+            if pp_vid is not None:
+                saved_paths.append(pp_vid)
+        if (not domain_randomize) and args.save_checkpoints:
+            ckpt = sm.save_checkpoint(
+                path=run_dir / "checkpoints" / f"soma_ep{ep_completed:04d}",
+                metadata={"episode": ep_completed, "backbone": args.backbone, "eval_mean_return": float(np.mean(rets))},
+            )
+            saved_paths.append(ckpt)
+
         mean_r = float(np.mean(rets))
         mean_lm = float(lm_sum) / max(n_steps, 1)
-        dom_tag = "DR" if domain_randomize else "ORIG"
+        mean_spd = float(np.mean(speeds_all)) if speeds_all else 0.0
+        mean_ot = float(np.mean(ontracks_all)) if ontracks_all else 0.0
+        eval_history.append(
+            {
+                "episode": int(ep_completed),
+                "domain": dom_tag,
+                "mean_return": mean_r,
+                "track_returns": [float(r) for r in rets],
+                "soma_lat_mse": mean_lm,
+                "mean_speed": mean_spd,
+                "on_track": mean_ot,
+            }
+        )
         print(
-            f"  [EVAL {ep_label} {dom_tag}] mean_return={mean_r:+6.1f} {[round(r, 1) for r in rets]} | "
-            f"soma_lat_mse={mean_lm:.4f}",
+            f"  [EVAL ep{ep_completed:03d} {dom_tag}] mean_return={mean_r:+6.1f} {[round(r, 1) for r in rets]} | "
+            f"speed={mean_spd:4.1f} | on_track={mean_ot:.2f} | soma_lat_mse={mean_lm:.4f}",
             flush=True,
         )
+        for sp in saved_paths:
+            print(f"    saved: {sp}", flush=True)
         return mean_r, mean_lm
 
     env = CarRacingWrapper(
@@ -569,7 +646,7 @@ def run(args: argparse.Namespace) -> None:
                 rew_hist.popleft()
 
             t_e0 = time.perf_counter()
-            obs_np, int_np, raw_r, shaped_r, term, trunc = env.step(car_a)
+            obs_np, int_np, raw_r, shaped_r, term, trunc, _, _ = env.step(car_a)
             if ep >= 2:
                 env_time_acc += time.perf_counter() - t_e0
                 steady_steps += 1
@@ -619,16 +696,27 @@ def run(args: argparse.Namespace) -> None:
             t_steady_start = time.perf_counter()
 
         train_returns.append(ep_ret)
+        lm_f, pg_f, dl_f = jax.device_get((lat_mse_sum, pg_sum, delib_sum))
+        inv_s = 1.0 / max(ep_steps, 1)
+        avg10 = float(np.mean(train_returns[-10:]))
+        train_history.append(
+            {
+                "episode": int(ep),
+                "return": float(ep_ret),
+                "avg10": avg10,
+                "soma_mse": float(lm_f) * inv_s,
+                "plasticity_gain": float(pg_f) * inv_s,
+                "deliberation": float(dl_f) * inv_s,
+                "steps": int(ep_steps),
+            }
+        )
         if ep % int(args.log_every) == 0 or ep == 1:
-            lm_f, pg_f, dl_f = jax.device_get((lat_mse_sum, pg_sum, delib_sum))
-            inv_s = 1.0 / max(ep_steps, 1)
             elapsed = max(time.perf_counter() - t_start, 1e-6)
             if t_steady_start is not None and steady_steps > 0:
                 steady_el = max(time.perf_counter() - t_steady_start, 1e-6)
                 sps_str = f"{steady_steps / steady_el:5.1f} st/s (env={env_time_acc / steady_steps * 1000:4.1f}ms)"
             else:
                 sps_str = f"{global_step / elapsed:5.1f} st/s (compile)"
-            avg10 = float(np.mean(train_returns[-10:]))
             tag = " [NOISY-TV]" if in_noisy_tv else (" [SHIFT]" if (args.domain_shift_ep > 0 and ep >= args.domain_shift_ep) else "")
             print(
                 f"ep {ep:3d}/{args.episodes} | ret={ep_ret:+6.1f} | avg10={avg10:+6.1f} | "
@@ -639,13 +727,33 @@ def run(args: argparse.Namespace) -> None:
 
         if int(args.eval_every) > 0 and ep % int(args.eval_every) == 0:
             t_ev0 = time.perf_counter()
-            _evaluate(f"ep{ep:03d}", soma, soma_rt, cpol_state, domain_randomize=False)
+            _evaluate(ep, soma, soma_rt, cpol_state, domain_randomize=False)
             if args.eval_domain_randomize:
-                _evaluate(f"ep{ep:03d}", soma, soma_rt, cpol_state, domain_randomize=True)
+                _evaluate(ep, soma, soma_rt, cpol_state, domain_randomize=True)
+            save_metrics_and_summary_plot(
+                run_dir,
+                train_history,
+                eval_history,
+                title=f"CarRacing-v3 DINOv3({args.backbone}) + SOMA (ep {ep}/{args.episodes})",
+                noisy_tv_range=(int(args.noisy_tv_start), int(args.noisy_tv_end)),
+                domain_shift_ep=int(args.domain_shift_ep),
+                extra_meta={"backbone": ckpt_path.name, "soma_params": soma_params, "pol_params": pol_params},
+            )
             if t_steady_start is not None:
                 t_steady_start += time.perf_counter() - t_ev0
 
     env.close()
+    viewer.close()
+    mp, pp = save_metrics_and_summary_plot(
+        run_dir,
+        train_history,
+        eval_history,
+        title=f"CarRacing-v3 DINOv3({args.backbone}) + SOMA ({args.episodes} eps)",
+        noisy_tv_range=(int(args.noisy_tv_start), int(args.noisy_tv_end)),
+        domain_shift_ep=int(args.domain_shift_ep),
+        extra_meta={"backbone": ckpt_path.name, "soma_params": soma_params, "pol_params": pol_params},
+    )
+    print(f"Saved metrics: {mp}" + (f" | plot: {pp}" if pp else ""), flush=True)
     print(f"Finished {args.episodes} episodes ({global_step} steps) in {time.perf_counter() - t_start:.1f}s")
 
 
@@ -681,10 +789,30 @@ def parse_args() -> argparse.Namespace:
     p.add_argument("--eval-episodes", type=int, default=3)
     p.add_argument("--eval-domain-randomize", action="store_true", default=True)
     p.add_argument("--no-eval-domain-randomize", dest="eval_domain_randomize", action="store_false")
+    p.add_argument("--render-eval", dest="render_eval", action="store_true", default=True)
+    p.add_argument("--no-render-eval", dest="render_eval", action="store_false")
+    p.add_argument("--save-videos", dest="save_videos", action="store_true", default=True)
+    p.add_argument("--no-save-videos", dest="save_videos", action="store_false")
+    p.add_argument("--save-imagination", dest="save_imagination", action="store_true", default=True)
+    p.add_argument("--no-save-imagination", dest="save_imagination", action="store_false")
+    p.add_argument("--save-checkpoints", action="store_true", default=False)
+    p.add_argument("--out-dir", type=str, default=None, help="Output directory for run.log, videos, plots, metrics")
     p.add_argument("--log-every", type=int, default=5)
     p.add_argument("--seed", type=int, default=0)
     return p.parse_args()
 
 
 if __name__ == "__main__":
-    run(parse_args())
+    args = parse_args()
+    ts = datetime.now().strftime("%Y%m%d_%H%M%S")
+    bb_tag = Path(args.backbone).stem if Path(args.backbone).is_file() else args.backbone
+    run_dir = Path(args.out_dir) if args.out_dir else (Path.cwd() / "outputs" / f"carracing_dinov3_{bb_tag}_soma_{ts}")
+    run_dir.mkdir(parents=True, exist_ok=True)
+    log_path = run_dir / "run.log"
+    with log_path.open("w", encoding="utf-8", buffering=1) as log_f:
+        with redirect_stdout(Tee(sys.stdout, log_f)), redirect_stderr(Tee(sys.stderr, log_f)):
+            print(f"Run directory: {run_dir}")
+            print(f"Started: {datetime.now().isoformat(timespec='seconds')}")
+            print(f"Args: {vars(args)}\n")
+            run(args, run_dir)
+            print(f"Finished: {datetime.now().isoformat(timespec='seconds')}")

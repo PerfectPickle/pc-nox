@@ -319,6 +319,21 @@ class TestAdaptiveVisualCrystallisationAndActionChunking:
         assert bool(info2["replan"]) is True
         assert int(st2.plan_steps_remaining) == 2
 
+        # Verify full JIT compatibility of pbn_agent_act with plan_commit_steps > 1
+        act_jit = eqx.filter_jit(lambda s, k: pbn_agent_act(agent, s, deterministic=True, key=k))
+        st_j1, _, info_j1 = act_jit(
+            eqx.tree_at(lambda s: s.last_surprise_z, st2, jnp.asarray(0.1, dtype=jnp.float32)),
+            jr.PRNGKey(1020),
+        )
+        assert bool(info_j1["replan"]) is False
+        assert int(st_j1.plan_steps_remaining) == 1
+        st_j2, _, info_j2 = act_jit(
+            eqx.tree_at(lambda s: s.last_surprise_z, st_j1, jnp.asarray(4.0, dtype=jnp.float32)),
+            jr.PRNGKey(1021),
+        )
+        assert bool(info_j2["replan"]) is True
+        assert int(st_j2.plan_steps_remaining) == 2
+
         # Observe + full agent checkpoint round-trip
         st2, _ = pbn_agent_observe(agent, st2, jnp.ones((6,)), action_taken=a2, key=jr.PRNGKey(103))
         ckpt = save_pbn_agent_checkpoint(agent, st2, path=tmp_path / "mamba3_agent_ckpt")

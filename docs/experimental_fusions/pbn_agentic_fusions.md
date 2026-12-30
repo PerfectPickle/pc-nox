@@ -6,9 +6,20 @@ This document details the online continual-learning, memory, uncertainty, and Ac
 
 ## 1. Posterior-Slot Memory Cells (`pc_nox.models.pbn.memory`)
 
-PBN's architecture naturally places a recurrent memory cell on the posterior skip pathway of every level $l$. Four agentic/continual memory cells are registered in `MEMORY_REGISTRY`:
+PBN's architecture naturally places a recurrent memory cell on the posterior skip pathway of every level $l$. Three agentic/continual memory cells are registered in `MEMORY_REGISTRY` (alongside `"cgc"`, `"gru"`, and `"none"`):
 
-### 1.1 Multi-Timescale DPC-Modulated CGC (`"dpc_cgc"`, `DpcGatedCell`)
+### 1.1 Mamba-3 Oscillatory Trapezoidal SSM (`"mamba3"`, `Mamba3OscillatoryCell`)
+Distills the state-space principles of **Mamba-3** (Lahoti et al., ICLR 2026) and **Understanding Mamba-3 Through Oscillatory Dynamics** (Liang & Song, 2026) directly into PBN's strictly local online memory slot:
+1. **Underdamped Complex / 2×2 Rotational State Tracking:** Pairs the first $2P$ channels (`rotary_fraction=0.5` default) into 2-D rotary oscillators with shared per-pair radial retention $\rho_t \in (0, 0.995)$ and input-/action-dependent phase increment $\theta_t \in (-\pi, \pi)$, while keeping the remaining $M - 2P$ channels as monotonic real retention units:
+   $$\bar{A}_t = \rho_t R(\theta_t), \qquad R(\theta_t) = \begin{bmatrix}\cos\theta_t & -\sin\theta_t \\ \sin\theta_t & \cos\theta_t\end{bmatrix}$$
+   Unlocking cyclic/modular state tracking while bounding persistent forcing accumulation ($\|z_\infty\| = \|u\| / |1 - \rho e^{i\theta}|$).
+2. **Variance-Preserving Exponential-Trapezoidal Discretization (`trapezoidal=True`):**
+   With step size $\Delta_t = 1 - \rho_t$ and data-dependent blending gate $\lambda_t = \sigma(W_\lambda x_t + b_\lambda)$:
+   $$h_t = \mathcal{R}(\theta_t)\big(\rho_t h_{t-1} + \Delta_t (1 - \lambda_t) u_{t-1}\big) + \Delta_t \lambda_t u_t$$
+   acting as an implicit width-2 data-dependent temporal convolution with convex BIBO stability across all timescales.
+3. **Exact 2×2-Block Rotational e-prop:** Maintains phase-rotated local eligibility traces on `(w_in, b_in, w_theta_x, b_theta)` at strictly $T=1$ online cost with zero BPTT and exact zero cross-level gradient leakage.
+
+### 1.2 Multi-Timescale DPC-Modulated CGC (`"dpc_cgc"`, `DpcGatedCell`)
 Extends PBN's Continuous Gated Cell with three mechanisms adapted from `tPC-H`, `DPC`, and `tPC-E`:
 1. **Log-Spaced Multi-Timescale Gate Biases (`auto_cgc_gate_biases`):**
    Initialises per-unit update rates $\alpha_k$ geometrically across $[1/\max(H_{\max}, 2),\; 0.95]$ via $b_{g, k} = \operatorname{logit}(\alpha_k)$ so memory units span effective time constants $\tau_k = 1/\alpha_k \in [1, H_{\max}]$ from tick 0.
@@ -16,16 +27,13 @@ Extends PBN's Continuous Gated Cell with three mechanisms adapted from `tPC-H`, 
    Drives a `HyperNet` from `control_input` $u_t$ (or self-context when `action_dim == 0`) to modulate $h_{t-1}$ via `"gain"` (rank-agnostic FiLM), `"low_rank"`, or `"basis"` (`ModulatedLinear`). To guarantee strict Lyapunov/BIBO stability across arbitrary horizons:
    $$\text{keep}_t = \operatorname{clip}\!\big((1 - g_t) \odot m_t,\; 0,\; 0.995\big), \qquad h_t = \text{keep}_t \odot h_{t-1} + g_t \odot \big(W_{\text{in}} e_t + b_{\text{in}} + W_c u_t\big)$$
    plus a zero-initialised direct action efference residual $W_{\text{eff}} u_t$ added to the memory output so 1-step kinematic control receives $\mathcal{O}(1)$ gradient from tick 1 without perturbing initial dynamics.
-3. **Exact Local e-prop / tPC-E Eligibility Traces (`enable_eligibility_traces=True`):**
-   Tracks local recurrent eligibility traces on `(w_in, b_in)` at strictly $T=1$ online cost using the exact effective DPC retention factor $\bar{\kappa}_t = \overline{\operatorname{clip}((1 - g_t) \odot m_t, 0, 0.995)}$:
-   $$E_{W, t} = \bar{\kappa}_t E_{W, t-1} + \bar{g}_t \otimes \bar{e}_t$$
-   On 3-D spatial conv feature maps, `make_online_tick` preserves the exact live spatial gradient of `(w_in, b_in)` and adds only the strictly historical traced component $\delta_{h, t} \odot (\bar{\kappa}_t E_{W, t-2})$, which is mathematically identical to full e-prop on 1-D layers while preserving fine-grained spatial selectivity on 3-D conv maps—extracted in a single backward pass via a zero-valued additive `dh_probe` on `w_out` with zero cross-level gradient leakage.
+3. **Full 5-Parameter Gated Local e-prop / tPC-E Eligibility Traces (`enable_eligibility_traces=True`):**
+   Tracks local recurrent eligibility traces on BOTH input weights `(w_in, b_in)` AND gate weights `(w_gate_h, w_gate_x, b_gate)` using $\psi_t = g_t(1 - g_t)(u_t - h_{\text{trans}})$ and exact effective retention $\bar{\kappa}_t = \overline{\operatorname{clip}((1 - g_t) \odot m_t, 0, 0.995)}$:
+   $$E_{W_{\text{in}}, t} = \bar{\kappa}_t E_{W_{\text{in}}, t-1} + \bar{g}_t \otimes \bar{e}_t, \qquad E_{W_g, t} = \bar{\kappa}_t E_{W_g, t-1} + \bar{\psi}_t \otimes \bar{z}_t$$
+   extracted in a single backward pass via a zero-valued additive `dh_probe` with zero cross-level gradient leakage.
 
-### 1.2 Embedded Temporal `GraphModel` Slot (`"tpch_memory"`, `TpchGraphMemoryCell`)
-Embeds a compact internal temporal `GraphModel` (`tpch_control` with `log_spaced_alphas` $\to$ optional `tpch_hidden` $\to$ `tpch_obs`, with `input_size = action_dim`) directly inside a PBN level's memory slot. On each tick, the internal `GraphModel` performs stop-gradiented local PC settling (`settle_scan`), emits its local M-step VFE as an auxiliary level loss (`level_l/mem_aux`), and adds its predictive rollout residually to the PBN posterior pathway.
-
-### 1.3 In-Slot Titans + HOPE Continuum Neural Memory (`"titans_slot"`, `TitansHopeMemoryCell`)
-Embeds `pc_nox.memory.titans_hope.TitansHopeMemoryState` (multi-frequency CMS `(1, 4, 16)` with Titans surprise-momentum and adaptive forgetting) directly inside `PbnState.memories[l]`. Adapts fast neural weights 100% online at test time with zero outer backprop.
+### 1.3 Embedded Temporal `GraphModel` Slot (`"tpch_memory"`, `TpchGraphMemoryCell`)
+Embeds a compact internal temporal `GraphModel` (`tpch_control` with `log_spaced_alphas` $\to$ optional `tpch_hidden` $\to$ `tpch_obs`, with `input_size = action_dim`) directly inside a PBN level's memory slot. On each tick, the internal `GraphModel` performs stop-gradiented local PC settling (`settle_scan`), emits its local M-step VFE as an auxiliary level loss (`level_l/mem_aux`), trains `(w_in, b_in)` via a 1-step straight-through implicit/phantom gradient step at the settled fixed point (zero BPTT, zero cross-level leakage), and adds its predictive rollout residually to the PBN posterior pathway.
 
 ---
 
@@ -35,8 +43,9 @@ Embeds `pc_nox.memory.titans_hope.TitansHopeMemoryState` (multi-frequency CMS `(
   Each level $l$ owns a smoothly bounded `PrecisionHead` (or 3-D `SpatialPrecisionHead` for `"spatial"` $\to (1, H, W)$ and `"spatial_channel"` $\to (C, H, W)$) predicting $\log \hat{\pi}_l^{(t)} \in [\log \pi_{\min}, \log \pi_{\max}]$, replacing plain MSE with the exact heteroscedastic Gaussian VFE:
   $$\mathcal{L}_l^{\text{prior}} = \frac{1}{2}\,\mathbb{E}\!\left[\gamma_l \odot \left(\hat{\pi}_l^{(t-1)} \odot \big(z_l^{(t)} - \hat{z}_l^{(t-1)}\big)^2 - \log \hat{\pi}_l^{(t-1)}\right)\right]$$
   Precision and attentional gains also actively steer **forward inference** when paired with precision-aware `prior_merge` layers:
-  - `"kalman_precision"` (`KalmanPrecisionMerge`): $K_l = \sigma(\alpha_l \log(\gamma_l \hat{\pi}_l) + b_l)$, $m_l = p_l + K_l \odot (b_l - p_l)$ (fills in top-down priors on noisy/occluded regions while passing precise sensory surprise straight through).
-  - `"precision_error_gate"` (`PrecisionErrorGateMerge`): $m_l = b_l + \beta_l \tanh(\gamma_l \hat{\pi}_l^{1/2} \odot (b_l - p_l))$ (precision-weighted sensory surprise boosting without erasing baseline features).
+  - `"kalman_precision"` (`KalmanPrecisionMerge`): $K_l = \frac{\gamma_l \hat{\pi}_l}{\gamma_l \hat{\pi}_l + \pi_{\text{prior}}}$, $m_l = p_l + K_l \odot (b_l - p_l)$ (trusts bottom-up sensory evidence where predicted sensory precision $\hat{\pi}_l$ or attention $\gamma_l$ is high, and denoises noisy/occluded regions with the top-down prior $p_l$ where $\hat{\pi}_l$ is low).
+  - `"precision_error_gate"` (`PrecisionErrorGateMerge`): $m_l = b_l + \alpha_l \tanh(\log(\gamma_l \hat{\pi}_l)) \odot (b_l - p_l)$ (precision-weighted sensory surprise boosting without erasing baseline features).
+  - **Spatial Coordinate Preservation (`coord_conv=True`, `pool_mode="spatial_softmax" | "gap_and_softmax"`):** `ConvResEncoder` optionally appends normalized `(y, x) in [-1, 1]` CoordConv channels and extracts per-channel Spatial Soft-Argmax coordinates $(\bar{y}_c, \bar{x}_c)$ alongside/instead of GAP so compact 1-D visual bottlenecks retain exact object locations.
   - **Internal Attentional Gain Generator (`compute_pbn_attention_gains`):** Synthesises detached, mean-1.0 bounded gains $\gamma_l \in [\gamma_{\min}, \gamma_{\max}]$ online by fusing precision-weighted surprise salience $\hat{\pi}_l^{1/2}|e_l^{(t)}|$ with optional top-down goal-gradient salience $|\nabla_x U_{\text{goal}}(x_t)|$.
 - **Spatially-Aware Stop-Gradiented Sensory Error Highways (`highway_alpha > 0`, `highway_grid_size`):**
   PBN analogue of Highway Error Propagation (HEP): pools 3-D sensory prediction errors $e_0^{(t)} = \operatorname{sg}(x_t - \hat{x}_t)$ to a spatial grid $(C, g, g)$ (default $g = 4$ in `make_agentic_pbn_config` on visual inputs, preserving left/right/top/bottom spatial surprise instead of collapsing to 3 global RGB scalars) and projects through fixed variance-preserving random maps $V_l$ into upper-level posteriors $q_l^{(t)} \leftarrow q_l^{(t)} + \alpha_{\text{hw}} \tanh(V_l \bar{e}_0^{(t)})$ with **exact zero cross-level gradient leakage**.
@@ -60,9 +69,9 @@ Key stability & analytical calibration invariants:
 - **Native Top-Down Sensory Decoding & Compact Semantic Scope (`decode_mode="auto"`, `memory_scope="top_dense"`):**
   For high-dimensional visual streams ($\text{obs\_dim} > 256$), `decode_mode="auto"` automatically routes Tier-2, Tier-2.5, and Tier-3 latent recalls through `PredictiveBrainNetwork.decode_from_latents` (running PBN's own top-down decoders downward from the recalled upper-level latents into full-resolution RGB space without needing a flat RLS projection or raw pixel caches). Setting `memory_scope="top_dense"` restricts memory keys/values to compact dense semantic levels (e.g. levels `(3, 4)` on 42×42 CarRacing) so Tier-2/2.5/3 operate at low dimension and high recall fidelity.
 - **Tier-1 Lifelong Protection & Closed-Loop Generative Replay (`pc_nox.models.pbn.continual`):**
-  - *Slow-EMA Continual Anchor (`enable_continual_anchor=True`):* Maintains a slow semantic twin $\theta_{\text{slow}}$ and per-parameter online squared-displacement importance $\Omega_i$, applying an unconditionally stable proximal anchor pull $\theta \leftarrow \theta - \frac{\lambda \tilde{\Omega}}{1 + \lambda \tilde{\Omega}}(\theta - \theta_{\text{slow}})$ plus depth-graded lower-level crystallisation.
+  - *Slow-EMA Continual Anchor (`enable_continual_anchor=True`):* Maintains a slow semantic twin $\theta_{\text{slow}}$ and per-parameter online squared-displacement importance $\Omega_i$, applying an unconditionally stable proximal anchor pull $\theta \leftarrow \theta - \frac{\lambda \tilde{\Omega}}{1 + \lambda \tilde{\Omega}}(\theta - \theta_{\text{slow}})$ plus depth-graded lower-level crystallisation with automatic `visual_warmup_steps` (default 120 on 3-D inputs) and smooth `crystallise_ramp_steps` ramp.
   - *Closed-Loop Generative Latent CLS Replay (`enable_tier1_replay=True`, `mode="generative_latent"`):* Stores only compact top-level latent pairs `(z_top_prev, z_top_curr, u, intero)` in a priority/reservoir buffer and periodically synthesises pseudo-sensory transitions via the slow anchor's `decode_from_latents`, running strictly local-gradient Tier-1 PBN consolidation updates without storing raw high-resolution pixels.
-  - *Automatic Periodic Drift Refresh (`auto_refresh_every > 0`):* Automatically re-encodes Tier-3 anchors as Tier-1 representations evolve.
+  - *Automatic Periodic Drift Refresh (`auto_refresh_every > 0`):* Re-encodes valid Tier-3 observation anchors via a memory-efficient `lax.scan` (honouring stored transition actions and preserving mid-episode recurrent context `h`).
 - **SIGReg-Matched Whitening Ridge (`whiten_ridge=0.5`) & Threshold:** Because Online SIGReg already produces unit-variance isotropic keys, `whiten_ridge=0.5` provides Bayesian shrinkage toward $\Sigma_0 = I$ during early 1-shot passes ($N < D_k$), paired with:
   $$\tau_{\text{PBN}}(D_k) = \operatorname{clip}\!\left(0.30 + \frac{1.0}{\sqrt{D_k}},\; 0.40,\; 0.62\right)$$
 - **RL Transition Action Timing (`control_timing="transition"`) & Train/Eval Parity:**
@@ -76,7 +85,7 @@ Key stability & analytical calibration invariants:
 To avoid multi-step pixel-space blur and disentangle reducible epistemic curiosity from irreducible stochasticity ("Noisy TV" traps), `latent_aif.py` and `agent.py` add a full latent-space Active Inference stack:
 
 - **Online Bootstrapped Latent Dynamics Ensemble (`PbnLatentDynamicsEnsemble`):**
-  Vectorised $E$-member residual RMSNorm+SiLU MLP ensemble trained 100% online ($B=1, T=1$) via Bernoulli-bootstrapped heteroscedastic Gaussian NLL predicting `(z_next, log_var_alea, intero_next)`:
+  Vectorised $E$-member residual RMSNorm+SiLU MLP ensemble with a smooth `max_latent_rms` soft-cap (preventing long open-loop rollout drift) and an internal **Vitter reservoir transition replay buffer** (`replay_capacity=256`, `replay_batch_size=4`, preventing catastrophic forgetting during corner/region dwelling), trained 100% online ($B=1, T=1$) via Bernoulli-bootstrapped heteroscedastic Gaussian NLL predicting `(z_next, log_var_alea, intero_next)`:
   $$\mathcal{L}_e = \frac{1}{2}\operatorname{mean}\!\left[\frac{(z_{t+1} - \hat{z}_{e, t+1})^2}{\hat{\sigma}^2_{\text{alea}, e}} + \log \hat{\sigma}^2_{\text{alea}, e}\right] + w_{\text{int}}\|\hat{\iota}_e - \iota_{t+1}\|_2^2$$
 - **Full-Spectrum Latent EFE with Direct Multi-Horizon Shortcut (`compute_pbn_latent_efe`):**
   Rolls $E$ latent particles forward (zero pixel decoding, optionally fused with trusted Tier-2/2.5/3 latent recalls) and decomposes:
@@ -85,7 +94,7 @@ To avoid multi-step pixel-space blur and disentangle reducible epistemic curiosi
 - **Amortised System-2 $\to$ System-1 Habit Distillation (`distill_efe_to_discrete_habit`, `distill_efe_to_continuous_habit`):**
   Continuously distills System-2 EFE posteriors into fast System-1 habitual policies over compact resolution-invariant `extract_pbn_latent_belief` features via EMA-anchored KL / pre-squash precision-weighted distillation.
 - **Unified Plug-'n-Play Agent (`pc_nox.models.pbn.agent`):**
-  `build_pbn_agent` + `pbn_agent_observe` + `pbn_agent_act` + `save_pbn_agent_checkpoint` / `load_pbn_agent_checkpoint` compose all five pillars behind one functional Equinox/JAX state PyTree (`PbnAgentState`).
+  `build_pbn_agent` + `pbn_agent_observe` (with clean `train=False` memory freeze and `update_memory` override) + `pbn_agent_act` (supporting optional surprise-gated intermittent action-chunk execution via `plan_commit_steps > 1` and `replan_surprise_z`) + `save_pbn_agent_checkpoint` / `load_pbn_agent_checkpoint` compose all five pillars behind one functional Equinox/JAX state PyTree (`PbnAgentState`).
 
 ---
 

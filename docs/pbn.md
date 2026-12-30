@@ -239,9 +239,9 @@ python examples/pbn/carracing_pbn_active_inference.py --domain-randomize --enabl
 ## Modularity & Extensibility
 
 Every component is backed by a decorator registry:
-- `@register_merge("name")` (`MERGE_REGISTRY`): `"pass_through"`, `"identity"`, `"subtract"`, `"add"`, `"weighted_add"`, `"gated"`, `"precision_weighted"`, `"kalman_precision"`, `"precision_error_gate"`, `"concat_proj"`.
-- `@register_memory("name", state_shape=...)` (`MEMORY_REGISTRY`): `"cgc"`, `"dpc_cgc"`, `"gru"`, `"tpch_memory"` (embedded temporal `GraphModel`), `"titans_slot"` (in-slot Titans/HOPE CMS), `"none"`, `"identity"`.
-- `@register_encoder("name")` / `@register_decoder("name")`: `"linear"`, `"mlp"`, `"fc"`, `"conv_res"`, `"conv_simple"`, `"conv_transpose"`, `"conv_upsample"`.
+- `@register_merge("name")` (`MERGE_REGISTRY`): `"pass_through"`, `"identity"`, `"subtract"`, `"add"`, `"weighted_add"`, `"gated"`, `"kalman_precision"`, `"precision_error_gate"`, `"concat_proj"`.
+- `@register_memory("name", state_shape=...)` (`MEMORY_REGISTRY`): `"mamba3"` (Mamba-3 oscillatory trapezoidal SSM with rotational e-prop), `"dpc_cgc"` (multi-timescale DPC-modulated CGC with 5-param gated e-prop), `"cgc"`, `"gru"`, `"tpch_memory"` (embedded temporal `GraphModel`), `"none"`, `"identity"`.
+- `@register_encoder("name")` / `@register_decoder("name")`: `"linear"`, `"mlp"`, `"fc"`, `"conv_res"` (with optional `coord_conv=True` and `pool_mode="gap" | "spatial_softmax" | "gap_and_softmax"`), `"conv_transpose"`, `"conv_upsample"`.
 - `@register_loss("name")` (`LOSS_REGISTRY`): `"mse"`, `"heteroscedastic_mse"`, `"cpc"`, `"mae"`, `"huber"`, `"cosine"`, `"none"`.
 - `@register_encoder_reg("name")` (`ENC_REG_REGISTRY`): `"online_sigreg_ema"`, `"online_sigreg_reservoir"`, `"online_sigreg_hybrid"`, `"sigreg"`, `"l1"`, `"l2"`, `"covariance"`, `"variance"`, `"none"`.
 - `@register_norm("name")` (`NORM_REGISTRY`): `"rms"`, `"layer"`, `"group"`, `"batch"`, `"none"`.

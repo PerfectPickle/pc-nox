@@ -391,13 +391,13 @@ class TestPrecisionHighwaysInteroAndLocality:
         )
         m_no = PredictiveBrainNetwork(cfg_no_tr, key=jr.PRNGKey(51))
 
-        # Check 3-tuple trace_info on DpcGatedCell
+        # Check 6-tuple full gated e-prop trace_info on DpcGatedCell
         st0 = m_tr.init_state()
         x0 = jr.normal(jr.PRNGKey(52), (3, 8, 8))
         x1 = jr.normal(jr.PRNGKey(53), (3, 8, 8))
         u0 = jnp.array([1.0, -0.5])
         _, _, trace_infos = m_tr._step_internal(x0, st0, control_input=u0, inference=True)
-        assert len(trace_infos[0]) == 3
+        assert len(trace_infos[0]) == 6
 
         # On tick 1 (prior trace is 0), traced and untraced 3-D conv updates must match EXACTLY!
         opt = optax.sgd(1e-2)
@@ -419,7 +419,9 @@ class TestPrecisionHighwaysInteroAndLocality:
         m_tr, os_tr, ts_tr, _, _ = tick_tr(m_tr, os_tr, x2, ts_tr, control_input=u0, key=jr.PRNGKey(57))
         m_no, os_no, ts_no, _, _ = tick_no(m_no, os_no, x2, ts_no, control_input=u0, key=jr.PRNGKey(57))
         diff_w = float(jnp.max(jnp.abs(m_tr.levels[0].memory.w_in - m_no.levels[0].memory.w_in)))
+        diff_g = float(jnp.max(jnp.abs(m_tr.levels[0].memory.b_gate - m_no.levels[0].memory.b_gate)))
         assert diff_w > 1e-6
+        assert diff_g > 1e-7
 
     def test_spatial_highway_grid_distinguishes_left_vs_right_error_with_zero_grad_leak(self):
         """highway_grid_size=4 must distinguish spatially opposite sensory errors with identical

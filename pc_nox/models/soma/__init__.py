@@ -23,6 +23,15 @@ from .continual import (
     reset_snippet_staging,
     sample_replay_snippets,
 )
+from .dinov3 import (
+    DinoV3Backbone,
+    DinoV3Config,
+    DinoV3Features,
+    DinoV3SpatialProjector,
+    compute_dinov3_rope_2d,
+    load_dinov3_backbone,
+    resolve_dinov3_checkpoint,
+)
 from .ghgf import (
     GhgfConfig,
     GhgfState,
@@ -84,6 +93,14 @@ __all__ = [
     "make_pyhgf_volatility_noise_step",
     "pool_residuals_for_ghgf",
     "step_ghgf",
+    # Frozen Pure-JAX DINOv3 Vision Backbone
+    "DinoV3Config",
+    "DinoV3Features",
+    "DinoV3Backbone",
+    "DinoV3SpatialProjector",
+    "compute_dinov3_rope_2d",
+    "resolve_dinov3_checkpoint",
+    "load_dinov3_backbone",
     # Direct-Rotation Complex-Oscillatory Delta-SSM
     "OscillatoryDeltaSsmConfig",
     "OscillatoryDeltaSSM",

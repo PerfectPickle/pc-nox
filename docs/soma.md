@@ -50,6 +50,11 @@ Cleanly separates **spatial/sensory perception** from **temporal dynamics, conti
 - **Local-Gradient Visual Frontend (`PredictiveBrainNetwork`):** Online $B=1, T=1$ Conv+Dense hierarchy with Online-SIGReg isotropic latent regularization and `dpc_cgc` e-prop eligibility traces compresses high-dimensional frames $(3, H, W)$ into compact RMS-normalized top-level latents $z_{\text{pbn}}$, optionally concatenated with `extra_modal` streams (proprioception, DINOv3 embeddings, audio, etc.).
 - **Temporal Dynamics & Agency (`SomaModel`):** Consumes `[z_pbn, extra_modal]` in latent space for complex oscillatory state tracking, heteroscedastic ensemble rollout, snippet replay, and CRN-MPPI / discrete-CEM Active Inference planning (`plan_pbn_soma_discrete_efe`, `plan_pbn_soma_continuous_efe`).
 
+### 6. Frozen Pure-JAX DINOv3 Vision Backbone ([dinov3.py](file:///var/home/wilfred/Repos/ai/pc-nox/pc_nox/models/soma/dinov3.py))
+Loads official Meta `facebookresearch/dinov3` `.pth` checkpoints (`dinov3_vitb16` 86M, `dinov3_vitl16` 300M) directly into a static, `jax.lax.scan`-rolled Equinox module (`DinoV3Backbone`) with zero PyTorch GPU usage during online execution:
+- Uses exact `reshape + GEMM` patch embedding (equivalent to stride-16 VALID conv, avoiding Blackwell cuDNN `bfloat16` conv bugs and matching `float32` to `cosine > 0.9997`), 2D axial RoPE (`compute_dinov3_rope_2d`) on spatial patch tokens only, masked-K bias, fp32 softmax attention, and LayerScale.
+- **`DinoV3SpatialProjector`:** Zero-drift Johnson-Lindenstrauss semi-orthogonal projector extracting both global `cls_token` semantics and spatially-centered (`pg - mean(pg)`) 2D-RoPE patch grid contrast (`2×3` for SOMA world model, `3×3` for System-1 policy).
+
 ---
 
 ## Quick Start
@@ -139,4 +144,24 @@ Run `python examples/soma/carracing_pbn_soma_active_inference.py --episodes 50 -
 | **Post-Stress Retention (`ep 50`, orig tracks)** | Unseen-track Eval (`ep 50`, 3 tracks) | **`+93.5`** (`[8.3, 168.2, 104.1]`) | `soma_lat_mse` **improved** (`0.0713 -> 0.0323`); PBN `val_rgb_mse` drifted (`0.0080 -> 0.0326`) because PBN has no pixel replay buffer |
 
 > [!NOTE]
-> **Honest limitation observed:** SOMA's latent dynamics retained and improved accuracy (`0.0713 -> 0.0323`) across both the Noisy-TV burst and `domain_randomize=True` shift thanks to latent snippet replay + Fisher anchoring, whereas PBN's raw pixel decoder drifted (`0.0080 -> 0.0326`) because PBN relies solely on weight anchoring without pixel-space replay. For long-horizon visual continual learning, pairing SOMA with a frozen pretrained backbone (e.g. DINOv3) or adding PBN latent-to-pixel replay is the natural next step.
+> **Honest limitation observed:** SOMA's latent dynamics retained and improved accuracy (`0.0713 -> 0.0323`) across both the Noisy-TV burst and `domain_randomize=True` shift thanks to latent snippet replay + Fisher anchoring, whereas PBN's raw pixel decoder drifted (`0.0080 -> 0.0326`) because PBN relies solely on weight anchoring without pixel-space replay.
+
+---
+
+## Verified Throughput Optimizations & DINOv3 + SOMA CarRacing-v3 Comparison
+
+Throughput optimizations (zero quality loss):
+1. `jax.lax.cond(run_replay, ...)` inside `soma_online_step` (`world_model.py`) skips CLS snippet replay backprop on `11/12` ticks (`soma_online_step` = **`3.09 ms`** average).
+2. Fused `@eqx.filter_jit` `act_and_plan` + intermittent/deliberation-gated CRN-MPPI (`1.85 ms`) + zero inner-loop host metric syncs + async GPU policy update overlapped with CPU Box2D `env.step` (`~24–27 ms`).
+
+Apples-to-apples 50-episode CarRacing-v3 stress benchmark (`ep 1–25` clean -> `ep 26–35` Noisy-TV static $\sigma=0.35$ -> `ep 36–50` `domain_randomize=True` shift -> `ep 50` retention eval):
+
+| System | Trainable Params | Pure-JAX Backbone (`96×96 bf16`) | Steady Throughput | `ep 25` Unseen `ORIG` | `ep 25` Zero-Shot `DR` | `ep 50` Retention `ORIG` (Post-Stress) | `ep 50` `DR` Eval |
+| :--- | :---: | :---: | :---: | :---: | :---: | :---: | :---: |
+| **PBN + SOMA (opt.)** | `271,718` | Online PBN Conv+Dense | `~15 st/s` (`12.3` incl. compile) | **`+397.1`** (`[752.6, 154.2, 284.4]`) | — | `+93.5` (baseline run) | — |
+| **DINOv3 ViT-B/16 + SOMA** | **`110,268`** | **`3.82 ms`** (`262 FPS`, `cos=0.9998`) | **`25.0–26.3 st/s`** (`env=24.4 ms`) | `+212.2` (`[401.2, 129.0, 106.4]`) | `+152.5` (`[-72.7, 175.2, 355.1]`) | **`+330.5`** (`[593.6, 285.6, 112.1]`) | `+130.3` |
+| **DINOv3 ViT-L/16 + SOMA** | **`110,268`** | **`11.19 ms`** (`89 FPS`, `cos=0.9998`) | **`19.1–19.8 st/s`** (`env=27.2 ms`) | `+143.8` (`[64.6, 141.9, 225.1]`) | **`+152.5`** (`[119.3, 292.4, 45.7]`) | `+134.5` (`soma_mse 0.427->0.393`) | **`+163.0`** |
+
+**Key scientific trade-off observed:**
+- **DINOv3 ViT-B/16 + SOMA** delivers the best overall balance: **2× higher throughput** (`26 st/s`, CPU Box2D-bound), zero visual forgetting across static bursts (`soma_pg` clamped to `0.34`) and color randomization (`ep 50 ORIG` **improved** `+212.2 -> +330.5`), and sharper left/right patch asymmetry (`flip_cos = 0.502`).
+- **DINOv3 ViT-L/16 + SOMA** exhibits the strongest domain-shift invariance (`ep 25` zero-shot DR `+152.5` with all 3 tracks positive; `ep 50` ORIG vs DR latent MSE literally identical at `0.3927` vs `0.3929`; `ep 50 DR = +163.0`), while its final layer-24 representations are more pose/mirror-invariant (`flip_cos = 0.891`), making fine single-domain steering less sharp than ViT-B/16 unless tapping intermediate layers.

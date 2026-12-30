@@ -651,67 +651,80 @@ def soma_online_step(
     )
 
     if cfg.replay_every > 0:
-        batch = sample_replay_snippets(buf_next, cfg.replay_batch_size, key=k_rep)
+        def _do_replay(carry):
+            m_in, o_in, a_in = carry
+            batch = sample_replay_snippets(buf_next, cfg.replay_batch_size, key=k_rep)
 
-        def _replay_loss_fn(m: SomaModel) -> Array:
-            def _one_snippet(o_seq, a_seq, t_seq, is_v):
-                st0 = m.ssm.init_state()
+            def _replay_loss_fn(m: SomaModel) -> Array:
+                def _one_snippet(o_seq, a_seq, t_seq, is_v):
+                    st0 = m.ssm.init_state()
 
-                def _scan_sn(st, xs):
-                    o_k, a_k, t_k = xs
-                    z_k = m.encode(o_k)
-                    u_k = a_k if d_act > 0 else None
-                    st_n, _, ze_k, vz_k, _, _ = m.step_dynamics(st, z_k, u_k)
-                    nll = 0.5 * jnp.mean(((ze_k - t_k[None, :]) ** 2) / vz_k + jnp.log(vz_k))
-                    return st_n, nll
+                    def _scan_sn(st, xs):
+                        o_k, a_k, t_k = xs
+                        z_k = m.encode(o_k)
+                        u_k = a_k if d_act > 0 else None
+                        st_n, _, ze_k, vz_k, _, _ = m.step_dynamics(st, z_k, u_k)
+                        nll = 0.5 * jnp.mean(((ze_k - t_k[None, :]) ** 2) / vz_k + jnp.log(vz_k))
+                        return st_n, nll
 
-                _, nlls = jax.lax.scan(_scan_sn, st0, (o_seq, a_seq, t_seq))
-                return jnp.where(is_v, jnp.mean(nlls), jnp.asarray(0.0, dtype=jnp.float32))
+                    _, nlls = jax.lax.scan(_scan_sn, st0, (o_seq, a_seq, t_seq))
+                    return jnp.where(is_v, jnp.mean(nlls), jnp.asarray(0.0, dtype=jnp.float32))
 
-            sn_losses = jax.vmap(_one_snippet)(
-                batch.obs_seqs, batch.action_seqs, batch.target_seqs, batch.valid_mask
+                sn_losses = jax.vmap(_one_snippet)(
+                    batch.obs_seqs, batch.action_seqs, batch.target_seqs, batch.valid_mask
+                )
+                cls_loss = jnp.sum(sn_losses) / jnp.maximum(jnp.sum(batch.valid_mask.astype(jnp.float32)), 1.0)
+
+                # Functional coordinate anchoring on replayed snippets (pins both encoder & SSM basis!)
+                if float(cfg.functional_anchor_weight) > 0.0:
+                    def _repr_fn(mod: SomaModel, inputs_b) -> Array:
+                        o_b, a_b = inputs_b
+
+                        def _one_repr(o_seq, a_seq):
+                            st0 = mod.ssm.init_state()
+
+                            def _sc(st, xs):
+                                ok, ak = xs
+                                zk = mod.encode(ok)
+                                uk = ak if d_act > 0 else None
+                                inp_k, pc_k = mod._pack_ssm_input(zk, uk)
+                                out_k = mod.ssm.step(st, inp_k, phase_ctrl=pc_k)
+                                return out_k.state, jnp.concatenate([zk, out_k.y], axis=0)
+
+                            _, reps = jax.lax.scan(_sc, st0, (o_seq, a_seq))
+                            return reps
+
+                        return jax.vmap(_one_repr)(o_b, a_b)
+
+                    func_l = functional_anchor_loss(m, a_in, _repr_fn, (batch.obs_seqs, batch.action_seqs))
+                    return cls_loss + float(cfg.functional_anchor_weight) * func_l
+                return cls_loss
+
+            r_loss, g_rep = eqx.filter_value_and_grad(_replay_loss_fn)(m_in)
+            m_rep, o_rep, a_rep = apply_anchored_update(
+                m_in,
+                g_rep,
+                o_in,
+                optim,
+                a_in,
+                anc_cfg,
+                plasticity_gain=float(cfg.replay_lr_scale),
+                anchor_relax=0.0,
+                consolidate_slow=False,
+                should_update=True,
             )
-            cls_loss = jnp.sum(sn_losses) / jnp.maximum(jnp.sum(batch.valid_mask.astype(jnp.float32)), 1.0)
+            return m_rep, o_rep, a_rep, r_loss
 
-            # Functional coordinate anchoring on replayed snippets (pins both encoder & SSM basis!)
-            if float(cfg.functional_anchor_weight) > 0.0:
-                def _repr_fn(mod: SomaModel, inputs_b) -> Array:
-                    o_b, a_b = inputs_b
+        def _skip_replay(carry):
+            m_in, o_in, a_in = carry
+            return m_in, o_in, a_in, jnp.asarray(0.0, dtype=jnp.float32)
 
-                    def _one_repr(o_seq, a_seq):
-                        st0 = mod.ssm.init_state()
-
-                        def _sc(st, xs):
-                            ok, ak = xs
-                            zk = mod.encode(ok)
-                            uk = ak if d_act > 0 else None
-                            inp_k, pc_k = mod._pack_ssm_input(zk, uk)
-                            out_k = mod.ssm.step(st, inp_k, phase_ctrl=pc_k)
-                            return out_k.state, jnp.concatenate([zk, out_k.y], axis=0)
-
-                        _, reps = jax.lax.scan(_sc, st0, (o_seq, a_seq))
-                        return reps
-
-                    return jax.vmap(_one_repr)(o_b, a_b)
-
-                func_l = functional_anchor_loss(m, anc_upd, _repr_fn, (batch.obs_seqs, batch.action_seqs))
-                return cls_loss + float(cfg.functional_anchor_weight) * func_l
-            return cls_loss
-
-        rep_loss, g_rep = eqx.filter_value_and_grad(_replay_loss_fn)(model_upd)
-        model_rep, opt_rep, anc_rep = apply_anchored_update(
-            model_upd,
-            g_rep,
-            opt_upd,
-            optim,
-            anc_upd,
-            anc_cfg,
-            plasticity_gain=float(cfg.replay_lr_scale),
-            anchor_relax=0.0,
-            consolidate_slow=False,
-            should_update=run_replay,
+        model_final, opt_final, anc_final, rep_loss = jax.lax.cond(
+            run_replay,
+            _do_replay,
+            _skip_replay,
+            (model_upd, opt_upd, anc_upd),
         )
-        model_final, opt_final, anc_final = model_rep, opt_rep, anc_rep
     else:
         rep_loss = jnp.asarray(0.0, dtype=jnp.float32)
         model_final, opt_final, anc_final = model_upd, opt_upd, anc_upd

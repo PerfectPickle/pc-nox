@@ -1159,7 +1159,7 @@ def plan_pbn_discrete_efe(
     mc_dropout: bool = True,
     action_repeat: int = 1,
     extra_control: Optional[Array] = None,
-    beta: float = 4.0,
+    beta: Any = 4.0,
     max_exact_policies: int = 64,
     n_cem_samples: int = 32,
     n_cem_elites: int = 8,

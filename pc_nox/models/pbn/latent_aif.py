@@ -557,7 +557,7 @@ def update_pbn_latent_ensemble(
 # --------------------------------------------------------------------------- #
 
 class PbnLatentRollout(NamedTuple):
-    """Multi-member latent-space open-loop imagination rollout (zero pixel blur)."""
+    """Multi-member latent-space open-loop imagination rollout (with optional decoded obs)."""
 
     latent_particles: Array           # (E, H, z_dim)
     latent_mean: Array                # (H, z_dim)
@@ -566,6 +566,7 @@ class PbnLatentRollout(NamedTuple):
     intero_particles: Optional[Array] = None  # (E, H, intero_dim)
     intero_mean: Optional[Array] = None       # (H, intero_dim)
     intero_epistemic_var: Optional[Array] = None  # (H, intero_dim)
+    obs_mean: Optional[Array] = None          # (H, *obs_shape) decoded obs in hybrid space
 
 
 def rollout_pbn_latent_imagination(
@@ -577,6 +578,7 @@ def rollout_pbn_latent_imagination(
     hier_state: Optional[PbnMemoryHierarchyState] = None,
     hier_config: Optional[PbnMemoryHierarchyConfig] = None,
     model_for_key=None,
+    obs_decoder_fn: Optional[Callable[[Array], Array]] = None,
 ) -> PbnLatentRollout:
     """Fast $E$-particle open-loop imagination rollout strictly inside PBN's latent space.
 
@@ -670,6 +672,7 @@ def rollout_pbn_latent_imagination(
     z_al_mean = jnp.mean(alea_p, axis=0)
 
     has_int = ens.intero_dim > 0
+    obs_dec = jax.vmap(obs_decoder_fn)(z_mean) if obs_decoder_fn is not None else None
     return PbnLatentRollout(
         latent_particles=z_p,
         latent_mean=z_mean,
@@ -678,6 +681,7 @@ def rollout_pbn_latent_imagination(
         intero_particles=int_p if has_int else None,
         intero_mean=jnp.mean(int_p, axis=0) if has_int else None,
         intero_epistemic_var=jnp.var(int_p, axis=0) if has_int else None,
+        obs_mean=obs_dec,
     )
 
 
@@ -711,6 +715,8 @@ def compute_pbn_latent_efe(
     *,
     latent_preference: Optional[Array] = None,
     latent_pref_precision: float = 1.0,
+    obs_preference: Optional[Array] = None,
+    obs_pref_precision: float = 1.0,
     intero_preference: Optional[Array] = None,
     intero_pref_precision: float = 1.0,
     bayesian_reward_head: Optional[Tuple[BayesianLinearHeadState, BayesianHeadConfig]] = None,
@@ -745,6 +751,11 @@ def compute_pbn_latent_efe(
         lpref = jnp.asarray(latent_preference, dtype=dtype)
         lsq = (rollout.latent_mean - lpref[None, :]) ** 2 + rollout.latent_epistemic_var
         risk_steps = risk_steps + 0.5 * float(latent_pref_precision) * jnp.mean(lsq, axis=-1)
+    if obs_preference is not None and rollout.obs_mean is not None:
+        opref = jnp.asarray(obs_preference, dtype=dtype)
+        osq = (rollout.obs_mean - opref[None, ...]) ** 2
+        reduce_axes = tuple(range(1, osq.ndim))
+        risk_steps = risk_steps + 0.5 * float(obs_pref_precision) * jnp.mean(osq, axis=reduce_axes)
     if intero_preference is not None and rollout.intero_mean is not None:
         ipref = jnp.asarray(intero_preference, dtype=dtype)
         isq = (rollout.intero_mean - ipref[None, :]) ** 2 + rollout.intero_epistemic_var
@@ -837,6 +848,8 @@ def plan_pbn_latent_discrete_efe(
     habit_logits: Optional[Array] = None,
     latent_preference: Optional[Array] = None,
     latent_pref_precision: float = 1.0,
+    obs_preference: Optional[Array] = None,
+    obs_pref_precision: float = 1.0,
     intero_preference: Optional[Array] = None,
     intero_pref_precision: float = 1.0,
     bayesian_reward_head: Optional[Tuple[BayesianLinearHeadState, BayesianHeadConfig]] = None,
@@ -848,6 +861,7 @@ def plan_pbn_latent_discrete_efe(
     hier_state: Optional[PbnMemoryHierarchyState] = None,
     hier_config: Optional[PbnMemoryHierarchyConfig] = None,
     model_for_key=None,
+    obs_decoder_fn: Optional[Callable[[Array], Array]] = None,
     key: PRNGKeyArray = jr.PRNGKey(0),
 ) -> PbnLatentDiscretePlanResult:
     """Fast latent-space discrete Active Inference EFE planner (exact or warm-CEM)."""
@@ -869,12 +883,15 @@ def plan_pbn_latent_discrete_efe(
                 hier_state=hier_state,
                 hier_config=hier_config,
                 model_for_key=model_for_key,
+                obs_decoder_fn=obs_decoder_fn,
             )
             u_sum = jnp.mean(c_seq, axis=0) if multihorizon_state is not None else None
             return compute_pbn_latent_efe(
                 ro,
                 latent_preference=latent_preference,
                 latent_pref_precision=latent_pref_precision,
+                obs_preference=obs_preference,
+                obs_pref_precision=obs_pref_precision,
                 intero_preference=intero_preference,
                 intero_pref_precision=intero_pref_precision,
                 bayesian_reward_head=bayesian_reward_head,
@@ -951,6 +968,8 @@ def plan_pbn_latent_continuous_efe(
     grad_clip_norm: float = 1.0,
     latent_preference: Optional[Array] = None,
     latent_pref_precision: float = 1.0,
+    obs_preference: Optional[Array] = None,
+    obs_pref_precision: float = 1.0,
     intero_preference: Optional[Array] = None,
     intero_pref_precision: float = 1.0,
     bayesian_reward_head: Optional[Tuple[BayesianLinearHeadState, BayesianHeadConfig]] = None,
@@ -962,6 +981,7 @@ def plan_pbn_latent_continuous_efe(
     hier_state: Optional[PbnMemoryHierarchyState] = None,
     hier_config: Optional[PbnMemoryHierarchyConfig] = None,
     model_for_key=None,
+    obs_decoder_fn: Optional[Callable[[Array], Array]] = None,
     key: PRNGKeyArray = jr.PRNGKey(0),
 ) -> PbnLatentContinuousPlanResult:
     """Fast latent-space continuous MPPI-iCEM / CBO-MPPI / opt-in GradCEM Active Inference planner."""
@@ -979,12 +999,15 @@ def plan_pbn_latent_continuous_efe(
             hier_state=hier_state,
             hier_config=hier_config,
             model_for_key=model_for_key,
+            obs_decoder_fn=obs_decoder_fn,
         )
         u_sum = jnp.mean(c_seq, axis=0) if multihorizon_state is not None else None
         return compute_pbn_latent_efe(
             ro,
             latent_preference=latent_preference,
             latent_pref_precision=latent_pref_precision,
+            obs_preference=obs_preference,
+            obs_pref_precision=obs_pref_precision,
             intero_preference=intero_preference,
             intero_pref_precision=intero_pref_precision,
             bayesian_reward_head=bayesian_reward_head,

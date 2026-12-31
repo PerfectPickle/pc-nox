@@ -827,7 +827,7 @@ def plan_pbn_latent_discrete_efe(
     horizon: int = 5,
     action_repeat: int = 1,
     extra_control: Optional[Array] = None,
-    beta: float = 4.0,
+    beta: Any = 4.0,
     max_exact_policies: int = 64,
     n_cem_samples: int = 48,
     n_cem_elites: int = 10,
@@ -934,7 +934,21 @@ def plan_pbn_latent_continuous_efe(
     n_iters: int = 3,
     init_mean: Optional[Array] = None,
     init_std: Any = 0.5,
-    beta_elite: float = 4.0,
+    beta_elite: Optional[float] = 4.0,
+    noise_beta: float = 1.5,
+    antithetic: bool = True,
+    elite_keep_frac: float = 0.3,
+    adaptive_temp: bool = True,
+    return_mode: str = "mppi_mean",
+    init_elites: Optional[Array] = None,
+    n_centers: int = 1,
+    init_centers: Optional[Array] = None,
+    cbo_alpha: float = 6.0,
+    cbo_drift: float = 0.4,
+    cbo_diffusion: float = 0.35,
+    grad_refine_steps: int = 0,
+    grad_step_size: float = 0.1,
+    grad_clip_norm: float = 1.0,
     latent_preference: Optional[Array] = None,
     latent_pref_precision: float = 1.0,
     intero_preference: Optional[Array] = None,
@@ -950,39 +964,39 @@ def plan_pbn_latent_continuous_efe(
     model_for_key=None,
     key: PRNGKeyArray = jr.PRNGKey(0),
 ) -> PbnLatentContinuousPlanResult:
-    """Fast latent-space continuous CEM / MPPI-weighted Active Inference EFE planner."""
+    """Fast latent-space continuous MPPI-iCEM / CBO-MPPI / opt-in GradCEM Active Inference planner."""
     act_dim = int(ens.action_dim)
     if act_dim <= 0:
         raise ValueError("plan_pbn_latent_continuous_efe requires ens.action_dim > 0")
     h_int = int(horizon)
 
-    def eval_batch(c_seqs: Array) -> PbnLatentEFEBreakdown:
-        def eval_one(c_seq):
-            ro = rollout_pbn_latent_imagination(
-                ens,
-                z_init,
-                horizon=h_int,
-                control_seq=c_seq,
-                hier_state=hier_state,
-                hier_config=hier_config,
-                model_for_key=model_for_key,
-            )
-            u_sum = jnp.mean(c_seq, axis=0) if multihorizon_state is not None else None
-            return compute_pbn_latent_efe(
-                ro,
-                latent_preference=latent_preference,
-                latent_pref_precision=latent_pref_precision,
-                intero_preference=intero_preference,
-                intero_pref_precision=intero_pref_precision,
-                bayesian_reward_head=bayesian_reward_head,
-                risk_fn=risk_fn,
-                terminal_value_fn=terminal_value_fn,
-                multihorizon_state=multihorizon_state,
-                mh_risk_fn=mh_risk_fn,
-                mh_action_summary=u_sum,
-                weights=weights,
-            )
+    def eval_one(c_seq: Array) -> PbnLatentEFEBreakdown:
+        ro = rollout_pbn_latent_imagination(
+            ens,
+            z_init,
+            horizon=h_int,
+            control_seq=c_seq,
+            hier_state=hier_state,
+            hier_config=hier_config,
+            model_for_key=model_for_key,
+        )
+        u_sum = jnp.mean(c_seq, axis=0) if multihorizon_state is not None else None
+        return compute_pbn_latent_efe(
+            ro,
+            latent_preference=latent_preference,
+            latent_pref_precision=latent_pref_precision,
+            intero_preference=intero_preference,
+            intero_pref_precision=intero_pref_precision,
+            bayesian_reward_head=bayesian_reward_head,
+            risk_fn=risk_fn,
+            terminal_value_fn=terminal_value_fn,
+            multihorizon_state=multihorizon_state,
+            mh_risk_fn=mh_risk_fn,
+            mh_action_summary=u_sum,
+            weights=weights,
+        )
 
+    def eval_batch(c_seqs: Array) -> PbnLatentEFEBreakdown:
         return jax.vmap(eval_one)(c_seqs)
 
     action, mean, std, best_seq, best_efe = _solve_continuous_efe_plan(
@@ -999,6 +1013,21 @@ def plan_pbn_latent_continuous_efe(
         beta_elite=beta_elite,
         min_std=0.04,
         ema_alpha=0.75,
+        noise_beta=noise_beta,
+        antithetic=antithetic,
+        elite_keep_frac=elite_keep_frac,
+        adaptive_temp=adaptive_temp,
+        return_mode=return_mode,
+        init_elites=init_elites,
+        n_centers=n_centers,
+        init_centers=init_centers,
+        cbo_alpha=cbo_alpha,
+        cbo_drift=cbo_drift,
+        cbo_diffusion=cbo_diffusion,
+        grad_refine_steps=grad_refine_steps,
+        grad_step_size=grad_step_size,
+        grad_clip_norm=grad_clip_norm,
+        eval_scalar_fn=(lambda c_seq: eval_one(c_seq).total_efe) if int(grad_refine_steps) > 0 else None,
         key=key,
     )
     return PbnLatentContinuousPlanResult(
@@ -1046,7 +1075,7 @@ def distill_efe_to_discrete_habit(
         if efe_advantage is None
         else jnp.clip(jax.nn.relu(jnp.asarray(efe_advantage, dtype=jnp.float32)), 0.0, 2.0)
     )
-    eff_w = float(distill_weight) * adv_gate
+    eff_w = jnp.asarray(distill_weight, dtype=jnp.float32) * adv_gate
 
     def loss_fn(pol):
         log_p = jax.nn.log_softmax(pol.logits_from_features(phi_sg))
@@ -1072,7 +1101,7 @@ def distill_efe_to_discrete_habit(
         updates, opt_cand = pol_optim.update(grads, pol_state.opt_state, params)
         pol_cand = eqx.apply_updates(pol_state.policy, updates)
 
-    do_upd = adv_gate > 1e-6
+    do_upd = eff_w > 1e-6
     pol_next = jax.tree_util.tree_map(
         lambda a, b: jnp.where(do_upd, a, b) if eqx.is_array(a) else a,
         pol_cand,
@@ -1135,7 +1164,7 @@ def distill_efe_to_continuous_habit(
         if efe_advantage is None
         else jnp.clip(jax.nn.relu(jnp.asarray(efe_advantage, dtype=jnp.float32)), 0.0, 2.0)
     )
-    eff_w = float(distill_weight) * adv_gate
+    eff_w = jnp.asarray(distill_weight, dtype=jnp.float32) * adv_gate
 
     def loss_fn(pol):
         mu, std = pol.mean_and_std(phi_sg)
@@ -1166,7 +1195,7 @@ def distill_efe_to_continuous_habit(
         updates, opt_cand = cpol_optim.update(grads, cpol_state.opt_state, params)
         pol_cand = eqx.apply_updates(cpol_state.policy, updates)
 
-    do_upd = adv_gate > 1e-6
+    do_upd = eff_w > 1e-6
     pol_next = jax.tree_util.tree_map(
         lambda a, b: jnp.where(do_upd, a, b) if eqx.is_array(a) else a,
         pol_cand,

@@ -56,6 +56,7 @@ from pc_nox.models.graph.policy import (
 
 from .agentic import (
     PbnMultiHorizonState,
+    compute_pbn_system2_trust,
     init_pbn_multihorizon,
     update_pbn_multihorizon,
 )
@@ -164,10 +165,18 @@ class PbnAgentConfig:
     efe_cem_samples: int = 32
     efe_cem_elites: int = 8
     efe_cem_iters: int = 2
+    efe_noise_beta: float = 1.5
+    efe_elite_keep_frac: float = 0.3
+    efe_n_centers: int = 1
+    efe_grad_refine_steps: int = 0
     efe_weights: PbnLatentEFEWeights = field(default_factory=PbnLatentEFEWeights)
     # Surprise-gated intermittent action-chunk execution (1 = replan every step)
     plan_commit_steps: int = 1
     replan_surprise_z: float = 2.0
+    # Surprise-gated precision damping of System-2 under extreme OOD world-model error
+    s2_ood_surprise_z: float = 3.0
+    s2_min_trust: float = 0.15
+    s2_trust_slope: float = 1.5
 
     # --- Multi-horizon shortcut forecaster ---
     enable_multihorizon: bool = True
@@ -178,6 +187,9 @@ class PbnAgentConfig:
     enable_habit: bool = True
     habit_lr: float = 1e-3
     habit_hidden_dim: int = 64
+    habit_ema_decay: float = 0.998
+    habit_ema_gate_positive: bool = True
+    habit_awr_neg_repel: float = 0.0
     efe_distill_weight: float = 0.25
     habit_blend: float = 0.30
     err_pool_shape: Tuple[int, int] = (4, 4)
@@ -425,6 +437,8 @@ def build_pbn_agent(
             d_cfg = BayesianHabitualPolicyConfig(
                 policy_lr=float(config.habit_lr),
                 hidden_dim=int(config.habit_hidden_dim) if int(config.habit_hidden_dim) > 0 else None,
+                ema_decay=float(config.habit_ema_decay),
+                ema_gate_positive=bool(config.habit_ema_gate_positive),
             )
             d_hab, hab_optim, hab_cfg = init_bayesian_habitual_policy(
                 None, int(config.num_actions), feature_dim=belief_dim, config=d_cfg, key=k_hab
@@ -435,6 +449,9 @@ def build_pbn_agent(
                 action_high=tuple(float(x) for x in config.action_high),
                 hidden_dim=int(config.habit_hidden_dim) if int(config.habit_hidden_dim) > 0 else None,
                 policy_lr=float(config.habit_lr),
+                ema_decay=float(config.habit_ema_decay),
+                ema_gate_positive=bool(config.habit_ema_gate_positive),
+                awr_neg_repel=float(config.habit_awr_neg_repel),
             )
             c_hab, hab_optim, hab_cfg = init_bayesian_continuous_habitual_policy(
                 None, act_dim, feature_dim=belief_dim, config=c_cfg, key=k_hab
@@ -778,6 +795,16 @@ def pbn_agent_act(
     def _run_replan(st: PbnAgentState) -> Tuple[PbnAgentState, Array, Dict[str, Any]]:
         k_hab, k_plan = jr.split(key, 2)
         z_cur = st.prev_z
+        s2_trust = (
+            compute_pbn_system2_trust(
+                st.last_surprise_z,
+                surprise_threshold=float(cfg.s2_ood_surprise_z),
+                min_trust=float(cfg.s2_min_trust),
+                slope=float(cfg.s2_trust_slope),
+            )
+            if cfg.enable_habit
+            else jnp.asarray(1.0, dtype=jnp.float32)
+        )
         belief = extract_pbn_latent_belief(
             z_cur,
             obs_err=st.prev_obs_err,
@@ -805,7 +832,7 @@ def pbn_agent_act(
                 z_cur,
                 num_actions=int(cfg.num_actions),
                 horizon=int(cfg.efe_horizon),
-                beta=float(cfg.efe_beta),
+                beta=jnp.asarray(float(cfg.efe_beta), dtype=jnp.float32) * s2_trust,
                 max_exact_policies=int(cfg.efe_max_exact_policies),
                 n_cem_samples=int(cfg.efe_cem_samples),
                 n_cem_elites=int(cfg.efe_cem_elites),
@@ -843,7 +870,7 @@ def pbn_agent_act(
                     phi,
                     plan.action_probs,
                     config=agent.habit_config,
-                    distill_weight=float(cfg.efe_distill_weight),
+                    distill_weight=jnp.asarray(float(cfg.efe_distill_weight), dtype=jnp.float32) * s2_trust,
                 )
 
             action = plan.action
@@ -868,6 +895,7 @@ def pbn_agent_act(
                 "distill_loss": distill_loss,
                 "plan": plan,
                 "replan": jnp.asarray(True),
+                "s2_trust": s2_trust,
             }
 
         # --- Continuous action mode ---
@@ -910,6 +938,10 @@ def pbn_agent_act(
             n_elites=int(cfg.efe_cem_elites),
             n_iters=int(cfg.efe_cem_iters),
             init_mean=init_mean,
+            noise_beta=float(cfg.efe_noise_beta),
+            elite_keep_frac=float(cfg.efe_elite_keep_frac),
+            n_centers=int(cfg.efe_n_centers),
+            grad_refine_steps=int(cfg.efe_grad_refine_steps),
             latent_preference=latent_preference,
             latent_pref_precision=latent_pref_precision,
             intero_preference=intero_preference,
@@ -940,14 +972,15 @@ def pbn_agent_act(
                 phi,
                 plan_c.action,
                 config=agent.habit_config,
-                distill_weight=float(cfg.efe_distill_weight),
+                distill_weight=jnp.asarray(float(cfg.efe_distill_weight), dtype=jnp.float32) * s2_trust,
             )
 
-        action = (
-            jnp.clip((1.0 - float(cfg.habit_blend)) * plan_c.action + float(cfg.habit_blend) * habit_action, lo, hi)
-            if (habit_action is not None and float(cfg.habit_blend) > 0.0 and not deterministic)
-            else plan_c.action
-        )
+        if habit_action is not None:
+            base_hab_w = float(cfg.habit_blend) if (not deterministic and float(cfg.habit_blend) > 0.0) else 0.0
+            eff_hab_w = jnp.asarray(1.0, dtype=jnp.float32) - (1.0 - base_hab_w) * s2_trust
+            action = jnp.clip((1.0 - eff_hab_w) * plan_c.action + eff_hab_w * habit_action, lo, hi)
+        else:
+            action = plan_c.action
         ctrl = _encode_action_control(action, cfg, agent.action_dim)
         rem_after = min(commit_n - 1, max(int(cfg.efe_horizon) - 1, 0))
         next_chunk = jnp.concatenate([plan_c.best_sequence[1:], plan_c.best_sequence[-1:]], axis=0)
@@ -962,6 +995,7 @@ def pbn_agent_act(
             "distill_loss": distill_loss,
             "plan": plan_c,
             "replan": jnp.asarray(True),
+            "s2_trust": s2_trust,
         }
 
     if commit_n <= 1:
@@ -984,6 +1018,16 @@ def pbn_agent_act(
             info_struct,
         )
         empty_info["replan"] = jnp.asarray(False)
+        empty_info["s2_trust"] = (
+            compute_pbn_system2_trust(
+                st.last_surprise_z,
+                surprise_threshold=float(cfg.s2_ood_surprise_z),
+                min_trust=float(cfg.s2_min_trust),
+                slope=float(cfg.s2_trust_slope),
+            )
+            if cfg.enable_habit
+            else jnp.asarray(1.0, dtype=jnp.float32)
+        )
         return next_state, action, empty_info
 
     use_committed = (state.plan_steps_remaining > jnp.asarray(0, dtype=jnp.int32)) & (

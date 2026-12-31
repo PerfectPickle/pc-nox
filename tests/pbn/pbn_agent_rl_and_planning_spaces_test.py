@@ -282,3 +282,38 @@ class TestBuiltInOnlineRlAndCheckpointing:
         _, a_eval, info_eval = act_jit(st, True, jr.PRNGKey(9001))
         assert int(a_eval) == 2
         assert float(info_eval["action_probs"][2]) > 0.5
+
+    def test_hybrid_planning_decodes_nonzero_high_dim_visual_even_with_rls_mode(self):
+        """High-D images (>256 floats) disable RLS readout; hybrid planning must fall back to native_decoder."""
+        cfg = PbnAgentConfig(
+            action_mode="continuous",
+            action_low=(-1.0, -1.0),
+            action_high=(1.0, 1.0),
+            stage_shapes=((8, 11, 11), (12, 6, 6), (16,)),
+            memory_kind="mamba3",
+            decode_mode="rls",
+            planning_space="hybrid",
+            planning_levels="multi_scale",
+            efe_horizon=2,
+            efe_cem_samples=6,
+            efe_cem_elites=2,
+            efe_cem_iters=1,
+            efe_blend=0.5,
+            enable_3tier=True,
+            enable_continual_anchor=False,
+            enable_tier1_replay=False,
+            dropout_rate=0.0,
+        )
+        obs_shape = (3, 21, 21)  # 1,323 > readout_max_obs_dim (256)
+        agent = build_pbn_agent(obs_shape, config=cfg, key=jr.PRNGKey(77))
+        assert not agent.state.hier_state.obs_readout.enabled
+        x = jr.normal(jr.PRNGKey(78), obs_shape) * 0.25
+        st, _ = pbn_agent_observe(agent, agent.state, x, key=jr.PRNGKey(79))
+
+        def _obs_mag_risk(ro):
+            assert ro.obs_mean is not None and ro.obs_mean.shape == (2, *obs_shape)
+            return -jnp.mean(jnp.abs(ro.obs_mean), axis=(1, 2, 3))
+
+        _, act, info = pbn_agent_act(agent, st, risk_fn=_obs_mag_risk, key=jr.PRNGKey(80))
+        assert jnp.all(jnp.isfinite(act))
+        assert float(info["best_efe"].risk) < -1e-4

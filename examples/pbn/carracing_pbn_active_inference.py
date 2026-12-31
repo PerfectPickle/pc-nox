@@ -230,7 +230,12 @@ class CarRacingWrapper:
 # --------------------------------------------------------------------------- #
 
 class LiveFrameViewer:
-    """Lightweight pygame preview window displaying `rgb_array` frames live."""
+    """Lightweight pygame preview window displaying `rgb_array` frames live.
+
+    Lazily initialises only `pygame.display` on the first `show()` call and
+    guards SDL event polling so display/Wayland/pygame quirks (such as pygame
+    2.6's `KeyError: 0` in `event.get()`) never abort long training or eval runs.
+    """
 
     def __init__(self, enabled: bool):
         self.enabled = False
@@ -243,7 +248,6 @@ class LiveFrameViewer:
             return
         try:
             import pygame
-            pygame.init()
             self._pygame = pygame
             self.enabled = True
         except Exception as exc:
@@ -253,23 +257,33 @@ class LiveFrameViewer:
         if not self.enabled or frame is None:
             return
         pg = self._pygame
-        h, w = frame.shape[:2]
-        if self._screen is None:
-            self._screen = pg.display.set_mode((w, h))
-        if caption:
-            pg.display.set_caption(caption)
-        for event in pg.event.get():
-            if event.type == pg.QUIT:
-                self.close()
-                return
-        surf = pg.surfarray.make_surface(np.transpose(frame, (1, 0, 2)))
-        self._screen.blit(surf, (0, 0))
-        pg.display.flip()
+        try:
+            h, w = frame.shape[:2]
+            if self._screen is None:
+                if not pg.display.get_init():
+                    pg.display.init()
+                self._screen = pg.display.set_mode((w, h))
+            if caption:
+                pg.display.set_caption(caption)
+            pg.event.pump()
+            try:
+                if pg.event.peek(pg.QUIT):
+                    self.close()
+                    return
+            except Exception:
+                pass
+            surf = pg.surfarray.make_surface(np.transpose(frame, (1, 0, 2)))
+            self._screen.blit(surf, (0, 0))
+            pg.display.flip()
+        except Exception as exc:
+            print(f"  [render] Live preview disabled after display error ({exc}); continuing headless.", flush=True)
+            self.close()
 
     def close(self) -> None:
         if self._pygame is not None and self.enabled:
             try:
-                self._pygame.display.quit()
+                if self._pygame.display.get_init():
+                    self._pygame.display.quit()
             except Exception:
                 pass
         self.enabled = False
@@ -1034,7 +1048,8 @@ def parse_args(argv: Optional[List[str]] = None) -> argparse.Namespace:
     p.add_argument("--prior-decay-episodes", type=int, default=150)
     p.add_argument("--efe-distill-weight", type=float, default=0.0)
     p.add_argument("--memory-scope", choices=("auto", "all", "top_dense"), default="auto")
-    p.add_argument("--decode-mode", choices=("rls", "auto", "native_decoder"), default="rls")
+    p.add_argument("--decode-mode", choices=("auto", "rls", "native_decoder"), default="auto",
+                   help="Latent-to-observation decode mode ('auto' uses native_decoder for high-D images, default: auto)")
     p.add_argument("--enable-continual-anchor", dest="use_continual_anchor", action="store_true", default=True,
                    help="Protect Tier-1 weights with slow-EMA continual anchor (default: True)")
     p.add_argument("--no-continual-anchor", dest="use_continual_anchor", action="store_false")
@@ -1055,7 +1070,7 @@ def parse_args(argv: Optional[List[str]] = None) -> argparse.Namespace:
     p.add_argument("--awr-temperature", type=float, default=0.7)
     p.add_argument("--awr-neg-repel", type=float, default=0.08,
                    help="Bounded proximity-masked crash repulsion in awr_pos (0 disables, default: 0.08)")
-    p.add_argument("--ema-decay", type=float, default=0.998, help="Policy EMA trust anchor decay (default: 0.998)")
+    p.add_argument("--ema-decay", type=float, default=0.995, help="Policy EMA trust anchor decay (default: 0.995)")
     p.add_argument("--ema-gate-positive", dest="ema_gate_positive", action="store_true", default=True,
                    help="Freeze policy EMA trust anchor on negative-advantage steps (default: True)")
     p.add_argument("--no-ema-gate-positive", dest="ema_gate_positive", action="store_false")

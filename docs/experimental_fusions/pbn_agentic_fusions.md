@@ -94,7 +94,7 @@ To avoid multi-step pixel-space blur and disentangle reducible epistemic curiosi
 - **Amortised System-2 $\to$ System-1 Habit Distillation (`distill_efe_to_discrete_habit`, `distill_efe_to_continuous_habit`):**
   Continuously distills System-2 EFE posteriors into fast System-1 habitual policies over compact resolution-invariant `extract_pbn_latent_belief` features via EMA-anchored KL / pre-squash precision-weighted distillation.
 - **Unified Plug-'n-Play Agent (`pc_nox.models.pbn.agent`):**
-  `build_pbn_agent` + `pbn_agent_observe` (with clean `train=False` memory freeze and `update_memory` override) + `pbn_agent_act` (supporting optional surprise-gated intermittent action-chunk execution via `plan_commit_steps > 1` and `replan_surprise_z`) + `save_pbn_agent_checkpoint` / `load_pbn_agent_checkpoint` compose all five pillars behind one functional Equinox/JAX state PyTree (`PbnAgentState`).
+  `build_pbn_agent` + `pbn_agent_observe` (with clean `train=False` memory freeze and `update_memory` override) + `pbn_agent_act` (supporting JIT-safe surprise-gated intermittent action-chunk execution via `plan_commit_steps > 1`, `replan_surprise_z`, and smooth OOD System-2 trust damping via `compute_pbn_system2_trust` / `s2_ood_surprise_z` that scales back System-2 overrides and habit distillation under extreme world-model surprise) + `save_pbn_agent_checkpoint` / `load_pbn_agent_checkpoint` compose all five pillars behind one functional Equinox/JAX state PyTree (`PbnAgentState`).
 
 ---
 
@@ -105,7 +105,18 @@ To avoid multi-step pixel-space blur and disentangle reducible epistemic curiosi
 - **Expected Free Energy (`compute_pbn_efe`):**
   $$G(\pi) = \sum_{h=0}^{H-1} \gamma^h \Big[ w_{\text{risk}} \operatorname{Risk}_h + w_{\text{amb}} \operatorname{Ambiguity}_h - w_{\text{mc}} \operatorname{IG}_{\text{MC}, h} - w_{\text{param}} \operatorname{IG}_{\text{param}, h} \Big] + G_{\text{term}}(z_H)$$
   where $\operatorname{IG}_{\text{MC}, h} = \frac{1}{2}\operatorname{mean}\!\left[\log\!\left(1 + \operatorname{Var}_{\text{MC}}[\hat{x}_h] / (\hat{\sigma}_{\text{alea}, h}^2 + \epsilon)\right)\right]$ directly leverages PBN's native Gal & Ghahramani MC dropout uncertainty.
-- **Planners, Belief Extraction & Continual Controllers:** `extract_pbn_belief` (drift-resistant full-RGB + luminance prediction error + interoception + RMS-normalised Online-SIGReg latent belief), `plan_pbn_discrete_efe` (exact enumeration + warm-started `DiscreteCEMState`), `plan_pbn_continuous_efe` (bounded pure-JAX CEM with vector `init_std`), `PbnBayesianActionController` (zero-rollout $\mathcal{O}(A \cdot |\mathcal{H}|)$ continual Bayesian EFE controller), and Online $B=1$ Self-Imitation AWR (`update_mode="awr_pos"` in `BayesianContinuousHabitualPolicyConfig`, gating out negative-advantage self-cloning on correlated online episodes).
+- **Planners, Belief Extraction & Continual Controllers:**
+  - `extract_pbn_belief`: drift-resistant full-RGB + luminance prediction error + interoception + RMS-normalised Online-SIGReg latent belief.
+  - `plan_pbn_discrete_efe` / `plan_pbn_latent_discrete_efe`: exact enumeration + warm-started `DiscreteCEMState` with non-finite EFE guards and dynamic JIT-safe inverse temperature `beta`.
+  - `plan_pbn_continuous_efe` / `plan_pbn_latent_continuous_efe`: shared pure-JAX **MPPI-iCEM / CBO-MPPI / opt-in GradCEM** continuous planner featuring:
+    1. Wiener–Khinchin $1/f^\beta$ colored-noise Toeplitz Cholesky temporal correlation (`noise_beta=1.5`, unit marginal variance per step) + antithetic paired sampling ($\pm\epsilon$, `antithetic=True`) for smooth, low-variance proposals at small $N$;
+    2. Inner-iteration & warm-start elite memory (`elite_keep_frac=0.3`, `init_elites`);
+    3. Scale-normalised MPPI Boltzmann weighting (`adaptive_temp=True`) returning the smooth MPPI-weighted first action (`return_mode="mppi_mean"`);
+    4. Multi-center **CBO-MPPI** free-energy search (`n_centers > 1`; Inoue, Huang & Kalise, 2026) combining per-center shifted log-sum-exp free energy $\widehat{F}_i = -\tau \log(\frac{1}{L}\sum_j e^{-S_{ij}/\tau})$, local MPPI center updates, and consensus drift/diffusion to escape multi-modal obstacle/basin traps;
+    5. Opt-in **GradCEM** clipped action-gradient refinement on top elites (`grad_refine_steps > 0`, latent planner).
+  - `compute_pbn_system2_trust`: smooth $C^\infty$ sigmoid OOD trust weight $w_{\text{S2}}(z) = w_{\min} + (1 - w_{\min})\sigma(-k(z - z_{\text{th}}))$ damping System-2 overrides and habit distillation during severe world-model surprise spikes.
+  - `PbnBayesianActionController`: zero-rollout $\mathcal{O}(A \cdot |\mathcal{H}|)$ continual Bayesian EFE controller.
+  - Continual Policy Stability (`BayesianHabitualPolicyConfig` & `BayesianContinuousHabitualPolicyConfig`): supports Online $B=1$ Self-Imitation AWR (`update_mode="awr_pos"`), positive-advantage EMA gating (`ema_gate_positive=True`, freezing the `policy_ema` KL anchor during negative-advantage crash streaks), and optional bounded proximity-masked crash repulsion (`awr_neg_repel > 0`).
 
 ---
 

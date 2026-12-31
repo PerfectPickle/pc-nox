@@ -15,7 +15,8 @@ Architecture overview
      **BIBO-stable multi-timescale `dpc_cgc`** posterior memory cells with
      action-conditioned DPC transition modulation, direct action efference, and
      exact single-pass **local e-prop eligibility traces** (also supports swapping
-     to `--memory-kind cgc | tpch_memory | titans_slot`), **stop-gradiented
+     to `--memory-kind mamba3 | cgc | tpch_memory`, `--coord-conv`, and
+     `--pool-mode spatial_softmax | gap_and_softmax`), **stop-gradiented
      Sensory Error Highways** (`highway_alpha=0.1`), sibling **interoceptive
      readout** (`intero(3)`: `[progress, speed_norm, on_track]`), and optional
      heteroscedastic `PrecisionHead` (`--enable-precision`).
@@ -65,9 +66,9 @@ Requires: `pip install "gymnasium[box2d]"` (and `imageio[ffmpeg]` for `.mp4` sav
     # Discrete mode with 4-tier MetaControl + Intermittent Active Inference:
     python examples/pbn/carracing_pbn_active_inference.py --discrete --controller efe --enable-cognitive-control
 
-    # Compare alternative PBN memory cells or domain-randomised heteroscedastic precision:
-    python examples/pbn/carracing_pbn_active_inference.py --memory-kind titans_slot --no-render-eval
-    python examples/pbn/carracing_pbn_active_inference.py --domain-randomize --enable-precision --wmcahn-similarity whitened_l1
+    # Compare alternative PBN memory cells, CoordConv/SpatialSoftArgmax, or heteroscedastic precision:
+    python examples/pbn/carracing_pbn_active_inference.py --memory-kind mamba3 --coord-conv --pool-mode gap_and_softmax --no-render-eval
+    python examples/pbn/carracing_pbn_active_inference.py --domain-randomize --enable-precision --prior-merge kalman_precision --wmcahn-similarity whitened_l1
 """
 
 from __future__ import annotations
@@ -559,7 +560,7 @@ def run(args: argparse.Namespace, run_dir: Path) -> None:
         auto_refresh_every=int(args.auto_refresh_every),
     )
 
-    use_traces = bool(args.enable_eligibility_traces and args.memory_kind in ("dpc_cgc", "cgc"))
+    use_traces = bool(args.enable_eligibility_traces and args.memory_kind in ("mamba3", "dpc_cgc", "cgc"))
     sys_obj = build_pbn_system(
         (3, obs_size, obs_size),
         stage_shapes=stage_shapes,
@@ -573,6 +574,8 @@ def run(args: argparse.Namespace, run_dir: Path) -> None:
         precision_granularity=args.precision_granularity,
         prior_merge=str(args.prior_merge),
         conv_decoder_kind=args.conv_decoder,
+        coord_conv=bool(args.coord_conv),
+        pool_mode=str(args.pool_mode),
         enable_eligibility_traces=use_traces,
         highway_alpha=0.1 if args.use_highways else 0.0,
         max_horizon=30.0,
@@ -609,6 +612,7 @@ def run(args: argparse.Namespace, run_dir: Path) -> None:
             n_members=int(args.ensemble_members),
             hidden_dim=int(args.ensemble_hidden_dim),
             lr=float(args.ensemble_lr),
+            replay_capacity=int(args.ensemble_replay_capacity),
         ),
         key=k_ens,
     ) if args.imagination_mode == "latent" else None
@@ -731,7 +735,7 @@ def run(args: argparse.Namespace, run_dir: Path) -> None:
     print(
         f"  PBN core             = variant=online_local (100% local grads, single-pass O(1)) | "
         f"sigreg={args.sigreg_mode} (w={args.sigreg_weight}) | memory={args.memory_kind} | "
-        f"e-prop_traces={use_traces} | dropout={args.dropout_rate}"
+        f"e-prop_traces={use_traces} | coord_conv={args.coord_conv} | pool={args.pool_mode} | dropout={args.dropout_rate}"
     )
     print(
         f"  highways / precision = highway_alpha={model.config.highway_alpha:.2f} (grid={model.config.highway_grid_size}) | "
@@ -1388,7 +1392,8 @@ def run(args: argparse.Namespace, run_dir: Path) -> None:
                 o_j, i_j = jnp.asarray(o_np), jnp.asarray(i_np)
                 _, _, h_eval, info, out_eval = pbn_step_fn(
                     model, None, h_eval, o_j,
-                    control_input=ctrl, attention_gains=att_eval, intero_target=i_j, key=ks,
+                    control_input=ctrl, attention_gains=att_eval, intero_target=i_j,
+                    update_memory=False, key=ks,
                 )
                 if args.enable_internal_attention and out_eval is not None:
                     att_eval = compute_next_att_gains(out_eval, o_j)
@@ -1986,7 +1991,11 @@ def parse_args(argv: Optional[List[str]] = None) -> argparse.Namespace:
                    default="dpc_cgc",
                    help="PBN posterior-slot memory cell (default: dpc_cgc)")
     p.add_argument("--no-eligibility-traces", dest="enable_eligibility_traces", action="store_false",
-                   help="Disable exact local e-prop eligibility traces on dpc_cgc/cgc")
+                   help="Disable exact local e-prop eligibility traces on mamba3/dpc_cgc/cgc")
+    p.add_argument("--coord-conv", action="store_true",
+                   help="Append normalised (y, x) coordinate channels to 3-D conv encoder inputs")
+    p.add_argument("--pool-mode", choices=("gap", "spatial_softmax", "gap_and_softmax"), default="gap",
+                   help="Spatial-to-dense pooling bridge in conv stages (default: gap; use gap_and_softmax for explicit spatial coordinates)")
     p.add_argument("--dropout-rate", type=float, default=0.05,
                    help="PBN Monte Carlo dropout rate for epistemic imagination uncertainty (default: 0.05)")
     p.add_argument("--enable-precision", action="store_true",
@@ -2004,6 +2013,8 @@ def parse_args(argv: Optional[List[str]] = None) -> argparse.Namespace:
     p.add_argument("--ensemble-members", type=int, default=4, help="Latent dynamics ensemble size E (default: 4)")
     p.add_argument("--ensemble-hidden-dim", type=int, default=96, help="Latent dynamics ensemble hidden width (default: 96)")
     p.add_argument("--ensemble-lr", type=float, default=1e-3, help="Latent dynamics ensemble online AdamW lr (default: 1e-3)")
+    p.add_argument("--ensemble-replay-capacity", type=int, default=256,
+                   help="Vitter reservoir replay capacity inside PbnLatentDynamicsEnsemble (0 disables replay, default: 256)")
     p.add_argument("--w-ambiguity", type=float, default=0.0, help="Aleatoric ambiguity weight in EFE (default: 0.0 for CarRacing; >0 avoids noisy TVs)")
     p.add_argument("--w-epistemic-ig", type=float, default=0.0, help="Epistemic ensemble BALD IG weight in latent EFE (default: 0.0 for CarRacing; >0 for sparse exploration)")
     p.add_argument("--w-latent-param-ig", type=float, default=0.0, help="Multi-horizon Bayesian parameter IG weight in latent EFE (default: 0.0 for CarRacing)")

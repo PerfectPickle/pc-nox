@@ -39,7 +39,7 @@ clean, JAX/Equinox-idiomatic functional API (`build_pbn_agent`,
 
 from __future__ import annotations
 
-from dataclasses import asdict, dataclass, field
+from dataclasses import asdict, dataclass, field, replace
 import json
 from pathlib import Path
 from typing import Any, Callable, Dict, Mapping, Optional, Sequence, Tuple, Union
@@ -225,7 +225,7 @@ class PbnAgentConfig:
     err_pool_shape: Tuple[int, int] = (4, 4)
     habit_lr: float = 1e-3
     habit_hidden_dim: int = 64
-    habit_ema_decay: float = 0.998
+    habit_ema_decay: float = 0.995
     habit_ema_gate_positive: bool = True
     habit_kl_ema_coef: float = 0.15
     habit_kl_prior_coef: float = 0.02
@@ -1073,13 +1073,17 @@ def pbn_agent_act(
         )
 
     def _build_obs_decoder_fn(st: PbnAgentState) -> Callable[[Array], Array]:
+        hcfg_dec = agent.pbn_system.hier_config
+        if (hcfg_dec.decode_mode != "native_decoder") and (not st.hier_state.obs_readout.enabled):
+            hcfg_dec = replace(hcfg_dec, decode_mode="native_decoder")
+
         def _dec(z_v: Array) -> Array:
             y_hat, _ = decode_pbn_memory_latent(
                 st.model,
                 st.hier_state.obs_readout,
                 z_v,
                 agent.pbn_system.latent_levels,
-                agent.pbn_system.hier_config,
+                hcfg_dec,
             )
             return y_hat
 

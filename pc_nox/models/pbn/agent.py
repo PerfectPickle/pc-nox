@@ -1232,37 +1232,37 @@ def pbn_agent_act(
             term_fn = _build_terminal_fn(st, d_hab)
             obs_dec_fn = _build_obs_decoder_fn(st) if cfg.planning_space == "hybrid" else None
 
-            if cfg.planning_space == "observation":
-                plan = plan_pbn_discrete_efe(
-                    st.model,
-                    st.hier_state.tick_state.pbn_state,
-                    num_actions=int(cfg.num_actions),
-                    horizon=h_int,
-                    x_init=st.last_obs,
-                    n_particles=int(cfg.efe_particles),
-                    mc_dropout=bool(cfg.efe_mc_dropout),
-                    beta=beta_eff,
-                    max_exact_policies=int(cfg.efe_max_exact_policies),
-                    n_cem_samples=int(cfg.efe_cem_samples),
-                    n_cem_elites=int(cfg.efe_cem_elites),
-                    n_cem_iters=int(cfg.efe_cem_iters),
-                    cem_state=st.cem_state,
-                    deterministic=deterministic,
-                    habit_logits=(hab_logit_scale * habit_logits) if habit_logits is not None else None,
-                    obs_preference=obs_preference,
-                    obs_pref_precision=obs_pref_precision,
-                    intero_preference=intero_preference,
-                    intero_pref_precision=intero_pref_precision,
-                    risk_fn=risk_fn,
-                    terminal_value_fn=term_fn,
-                    weights=cfg.obs_efe_weights,
-                    hier_state=st.hier_state if cfg.enable_3tier else None,
-                    hier_config=agent.pbn_system.hier_config if cfg.enable_3tier else None,
-                    latent_levels=agent.pbn_system.latent_levels if cfg.enable_3tier else None,
-                    key=k_plan,
-                )
-            else:
-                plan = plan_pbn_latent_discrete_efe(
+            def _do_disc_plan(_):
+                if cfg.planning_space == "observation":
+                    return plan_pbn_discrete_efe(
+                        st.model,
+                        st.hier_state.tick_state.pbn_state,
+                        num_actions=int(cfg.num_actions),
+                        horizon=h_int,
+                        x_init=st.last_obs,
+                        n_particles=int(cfg.efe_particles),
+                        mc_dropout=bool(cfg.efe_mc_dropout),
+                        beta=beta_eff,
+                        max_exact_policies=int(cfg.efe_max_exact_policies),
+                        n_cem_samples=int(cfg.efe_cem_samples),
+                        n_cem_elites=int(cfg.efe_cem_elites),
+                        n_cem_iters=int(cfg.efe_cem_iters),
+                        cem_state=st.cem_state,
+                        deterministic=deterministic,
+                        habit_logits=(hab_logit_scale * habit_logits) if habit_logits is not None else None,
+                        obs_preference=obs_preference,
+                        obs_pref_precision=obs_pref_precision,
+                        intero_preference=intero_preference,
+                        intero_pref_precision=intero_pref_precision,
+                        risk_fn=risk_fn,
+                        terminal_value_fn=term_fn,
+                        weights=cfg.obs_efe_weights,
+                        hier_state=st.hier_state if cfg.enable_3tier else None,
+                        hier_config=agent.pbn_system.hier_config if cfg.enable_3tier else None,
+                        latent_levels=agent.pbn_system.latent_levels if cfg.enable_3tier else None,
+                        key=k_plan,
+                    )
+                return plan_pbn_latent_discrete_efe(
                     st.latent_ens,
                     z_cur,
                     num_actions=int(cfg.num_actions),
@@ -1293,6 +1293,26 @@ def pbn_agent_act(
                     key=k_plan,
                 )
 
+            if efe_weight is not None and cfg.enable_habit and d_hab is not None:
+                plan_struct = jax.eval_shape(_do_disc_plan, None)
+
+                def _skip_disc_plan(_):
+                    zeros_plan = jax.tree_util.tree_map(
+                        lambda leaf: jnp.zeros(leaf.shape, dtype=leaf.dtype) if hasattr(leaf, "shape") else leaf,
+                        plan_struct,
+                    )
+                    hab_seq = jnp.broadcast_to(s1_act[None], (h_int,))
+                    repl = {"action": s1_act, "action_probs": s1_probs, "best_sequence": hab_seq}
+                    if zeros_plan.cem_state is not None and st.cem_state is not None:
+                        repl["cem_state"] = st.cem_state
+                    return zeros_plan._replace(**repl)
+
+                ran_s2 = eff_s2_w > 1e-3
+                plan = jax.lax.cond(ran_s2, _do_disc_plan, _skip_disc_plan, None)
+            else:
+                ran_s2 = jnp.asarray(True)
+                plan = _do_disc_plan(None)
+
             distill_loss = jnp.asarray(0.0, dtype=jnp.float32)
             if (
                 distill_habit
@@ -1302,13 +1322,18 @@ def pbn_agent_act(
                 and agent.habit_optim is not None
                 and agent.habit_config is not None
             ):
+                eff_dw = jnp.where(
+                    ran_s2,
+                    jnp.asarray(float(cfg.efe_distill_weight), dtype=jnp.float32) * s2_trust,
+                    jnp.asarray(0.0, dtype=jnp.float32),
+                )
                 d_hab, distill_loss = distill_efe_to_discrete_habit(
                     d_hab,
                     agent.habit_optim,
                     phi,
                     plan.action_probs,
                     config=agent.habit_config,
-                    distill_weight=jnp.asarray(float(cfg.efe_distill_weight), dtype=jnp.float32) * s2_trust,
+                    distill_weight=eff_dw,
                 )
 
             eps_j = jnp.asarray(0.0 if deterministic else explore_eps, dtype=jnp.float32)
@@ -1340,7 +1365,7 @@ def pbn_agent_act(
                     d_hab,
                     plan.cem_state if plan.cem_state is not None else st.cem_state,
                     next_chunk,
-                    jnp.asarray(rem_after, dtype=jnp.int32),
+                    jnp.where(ran_s2, jnp.asarray(rem_after, dtype=jnp.int32), jnp.asarray(0, dtype=jnp.int32)),
                     phi,
                     action,
                     v_cur,
@@ -1353,7 +1378,7 @@ def pbn_agent_act(
                 "best_efe": plan.best_efe,
                 "distill_loss": distill_loss,
                 "plan": plan,
-                "replan": jnp.asarray(True),
+                "replan": ran_s2,
                 "s2_trust": s2_trust,
                 "v_pred": v_cur,
             }

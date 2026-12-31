@@ -171,3 +171,17 @@ def auto_pbn_level_widths(
         widths.append(max(int(min_width), w))
     widths[-1] = d_top
     return tuple(widths)
+
+
+def auto_pbn_rl_horizons(max_horizon: float = 32.0) -> Tuple[int, ...]:
+    """Analytically derive a 3-scale multi-horizon TD return ladder from `max_horizon`.
+
+    Scales short, medium, and long credit-assignment horizons cleanly across
+    arbitrary temporal environments (e.g., `max_horizon=32 -> (5, 20, 40)`,
+    `max_horizon=16 -> (3, 10, 20)`, `max_horizon=6 -> (1, 4, 8)`).
+    """
+    h = max(float(max_horizon), 2.0)
+    h_short = max(1, int(round(0.16 * h)))
+    h_mid = max(h_short + 1, int(round(0.625 * h)))
+    h_long = max(h_mid + 1, int(round(1.25 * h)))
+    return (h_short, h_mid, h_long)

@@ -321,6 +321,67 @@ def default_pbn_latent_levels(
     return (0, n // 2, n - 1)
 
 
+def resolve_pbn_planning_levels(
+    model: PredictiveBrainNetwork,
+    planning_levels: Union[str, Sequence[int]] = "auto",
+    *,
+    memory_scope: str = "all",
+    max_levels: int = 3,
+) -> Tuple[int, ...]:
+    """Resolve canonical non-negative PBN level indices for latent/hybrid planning.
+
+    Supports both named strategies and explicit level indices (including negative
+    indices) so arbitrarily deep PBNs can choose fast low-level control geometry,
+    mid-level dynamics, deepest semantic context, or a multi-scale mix:
+      * `"auto"`: delegates to `default_pbn_latent_levels(model, memory_scope=memory_scope)`.
+      * `"deepest"`: `(L - 1,)` (slow semantic summary).
+      * `"mid"`: `(L // 2,)` (intermediate temporal/spatial abstraction).
+      * `"shallow"`: `(0,)` (fastest observation-adjacent features).
+      * `"top_dense"`: trailing 1-D dense levels (fallback `(L - 1,)`).
+      * `"multi_scale"`: evenly strided levels spanning shallow -> mid -> deepest
+        (up to `max_levels` levels, scaling cleanly even to $L = 128$).
+      * `Sequence[int]`: explicit level indices (supports negative indexing,
+        deduplicated while preserving ascending order).
+    """
+    n = int(model.config.n_levels)
+    if isinstance(planning_levels, str):
+        mode = str(planning_levels)
+        if mode == "auto":
+            return default_pbn_latent_levels(model, max_levels=max_levels, memory_scope=memory_scope)
+        if mode == "deepest":
+            return (n - 1,)
+        if mode == "mid":
+            return (n // 2,)
+        if mode == "shallow":
+            return (0,)
+        if mode == "top_dense":
+            return default_pbn_latent_levels(model, max_levels=max_levels, memory_scope="top_dense")
+        if mode == "multi_scale":
+            k = max(1, min(int(max_levels), n))
+            if k == 1:
+                return (n - 1,)
+            if k == n:
+                return tuple(range(n))
+            pts = sorted({int(round(i * (n - 1) / float(k - 1))) for i in range(k)})
+            return tuple(pts)
+        raise ValueError(
+            "planning_levels must be 'auto', 'deepest', 'mid', 'shallow', 'top_dense', "
+            f"'multi_scale', or a sequence of ints; got {planning_levels!r}"
+        )
+    resolved = []
+    for raw_idx in planning_levels:
+        idx = int(raw_idx)
+        if idx < 0:
+            idx = n + idx
+        if idx < 0 or idx >= n:
+            raise ValueError(f"planning level index {raw_idx} out of bounds for n_levels={n}")
+        if idx not in resolved:
+            resolved.append(idx)
+    if not resolved:
+        raise ValueError("planning_levels sequence must not be empty")
+    return tuple(sorted(resolved))
+
+
 def _should_pool_level(out_shape: Tuple[int, ...], config: PbnMemoryHierarchyConfig, total_flat: int) -> bool:
     if len(out_shape) <= 1:
         return False
@@ -1703,7 +1764,7 @@ def build_pbn_system(
     auto_refresh_every: Optional[int] = None,
     prior_merge: Optional[str] = None,
     hier_config: Optional[PbnMemoryHierarchyConfig] = None,
-    latent_levels: Optional[Sequence[int]] = None,
+    latent_levels: Optional[Union[str, Sequence[int]]] = None,
     config_kwargs: Optional[Mapping[str, Any]] = None,
     key: PRNGKeyArray = jr.PRNGKey(0),
 ) -> PbnSystem:
@@ -1787,8 +1848,13 @@ def build_pbn_system(
         ),
         timescale_hint=float(max_horizon),
     )
+    resolved_lat_lvls = (
+        resolve_pbn_planning_levels(model, latent_levels, memory_scope=base_hcfg.memory_scope)
+        if latent_levels is not None
+        else None
+    )
     hier_state, levels, resolved_hcfg = init_pbn_memory_hierarchy(
-        model, latent_levels=latent_levels, config=base_hcfg, key=k_hier
+        model, latent_levels=resolved_lat_lvls, config=base_hcfg, key=k_hier
     )
     step_fn = make_pbn_hierarchy_step(optim, levels, resolved_hcfg)
     meta = {

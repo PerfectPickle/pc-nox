@@ -460,6 +460,7 @@ def make_soma_configs(config: SomaConfig) -> Tuple[GhgfConfig, ContinualAnchorCo
         obs_dim=config.obs_dim,
         action_dim=config.action_dim,
         target_dim=d_lat,
+        intero_dim=config.intero_dim,
         key_dim=d_lat,
         outcome_dim=d_lat,
     )
@@ -658,7 +659,7 @@ def soma_online_step(
         should_update=do_learn,
     )
 
-    # 6. Coverage-balanced episodic snippet storage of TRUE forward transitions (prev_obs, action_prev) -> z_curr
+    # 6. Coverage-balanced episodic snippet storage of TRUE forward transitions (prev_obs, action_prev) -> (z_curr, intero_t)
     obs_vec_curr = jnp.reshape(jnp.asarray(obs_t, dtype=jnp.float32), (cfg.obs_dim,))
     buf_next = push_and_maybe_store_snippet(
         rt.replay_buf,
@@ -668,6 +669,7 @@ def soma_online_step(
         summary_outcome=z_curr,
         config=buf_cfg,
         action=action_prev,
+        intero=i_tgt,
         surprise=pred_mse,
         should_store=has_prev,
         key=k_buf,
@@ -693,43 +695,52 @@ def soma_online_step(
                 w_ol = float(min(max(cfg.open_loop_replay_weight, 0.0), 1.0))
                 beta_r = float(cfg.nll_beta)
 
-                def _one_snippet(o_seq, a_seq, t_seq, is_v):
+                def _one_snippet(o_seq, a_seq, t_seq, i_seq, is_v):
                     st0 = m.ssm.init_state()
 
                     def _scan_tf(st, xs):
-                        o_k, a_k, t_k = xs
+                        o_k, a_k, t_k, i_k = xs
                         z_k = m.encode(o_k)
                         u_k = a_k if d_act > 0 else None
-                        st_n, _, ze_k, vz_k, _, _ = m.step_dynamics(st, z_k, u_k)
+                        st_n, _, ze_k, vz_k, ie_k, vi_k = m.step_dynamics(st, z_k, u_k)
                         wb = jax.lax.stop_gradient(vz_k ** beta_r) if beta_r > 0.0 else 1.0
                         nll = 0.5 * jnp.mean(wb * (((ze_k - t_k[None, :]) ** 2) / vz_k + jnp.log(vz_k)))
+                        if has_int:
+                            wbi = jax.lax.stop_gradient(vi_k ** beta_r) if beta_r > 0.0 else 1.0
+                            nll_i = 0.5 * jnp.mean(wbi * (((ie_k - i_k[None, :]) ** 2) / vi_k + jnp.log(vi_k)))
+                            nll = nll + float(cfg.intero_loss_weight) * nll_i
                         return st_n, nll
 
-                    _, tf_nlls = jax.lax.scan(_scan_tf, st0, (o_seq, a_seq, t_seq))
+                    _, tf_nlls = jax.lax.scan(_scan_tf, st0, (o_seq, a_seq, t_seq, i_seq))
                     sn_loss = jnp.mean(tf_nlls)
 
                     # True open-loop multi-step dreaming loss on the replayed snippet:
                     # starts from z_0 = encode(o_0) and feeds predicted mean z_hat_{k} forward!
+                    # Supervises BOTH latent z_hat AND interoception i_hat over all H dreamed steps!
                     if w_ol > 0.0 and int(cfg.snippet_len) >= 2:
                         z0 = m.encode(o_seq[0])
 
                         def _scan_ol(carry, xs):
                             st, z_cur = carry
-                            a_k, t_k = xs
+                            a_k, t_k, i_k = xs
                             u_k = a_k if d_act > 0 else None
-                            st_n, _, ze_k, vz_k, _, _ = m.step_dynamics(st, z_cur, u_k)
+                            st_n, _, ze_k, vz_k, ie_k, vi_k = m.step_dynamics(st, z_cur, u_k)
                             wb = jax.lax.stop_gradient(vz_k ** beta_r) if beta_r > 0.0 else 1.0
                             nll = 0.5 * jnp.mean(wb * (((ze_k - t_k[None, :]) ** 2) / vz_k + jnp.log(vz_k)))
+                            if has_int:
+                                wbi = jax.lax.stop_gradient(vi_k ** beta_r) if beta_r > 0.0 else 1.0
+                                nll_i = 0.5 * jnp.mean(wbi * (((ie_k - i_k[None, :]) ** 2) / vi_k + jnp.log(vi_k)))
+                                nll = nll + float(cfg.intero_loss_weight) * nll_i
                             z_pred_mean = jnp.mean(ze_k, axis=0)
                             return (st_n, z_pred_mean), nll
 
-                        _, ol_nlls = jax.lax.scan(_scan_ol, (st0, z0), (a_seq, t_seq))
+                        _, ol_nlls = jax.lax.scan(_scan_ol, (st0, z0), (a_seq, t_seq, i_seq))
                         sn_loss = (1.0 - w_ol) * sn_loss + w_ol * jnp.mean(ol_nlls)
 
                     return jnp.where(is_v, sn_loss, jnp.asarray(0.0, dtype=jnp.float32))
 
                 sn_losses = jax.vmap(_one_snippet)(
-                    batch.obs_seqs, batch.action_seqs, batch.target_seqs, batch.valid_mask
+                    batch.obs_seqs, batch.action_seqs, batch.target_seqs, batch.intero_seqs, batch.valid_mask
                 )
                 cls_loss = jnp.sum(sn_losses) / jnp.maximum(jnp.sum(batch.valid_mask.astype(jnp.float32)), 1.0)
 
@@ -920,7 +931,7 @@ def rollout_soma_single(
                 if d_act > 0
                 else jnp.concatenate([ssm_out.y, z_m], axis=0)
             )
-            z_pred, lvz, i_pred, lvi = mem(feat, z_m)
+            z_pred, lvz, i_pred, lvi = mem(feat, z_m, u_in)
             vz = jnp.exp(lvz)
             vi = jnp.exp(lvi)
             z_next = z_pred + float(stochastic_scale) * jnp.sqrt(vz) * eps_m

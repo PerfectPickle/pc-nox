@@ -34,6 +34,7 @@ from pc_nox.models.soma import (
     push_and_maybe_store_snippet,
     query_snippet_memory,
     reset_snippet_staging,
+    reset_soma_episode,
     rollout_soma_single,
     sample_replay_snippets,
     soma_online_step,
@@ -567,3 +568,71 @@ def test_soma_discrete_stratified_cem_zero_duplicate_bias_and_continuous_mppi():
     assert losses[-1] < losses[0]
     p_learned = jax.nn.softmax(habit.logits(z0))
     assert int(jnp.argmax(p_learned)) == 0
+
+
+def test_rollout_soma_single_matches_step_dynamics_with_film():
+    """Regression guard: 1-step rollout_soma_single MUST exactly match step_dynamics
+    including FiLM action modulation (`mem(feat, z_m, u_in)`)."""
+    cfg = SomaConfig(
+        obs_dim=6, action_dim=2, intero_dim=3,
+        num_modes=4, state_channels=6, n_ensemble=3, head_hidden_dim=16,
+    )
+    model = SomaModel(cfg, key=jr.PRNGKey(13))
+    st = model.ssm.init_state()
+    z0 = jr.normal(jr.PRNGKey(14), (6,))
+    u0 = jnp.array([0.7, -0.9], dtype=jnp.float32)
+
+    _, _, z_e, vz_e, i_e, vi_e = model.step_dynamics(st, z0, u0)
+    ro = rollout_soma_single(model, st, z0, u0[None, :])
+
+    assert float(jnp.max(jnp.abs(ro.z_particles[:, 0, :] - z_e))) < 1e-5
+    assert float(jnp.max(jnp.abs(ro.z_aleatoric_var[0] - jnp.mean(vz_e, axis=0)))) < 1e-5
+    assert float(jnp.max(jnp.abs(ro.intero_particles[:, 0, :] - i_e))) < 1e-5
+    assert float(jnp.max(jnp.abs(ro.intero_aleatoric_var[0] - jnp.mean(vi_e, axis=0)))) < 1e-5
+
+
+def test_soma_intero_openloop_snippet_replay_counterfactual_separation():
+    """Verify snippet replay stores and trains interoception open-loop so counterfactual
+    accelerate vs brake rollouts cleanly diverge over multi-step horizon H=4."""
+    cfg = SomaConfig(
+        obs_dim=4, action_dim=2, intero_dim=2,
+        num_modes=4, state_channels=6, n_ensemble=2, head_hidden_dim=24,
+        replay_every=4, replay_batch_size=4, replay_capacity=32, snippet_len=4,
+        open_loop_replay_weight=0.6, use_ghgf_gating=False, anchor_strength=0.0,
+    )
+    model = SomaModel(cfg, key=jr.PRNGKey(21))
+    optim = optax.adamw(5e-3)
+    rt = init_soma_runtime(model, optim)
+    step_jit = eqx.filter_jit(
+        lambda m, r, o, a, i, d, k: soma_online_step(
+            m, r, o, optim, action_prev=a, intero_t=i, done=d, learn=True, key=k
+        )
+    )
+
+    # Simple synthetic 1-D car kinematics: speed += 0.25 * accel, pos += 0.1 * steer
+    rng = jr.PRNGKey(22)
+    for ep in range(25):
+        rt = reset_soma_episode(model, rt)
+        speed = 0.5
+        pos = 0.0
+        u_prev = jnp.zeros((2,), dtype=jnp.float32)
+        for t in range(12):
+            rng, k_a, k_s = jr.split(rng, 3)
+            obs = jnp.array([pos, speed, jnp.sin(pos), jnp.cos(pos)], dtype=jnp.float32)
+            intero = jnp.array([speed, 1.0 - jnp.abs(pos)], dtype=jnp.float32)
+            done = (t == 11)
+            model, rt, _ = step_jit(model, rt, obs, u_prev, intero, done, k_s)
+            u_next = jr.uniform(k_a, (2,), minval=-1.0, maxval=1.0)
+            pos = float(jnp.clip(pos + 0.1 * u_next[0], -1.0, 1.0))
+            speed = float(jnp.clip(speed + 0.25 * u_next[1], 0.0, 1.5))
+            u_prev = u_next
+
+    assert int(jnp.sum(rt.replay_buf.valid)) > 0
+    assert float(jnp.max(jnp.abs(rt.replay_buf.intero_seqs))) > 0.1
+
+    # Counterfactual rollout from speed=0.5: gas (+0.8) must predict strictly higher speed than brake (-0.8)
+    z0 = jnp.array([0.0, 0.5, 0.0, 1.0], dtype=jnp.float32)
+    st0 = model.ssm.init_state()
+    ro_gas = rollout_soma_single(model, st0, z0, jnp.broadcast_to(jnp.array([0.0, 0.8]), (4, 2)))
+    ro_brk = rollout_soma_single(model, st0, z0, jnp.broadcast_to(jnp.array([0.0, -0.8]), (4, 2)))
+    assert float(ro_gas.intero_mean[-1, 0]) > float(ro_brk.intero_mean[-1, 0]) + 0.15

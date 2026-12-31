@@ -259,6 +259,7 @@ class SnippetBufferConfig:
     obs_dim: int = 16
     action_dim: int = 0
     target_dim: int = 16
+    intero_dim: int = 0
     key_dim: int = 16
     outcome_dim: int = 16
     dedup_key_threshold: float = 0.96
@@ -274,8 +275,8 @@ class SnippetBufferConfig:
             raise ValueError(f"snippet_len must be >= 1, got {self.snippet_len}")
         if self.obs_dim < 1 or self.target_dim < 1 or self.key_dim < 1 or self.outcome_dim < 1:
             raise ValueError("obs_dim, target_dim, key_dim, outcome_dim must be >= 1")
-        if self.action_dim < 0:
-            raise ValueError("action_dim must be >= 0")
+        if self.action_dim < 0 or self.intero_dim < 0:
+            raise ValueError("action_dim and intero_dim must be >= 0")
 
 
 class SnippetReplayBuffer(eqx.Module):
@@ -288,6 +289,7 @@ class SnippetReplayBuffer(eqx.Module):
     obs_seqs: Array       # (C, L, obs_dim)
     action_seqs: Array    # (C, L, max(action_dim, 1))
     target_seqs: Array    # (C, L, target_dim)
+    intero_seqs: Array    # (C, L, max(intero_dim, 1))
     keys: Array           # (C, key_dim) L2-normalized summary keys
     outcomes: Array       # (C, outcome_dim) L2-normalized outcome summaries
     raw_outcomes: Array   # (C, outcome_dim) unnormalized recalled targets
@@ -298,6 +300,7 @@ class SnippetReplayBuffer(eqx.Module):
     stage_obs: Array      # (L, obs_dim)
     stage_acts: Array     # (L, max(action_dim, 1))
     stage_tgts: Array     # (L, target_dim)
+    stage_interos: Array  # (L, max(intero_dim, 1))
     stage_fill: Array     # () int32 in [0, L]
 
 
@@ -316,6 +319,7 @@ class SampledSnippets(NamedTuple):
     obs_seqs: Array       # (B, L, obs_dim)
     action_seqs: Array    # (B, L, max(action_dim, 1))
     target_seqs: Array    # (B, L, target_dim)
+    intero_seqs: Array    # (B, L, max(intero_dim, 1))
     valid_mask: Array     # (B,) bool
 
 
@@ -333,10 +337,12 @@ def init_snippet_buffer(
     c = int(config.capacity)
     l = int(config.snippet_len)
     act_d = max(int(config.action_dim), 1)
+    int_d = max(int(config.intero_dim), 1)
     return SnippetReplayBuffer(
         obs_seqs=jnp.zeros((c, l, int(config.obs_dim)), dtype=dtype),
         action_seqs=jnp.zeros((c, l, act_d), dtype=dtype),
         target_seqs=jnp.zeros((c, l, int(config.target_dim)), dtype=dtype),
+        intero_seqs=jnp.zeros((c, l, int_d), dtype=dtype),
         keys=jnp.zeros((c, int(config.key_dim)), dtype=dtype),
         outcomes=jnp.zeros((c, int(config.outcome_dim)), dtype=dtype),
         raw_outcomes=jnp.zeros((c, int(config.outcome_dim)), dtype=dtype),
@@ -346,6 +352,7 @@ def init_snippet_buffer(
         stage_obs=jnp.zeros((l, int(config.obs_dim)), dtype=dtype),
         stage_acts=jnp.zeros((l, act_d), dtype=dtype),
         stage_tgts=jnp.zeros((l, int(config.target_dim)), dtype=dtype),
+        stage_interos=jnp.zeros((l, int_d), dtype=dtype),
         stage_fill=jnp.asarray(0, dtype=jnp.int32),
     )
 
@@ -354,12 +361,13 @@ def reset_snippet_staging(buf: SnippetReplayBuffer) -> SnippetReplayBuffer:
     """Clear the rolling snippet staging window on episode boundary (`done=True`)
     so cross-episode transitions are never stitched into one snippet."""
     return eqx.tree_at(
-        lambda b: (b.stage_obs, b.stage_acts, b.stage_tgts, b.stage_fill),
+        lambda b: (b.stage_obs, b.stage_acts, b.stage_tgts, b.stage_interos, b.stage_fill),
         buf,
         (
             jnp.zeros_like(buf.stage_obs),
             jnp.zeros_like(buf.stage_acts),
             jnp.zeros_like(buf.stage_tgts),
+            jnp.zeros_like(buf.stage_interos),
             jnp.asarray(0, dtype=jnp.int32),
         ),
     )
@@ -374,11 +382,12 @@ def push_and_maybe_store_snippet(
     config: SnippetBufferConfig,
     *,
     action: Optional[Array] = None,
+    intero: Optional[Array] = None,
     surprise: Union[float, Array] = 1.0,
     should_store: Union[bool, Array] = True,
     key: PRNGKeyArray = jr.PRNGKey(0),
 ) -> SnippetReplayBuffer:
-    """Push one `(obs, action, target)` frame into the contiguous staging window;
+    """Push one `(obs, action, target[, intero])` frame into the contiguous staging window;
     once `stage_fill >= snippet_len`, consider admitting the complete snippet
     using joint `(key, outcome)` deduplication + coverage-balanced reservoir storage.
     """
@@ -386,6 +395,7 @@ def push_and_maybe_store_snippet(
     c = int(config.capacity)
     l = int(config.snippet_len)
     act_d = max(int(config.action_dim), 1)
+    int_d = max(int(config.intero_dim), 1)
 
     o_vec = jax.lax.stop_gradient(jnp.reshape(jnp.asarray(obs, dtype=dtype), (int(config.obs_dim),)))
     t_vec = jax.lax.stop_gradient(jnp.reshape(jnp.asarray(target, dtype=dtype), (int(config.target_dim),)))
@@ -393,16 +403,22 @@ def push_and_maybe_store_snippet(
         a_vec = jax.lax.stop_gradient(jnp.reshape(jnp.asarray(action, dtype=dtype), (int(config.action_dim),)))
     else:
         a_vec = jnp.zeros((act_d,), dtype=dtype)
+    if config.intero_dim > 0 and intero is not None:
+        i_vec = jax.lax.stop_gradient(jnp.reshape(jnp.asarray(intero, dtype=dtype), (int(config.intero_dim),)))
+    else:
+        i_vec = jnp.zeros((int_d,), dtype=dtype)
 
     # Shift rolling staging window left by 1 and append newest frame
     if l == 1:
         st_obs = o_vec[None, :]
         st_act = a_vec[None, :]
         st_tgt = t_vec[None, :]
+        st_int = i_vec[None, :]
     else:
         st_obs = jnp.concatenate([buf.stage_obs[1:], o_vec[None, :]], axis=0)
         st_act = jnp.concatenate([buf.stage_acts[1:], a_vec[None, :]], axis=0)
         st_tgt = jnp.concatenate([buf.stage_tgts[1:], t_vec[None, :]], axis=0)
+        st_int = jnp.concatenate([buf.stage_interos[1:], i_vec[None, :]], axis=0)
     fill_next = jnp.minimum(buf.stage_fill + jnp.asarray(1, dtype=jnp.int32), jnp.asarray(l, dtype=jnp.int32))
     snippet_ready = fill_next >= jnp.asarray(l, dtype=jnp.int32)
     gate = snippet_ready & jnp.asarray(should_store, dtype=jnp.bool_)
@@ -449,6 +465,7 @@ def push_and_maybe_store_snippet(
         obs_seqs=jnp.where(do_write, buf.obs_seqs.at[slot].set(st_obs), buf.obs_seqs),
         action_seqs=jnp.where(do_write, buf.action_seqs.at[slot].set(st_act), buf.action_seqs),
         target_seqs=jnp.where(do_write, buf.target_seqs.at[slot].set(st_tgt), buf.target_seqs),
+        intero_seqs=jnp.where(do_write, buf.intero_seqs.at[slot].set(st_int), buf.intero_seqs),
         keys=jnp.where(do_write, buf.keys.at[slot].set(k_norm), buf.keys),
         outcomes=jnp.where(do_write, buf.outcomes.at[slot].set(out_norm), buf.outcomes),
         raw_outcomes=jnp.where(do_write, buf.raw_outcomes.at[slot].set(out_raw), buf.raw_outcomes),
@@ -458,6 +475,7 @@ def push_and_maybe_store_snippet(
         stage_obs=st_obs,
         stage_acts=st_act,
         stage_tgts=st_tgt,
+        stage_interos=st_int,
         stage_fill=fill_next,
     )
 
@@ -495,6 +513,7 @@ def sample_replay_snippets(
         obs_seqs=buf.obs_seqs[idxs],
         action_seqs=buf.action_seqs[idxs],
         target_seqs=buf.target_seqs[idxs],
+        intero_seqs=buf.intero_seqs[idxs],
         valid_mask=buf.valid[idxs] & has_any,
     )
 

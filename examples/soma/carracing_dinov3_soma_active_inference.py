@@ -30,7 +30,6 @@ os.environ.setdefault("XLA_FLAGS", "--xla_gpu_autotune_level=0 --xla_gpu_enable_
 os.environ.setdefault("XLA_PYTHON_CLIENT_PREALLOCATE", "false")
 
 import argparse
-from collections import deque
 from contextlib import redirect_stderr, redirect_stdout
 from datetime import datetime
 from pathlib import Path
@@ -66,6 +65,7 @@ from _carracing_viz import (
 
 from pc_nox.models.graph import (
     BayesianContinuousHabitualPolicyConfig,
+    BayesianHeadConfig,
     act_bayesian_continuous_habitual_policy,
     init_bayesian_continuous_habitual_policy,
     update_bayesian_continuous_habitual_policy,
@@ -338,9 +338,19 @@ def run(args: argparse.Namespace, run_dir: Path) -> None:
 
     # 3. Pure-DINOv3 System-1 Continuous Squashed-Gaussian AWR Habitual Policy
     # Belief = [z_pol (176), z_wm_delta (64), intero (3)] = 243 dims (ZERO raw RGB pixels!)
+    # Explicitly use diagonal conjugate Bayesian critic (matching PBN's rock-solid high-D critic;
+    # avoids dense 244x244 Sherman-Morrison overfitting under continual forgetting!)
     belief_dim = pol_projector.out_dim + wm_projector.out_dim + 3
     value_horizons = (5, 20, 40)
     max_val_h = max(value_horizons)
+    critic_cfg = BayesianHeadConfig(
+        cov_mode="diagonal",
+        prior_precision=max(2.0, 0.05 * belief_dim),
+        bias_prior_precision=1.0,
+        forgetting=0.998,
+        adaptive_forgetting=True,
+        forgetting_min=0.994,
+    )
     cpol_cfg_in = BayesianContinuousHabitualPolicyConfig(
         horizons=value_horizons,
         hidden_dim=64,
@@ -354,7 +364,7 @@ def run(args: argparse.Namespace, run_dir: Path) -> None:
         grad_accum=4,
         ema_decay=0.995,
         kl_ema_coef=0.15,
-        kl_prior_coef=0.020,
+        kl_prior_coef=float(args.kl_prior_coef),
         prior_raw_u=(0.0, 0.35),
         prior_std=1.0,
         entropy_coef=0.005,
@@ -362,6 +372,7 @@ def run(args: argparse.Namespace, run_dir: Path) -> None:
         awr_temperature=0.7,
         awr_max_weight=10.0,
         natural_grad=True,
+        critic_config=critic_cfg,
     )
     cpol_state, cpol_optim, cpol_cfg = init_bayesian_continuous_habitual_policy(
         None, PEDAL_DIM, feature_dim=belief_dim, config=cpol_cfg_in, key=k_pol
@@ -379,7 +390,7 @@ def run(args: argparse.Namespace, run_dir: Path) -> None:
     print(
         f"Trainable online params: SOMA={soma_params:,d} + Policy={pol_params:,d} = "
         f"{soma_params + pol_params:,d} (DINOv3 frozen, detached_probe={probe_params:,d}, "
-        f"belief_dim={belief_dim}, img={args.img_size}x{args.img_size})"
+        f"belief_dim={belief_dim}, critic_cov={cpol_cfg.critic_config.cov_mode}, img={args.img_size}x{args.img_size})"
     )
 
     intero_pref = jnp.array([1.4, 0.9, 1.0], dtype=jnp.float32)
@@ -457,8 +468,22 @@ def run(args: argparse.Namespace, run_dir: Path) -> None:
             jnp.arctanh(jnp.clip(pedal_exec, -0.95, 0.95)),
             raw_u,
         )
+        beh_mu = jnp.where(
+            w_blend > 1e-4,
+            jnp.arctanh(jnp.clip((1.0 - w_blend) * mean_pedal + w_blend * plan_u, -0.95, 0.95)),
+            mu_t,
+        )
+        beh_std = std_t * noise_scale
         car_a = pedal_to_car_action(pedal_exec)
-        return cp_n, phi_t, mu_t, raw_u_exec, std_t, v_t, pedal_exec, plan_u, car_a
+        return cp_n, phi_t, beh_mu, raw_u_exec, beh_std, v_t, pedal_exec, plan_u, car_a
+
+    @eqx.filter_jit
+    def eval_value_jit(cp, z_pol, z_delta, int_j):
+        feat = jnp.concatenate([z_pol, z_delta, int_j], axis=0)
+        _, _, _, _, _, v_end, _ = act_bayesian_continuous_habitual_policy(
+            cp, None, features=feat, config=cpol_cfg, key=jr.PRNGKey(0), update_norm=False, greedy=True
+        )
+        return v_end
 
     @eqx.filter_jit
     def act_and_plan_eval_jit(cp, sm, rt, z_pol, z_delta, int_j, w_blend, do_plan, cached_plan_u, k):
@@ -545,16 +570,8 @@ def run(args: argparse.Namespace, run_dir: Path) -> None:
 
     plan_every = max(1, int(args.plan_every))
     delib_thresh = float(args.delib_plan_threshold)
-    disc_vec = {h: np.power(0.99, np.arange(h, dtype=np.float32)) for h in value_horizons}
-
-    def _compute_rets(rew_list) -> jnp.ndarray:
-        arr = np.asarray(rew_list, dtype=np.float32)
-        n = len(arr)
-        out = np.empty((len(value_horizons),), dtype=np.float32)
-        for idx_h, h in enumerate(value_horizons):
-            k_n = min(h, n)
-            out[idx_h] = float(np.dot(arr[:k_n], disc_vec[h][:k_n]))
-        return jnp.asarray(out, dtype=jnp.float32)
+    gamma_td = 0.99
+    disc_vec = {h: np.power(gamma_td, np.arange(h, dtype=np.float32)) for h in value_horizons}
 
     viewer = LiveFrameViewer(enabled=bool(args.render_eval))
     train_history: List[Dict[str, Any]] = []
@@ -570,7 +587,7 @@ def run(args: argparse.Namespace, run_dir: Path) -> None:
         )
         dom_tag = "DR" if domain_randomize else "ORIG"
         dom_sfx = "_dr" if domain_randomize else ""
-        rets, speeds_all, ontracks_all = [], [], []
+        rets, speeds_all, ontracks_all, actions_all = [], [], [], []
         video_frames: List[np.ndarray] = []
         imag_frames: List[np.ndarray] = []
         patch_frames: List[np.ndarray] = []
@@ -616,6 +633,7 @@ def run(args: argparse.Namespace, run_dir: Path) -> None:
                         imag_frames.append(make_probe_imagination_strip(rgb42, np.asarray(rec0_np), np.asarray(im_h_np)))
 
                 car_a = np.asarray(car_a_j)
+                actions_all.append(car_a)
                 obs_np, int_np, raw_r, _, term, trunc, spd, rgbs = eval_env.step(car_a)
                 ep_ret += raw_r
                 speeds_all.append(spd)
@@ -763,9 +781,14 @@ def run(args: argparse.Namespace, run_dir: Path) -> None:
             if ol_mses_h is not None
             else ""
         )
+        act_str = ""
+        if actions_all:
+            aa = np.asarray(actions_all, dtype=np.float32)
+            am, asd = np.mean(aa, axis=0), np.std(aa, axis=0)
+            act_str = f" | act[st/g/b]=({am[0]:+.2f}±{asd[0]:.2f}, {am[1]:.2f}±{asd[1]:.2f}, {am[2]:.2f}±{asd[2]:.2f})"
         print(
             f"  [EVAL ep{ep_completed:03d} {dom_tag}] mean_return={mean_r:+6.1f} {[round(r, 1) for r in rets]} | "
-            f"speed={mean_spd:4.1f} | on_track={mean_ot:.2f} | soma_lat_mse={mean_lm:.4f}{ol_str}",
+            f"speed={mean_spd:4.1f} | on_track={mean_ot:.2f} | soma_lat_mse={mean_lm:.4f}{act_str}{ol_str}",
             flush=True,
         )
         for sp in saved_paths:
@@ -814,12 +837,13 @@ def run(args: argparse.Namespace, run_dir: Path) -> None:
         )
         global_step += 1
 
-        phi_hist: deque = deque()
-        raw_u_hist: deque = deque()
-        v_hist: deque = deque()
-        mu_hist: deque = deque()
-        std_hist: deque = deque()
-        rew_hist: deque = deque()
+        ep_phis: List[Any] = []
+        ep_raw_us: List[Any] = []
+        ep_mus: List[Any] = []
+        ep_stds: List[Any] = []
+        ep_rews: List[float] = []
+        ep_vals: List[np.ndarray] = []
+        next_to_update = 0
 
         ep_ret = 0.0
         lat_mse_sum = jnp.asarray(0.0, dtype=jnp.float32)
@@ -828,6 +852,7 @@ def run(args: argparse.Namespace, run_dir: Path) -> None:
         last_delib = m0["deliberation_drive"]
         cached_plan = jnp.zeros((PEDAL_DIM,), dtype=jnp.float32)
         ep_steps = 0
+        term = False
 
         # Smooth EFE blend warmup + exploration noise decay + gas-prior annealing (matches PBN CarRacing!)
         efe_ramp = min(1.0, max(0, ep - int(args.efe_warmup_ep)) / 20.0) if float(args.efe_blend) > 0.0 else 0.0
@@ -844,6 +869,34 @@ def run(args: argparse.Namespace, run_dir: Path) -> None:
         )
         prior_raw_u_j = jnp.asarray((0.0, 0.35 * p_frac), dtype=jnp.float32)
 
+        def _learn_transition(ti: int, *, episode_end: bool = False, terminated_ep: bool = False) -> None:
+            nonlocal cpol_state
+            n_tr = len(ep_rews)
+            tg = np.empty((len(value_horizons),), dtype=np.float32)
+            for hi, h in enumerate(value_horizons):
+                n_s = min(h, n_tr - ti) if episode_end else h
+                disc_r = float(np.dot(np.asarray(ep_rews[ti : ti + n_s], dtype=np.float32), disc_vec[h][:n_s]))
+                b_idx = ti + n_s
+                if (not episode_end) or (b_idx < n_tr):
+                    v_boot = float(ep_vals[b_idx][hi])
+                elif not terminated_ep:
+                    v_boot = float(ep_vals[b_idx][hi])
+                else:
+                    v_boot = 0.0
+                tg[hi] = disc_r + (gamma_td ** n_s) * v_boot
+            cpol_state = upd_pol_jit(
+                cpol_state,
+                ep_phis[ti],
+                ep_raw_us[ti],
+                jnp.asarray(tg, dtype=jnp.float32),
+                jnp.asarray(ep_vals[ti], dtype=jnp.float32),
+                ep_mus[ti],
+                ep_stds[ti],
+                kl_prior_j,
+                prior_raw_u_j,
+            )
+            ep_phis[ti] = ep_raw_us[ti] = ep_mus[ti] = ep_stds[ti] = None
+
         for t in range(int(args.max_steps)):
             periodic_pl = jnp.asarray(efe_active and (t % plan_every == 0), dtype=jnp.bool_)
             do_pl = periodic_pl | (
@@ -854,23 +907,18 @@ def run(args: argparse.Namespace, run_dir: Path) -> None:
                 cpol_state, soma, soma_rt, z_pol, z_delta, int_j, w_blend_j, do_pl, cached_plan,
                 noise_scale_j, jr.PRNGKey(100000 + global_step),
             )
-            car_a = np.asarray(car_a_j)
+            car_a, v_t_np = jax.device_get((car_a_j, v_t))
+            car_a = np.asarray(car_a)
+            ep_phis.append(phi_t)
+            ep_raw_us.append(raw_u)
+            ep_mus.append(mu_t)
+            ep_stds.append(std_t)
+            ep_vals.append(np.asarray(v_t_np, dtype=np.float32))
 
-            # Overlap async policy update on GPU while CPU runs Box2D env.step!
-            if len(rew_hist) >= max_val_h:
-                rets_j = _compute_rets(rew_hist)
-                cpol_state = upd_pol_jit(
-                    cpol_state,
-                    phi_hist.popleft(),
-                    raw_u_hist.popleft(),
-                    rets_j,
-                    v_hist.popleft(),
-                    mu_hist.popleft(),
-                    std_hist.popleft(),
-                    kl_prior_j,
-                    prior_raw_u_j,
-                )
-                rew_hist.popleft()
+            # Overlap async n-step TD bootstrapped policy update on GPU while CPU runs Box2D env.step!
+            while next_to_update + max_val_h <= t:
+                _learn_transition(next_to_update, episode_end=False)
+                next_to_update += 1
 
             t_e0 = time.perf_counter()
             obs_np, int_np, raw_r, shaped_r, term, trunc, _, _ = env.step(car_a)
@@ -899,32 +947,22 @@ def run(args: argparse.Namespace, run_dir: Path) -> None:
             delib_sum = delib_sum + m["deliberation_drive"]
             last_delib = m["deliberation_drive"]
             ep_steps += 1
-
-            phi_hist.append(phi_t)
-            raw_u_hist.append(raw_u)
-            v_hist.append(v_t)
-            mu_hist.append(mu_t)
-            std_hist.append(std_t)
-            rew_hist.append(shaped_r)
+            ep_rews.append(shaped_r)
 
             global_step += 1
             if done_ep:
+                if not term:
+                    v_end = np.asarray(eval_value_jit(cpol_state, z_pol, z_delta, int_j), dtype=np.float32)
+                else:
+                    v_end = np.zeros((len(value_horizons),), dtype=np.float32)
+                ep_vals.append(v_end)
                 break
 
-        while rew_hist:
-            rets_j = _compute_rets(rew_hist)
-            cpol_state = upd_pol_jit(
-                cpol_state,
-                phi_hist.popleft(),
-                raw_u_hist.popleft(),
-                rets_j,
-                v_hist.popleft(),
-                mu_hist.popleft(),
-                std_hist.popleft(),
-                kl_prior_j,
-                prior_raw_u_j,
-            )
-            rew_hist.popleft()
+        if len(ep_vals) <= len(ep_rews):
+            ep_vals.append(ep_vals[-1] if ep_vals else np.zeros((len(value_horizons),), dtype=np.float32))
+        while next_to_update < len(ep_rews):
+            _learn_transition(next_to_update, episode_end=True, terminated_ep=term)
+            next_to_update += 1
 
         if ep == 1:
             t_steady_start = time.perf_counter()
@@ -932,12 +970,14 @@ def run(args: argparse.Namespace, run_dir: Path) -> None:
         train_returns.append(ep_ret)
         lm_f, pg_f, dl_f = jax.device_get((lat_mse_sum, pg_sum, delib_sum))
         inv_s = 1.0 / max(ep_steps, 1)
+        v_mean = float(np.mean([np.mean(v) for v in ep_vals[:ep_steps]])) if ep_steps > 0 else 0.0
         avg10 = float(np.mean(train_returns[-10:]))
         train_history.append(
             {
                 "episode": int(ep),
                 "return": float(ep_ret),
                 "avg10": avg10,
+                "v_mean": v_mean,
                 "soma_mse": float(lm_f) * inv_s,
                 "plasticity_gain": float(pg_f) * inv_s,
                 "deliberation": float(dl_f) * inv_s,
@@ -953,7 +993,7 @@ def run(args: argparse.Namespace, run_dir: Path) -> None:
                 sps_str = f"{global_step / elapsed:5.1f} st/s (compile)"
             tag = " [NOISY-TV]" if in_noisy_tv else (" [SHIFT]" if (args.domain_shift_ep > 0 and ep >= args.domain_shift_ep) else "")
             print(
-                f"ep {ep:3d}/{args.episodes} | ret={ep_ret:+6.1f} | avg10={avg10:+6.1f} | "
+                f"ep {ep:3d}/{args.episodes} | ret={ep_ret:+6.1f} | avg10={avg10:+6.1f} | V={v_mean:+5.2f} | "
                 f"soma_mse={float(lm_f)*inv_s:.4f} | soma_pg={float(pg_f)*inv_s:.2f} | "
                 f"delib={float(dl_f)*inv_s:.2f} | {sps_str}{tag}",
                 flush=True,
@@ -1017,8 +1057,8 @@ def parse_args() -> argparse.Namespace:
     p.add_argument("--delib-plan-threshold", type=float, default=0.35)
     p.add_argument("--w-ambiguity", type=float, default=0.0, help="Aleatoric ambiguity weight (0.0 avoids braking bias on CarRacing)")
     p.add_argument("--w-epistemic-ig", type=float, default=0.0, help="Epistemic BALD IG weight (0.0 for dense-reward CarRacing)")
-    p.add_argument("--explore-noise-end", type=float, default=0.35, help="Final continuous exploration noise multiplier after decay")
-    p.add_argument("--explore-decay-episodes", type=int, default=200, help="Episodes to anneal explore noise 1.0 -> explore-noise-end")
+    p.add_argument("--explore-noise-end", type=float, default=0.65, help="Final continuous exploration noise multiplier after decay (matches PBN)")
+    p.add_argument("--explore-decay-episodes", type=int, default=150, help="Episodes to anneal explore noise 1.0 -> explore-noise-end")
     p.add_argument("--kl-prior-coef", type=float, default=0.020, help="Initial gas-prior KL weight")
     p.add_argument("--kl-prior-coef-end", type=float, default=0.002, help="Final annealed gas-prior KL weight")
     p.add_argument("--prior-decay-episodes", type=int, default=150, help="Episodes to anneal gas prior (0.35->0.0) & kl-prior-coef")

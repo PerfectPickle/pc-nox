@@ -128,7 +128,14 @@ def preprocess_frame_rgb01(frame: np.ndarray, img_size: int = 96) -> np.ndarray:
     return np.transpose(ds, (2, 0, 1)).astype(np.float32)
 
 
-def estimate_on_track(frame: np.ndarray) -> float:
+def estimate_on_track(frame: np.ndarray, env: Optional[Any] = None) -> float:
+    """Domain-invariant proprioceptive road-contact fraction via Box2D wheel tiles
+    (4-wheel tire-on-asphalt contact in [0, 1]; immune to `domain_randomize=True` color swaps)."""
+    if env is not None:
+        car = getattr(getattr(env, "unwrapped", env), "car", None)
+        wheels = getattr(car, "wheels", None) if car is not None else None
+        if wheels:
+            return float(np.mean([len(getattr(w, "tiles", ())) > 0 for w in wheels]))
     patch = frame[52:64, 40:56].astype(np.float32) / 255.0
     is_grass = (patch[:, :, 1] > patch[:, :, 0] + 0.08) & (patch[:, :, 1] > patch[:, :, 2] + 0.08)
     return float(1.0 - np.mean(is_grass))
@@ -170,7 +177,7 @@ class CarRacingWrapper:
         for _ in range(12):
             frame, _, _, _, _ = self.env.step(noop)
         obs = preprocess_frame_rgb01(frame, self.img_size)
-        intero = np.asarray([0.0, 0.0, estimate_on_track(frame)], dtype=np.float32)
+        intero = np.asarray([0.0, 0.0, estimate_on_track(frame, self.env)], dtype=np.float32)
         return obs, intero
 
     def step(
@@ -204,7 +211,7 @@ class CarRacingWrapper:
             truncated = True
 
         mean_speed = float(np.mean(speeds)) if speeds else 0.0
-        on_track = estimate_on_track(frame)
+        on_track = estimate_on_track(frame, self.env)
         intero = np.asarray(
             [
                 float(np.clip(raw_reward / 5.0, -0.5, 1.5)),

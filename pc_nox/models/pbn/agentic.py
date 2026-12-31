@@ -46,6 +46,7 @@ import equinox as eqx
 import jax
 import jax.numpy as jnp
 import jax.random as jr
+import numpy as np
 from jaxtyping import Array, PRNGKeyArray
 
 from pc_nox.memory.product_key import query_product_key_memory
@@ -726,12 +727,93 @@ def compute_pbn_efe(
     )
 
 
+def compute_pbn_system2_trust(
+    surprise_z: Any,
+    *,
+    surprise_threshold: float = 3.0,
+    min_trust: float = 0.15,
+    slope: float = 1.5,
+) -> Array:
+    r"""Precision-weighted System-2 world-model trust under OOD surprise spikes.
+
+    Computes a smooth $C^\infty$ trust weight in `[min_trust, 1.0]`:
+    $$w_{\text{S2}}(z) = w_{\min} + (1 - w_{\min}) \, \sigma\!\big(-k\,(z - z_{\text{th}})\big),$$
+    so normal in-distribution surprise ($z \ll z_{\text{th}}$) keeps full System-2
+    influence ($w_{\text{S2}} \approx 1$), while extreme OOD world-model error
+    ($z > z_{\text{th}}$) smoothly damps System-2 overrides and habit distillation
+    back toward the anchored System-1 policy. Non-finite `surprise_z` falls back
+    safely to `min_trust`.
+    """
+    z = jnp.asarray(surprise_z, dtype=jnp.float32)
+    lo = float(min(max(min_trust, 0.0), 1.0))
+    th = float(surprise_threshold)
+    k = max(float(slope), 1e-4)
+    logit = jnp.clip(-k * (z - th), -40.0, 40.0)
+    raw = lo + (1.0 - lo) * jax.nn.sigmoid(logit)
+    return jnp.where(jnp.isfinite(z), raw, jnp.asarray(lo, dtype=jnp.float32))
+
+
+def _colored_noise_cholesky(horizon: int, beta: float) -> Array:
+    r"""Static Wiener–Khinchin Toeplitz Cholesky factor $A_\rho \in \mathbb{R}^{H\times H}$
+    for $1/f^\beta$ colored noise (iCEM / dsCEM M1) with exact unit marginal variance."""
+    h_int = int(horizon)
+    b = max(float(beta), 0.0)
+    if h_int <= 1 or b <= 0.0:
+        return jnp.eye(max(h_int, 1), dtype=jnp.float32)
+    n_fft = max(64, 4 * h_int)
+    freqs = np.fft.rfftfreq(n_fft)
+    f_safe = np.maximum(freqs, freqs[1])
+    psd = 1.0 / (f_safe ** b)
+    acf = np.fft.irfft(psd, n=n_fft)[:h_int]
+    acf = acf / max(float(acf[0]), 1e-12)
+    idx = np.arange(h_int)
+    corr = acf[np.abs(idx[:, None] - idx[None, :])]
+    # Tiny ridge guarantees strict positive-definiteness for arbitrary beta >= 0
+    corr = (1.0 - 1e-4) * corr + 1e-4 * np.eye(h_int, dtype=np.float64)
+    chol = np.linalg.cholesky(corr)
+    row_norms = np.sqrt(np.maximum(np.sum(chol * chol, axis=1, keepdims=True), 1e-12))
+    chol = chol / row_norms
+    return jnp.asarray(chol, dtype=jnp.float32)
+
+
+def _sample_colored_antithetic(
+    key: PRNGKeyArray,
+    n_draw: int,
+    horizon: int,
+    act_dim: int,
+    a_rho: Array,
+    *,
+    antithetic: bool = True,
+) -> Array:
+    """Draw `(n_draw, horizon, act_dim)` unit-variance colored-noise action perturbations."""
+    n = int(n_draw)
+    if n <= 0:
+        return jnp.zeros((0, int(horizon), int(act_dim)), dtype=jnp.float32)
+    if antithetic and n >= 2:
+        half = n // 2
+        z_half = jr.normal(key, (half, int(horizon), int(act_dim)), dtype=jnp.float32)
+        if n % 2 == 0:
+            z = jnp.concatenate([z_half, -z_half], axis=0)
+        else:
+            z_ext = jr.normal(jr.fold_in(key, 1), (1, int(horizon), int(act_dim)), dtype=jnp.float32)
+            z = jnp.concatenate([z_half, -z_half, z_ext], axis=0)
+    else:
+        z = jr.normal(key, (n, int(horizon), int(act_dim)), dtype=jnp.float32)
+    return jnp.einsum("ht,nta->nha", a_rho, z)
+
+
+def _sanitize_efe(raw_efe: Array) -> Array:
+    """Replace non-finite EFE entries with a large finite penalty before sorting/weighting."""
+    g = jnp.asarray(raw_efe, dtype=jnp.float32)
+    return jnp.where(jnp.isfinite(g), g, jnp.asarray(1e9, dtype=jnp.float32))
+
+
 def _solve_discrete_efe_plan(
     eval_sequences: Callable[[Array, PRNGKeyArray], Any],
     *,
     num_actions: int,
     horizon: int,
-    beta: float,
+    beta: Any,
     max_exact_policies: int,
     n_cem_samples: int,
     n_cem_elites: int,
@@ -770,20 +852,23 @@ def _solve_discrete_efe_plan(
             )(step_keys, logits).T  # (N, H)
             seqs = jnp.where(st_cem.initialized, sampled.at[0].set(st_cem.prev_best_seq), sampled)
             efes = eval_sequences(seqs, ke)
-            elite_idx = jnp.argsort(efes.total_efe)[: min(int(n_cem_elites), int(n_cem_samples))]
+            g_safe = _sanitize_efe(efes.total_efe)
+            elite_idx = jnp.argsort(g_safe)[: min(int(n_cem_elites), int(n_cem_samples))]
             elites = seqs[elite_idx]  # (E, H)
             elite_oh = jax.nn.one_hot(elites, n_act, dtype=jnp.float32)  # (E, H, A)
             probs = 0.5 * probs + 0.5 * jnp.mean(elite_oh, axis=0)
             probs = jnp.clip(probs, 0.02, 1.0)
             probs = probs / jnp.sum(probs, axis=-1, keepdims=True)
-        best_i = jnp.argmin(efes.total_efe)
+        best_i = jnp.argmin(_sanitize_efe(efes.total_efe))
         next_cem = DiscreteCEMState(
             proposal_probs=probs,
             prev_best_seq=seqs[best_i],
             initialized=jnp.asarray(True),
         )
 
-    log_q_pi = -float(beta) * efes.total_efe
+    g_all = _sanitize_efe(efes.total_efe)
+    beta_j = jnp.asarray(beta, dtype=jnp.float32)
+    log_q_pi = -beta_j * (g_all - jnp.min(g_all))
     if habit_logits is not None:
         hl = jnp.asarray(habit_logits, dtype=log_q_pi.dtype)
         log_q_pi = log_q_pi + hl[seqs[:, 0]]
@@ -792,12 +877,12 @@ def _solve_discrete_efe_plan(
     q_a0 = jnp.matmul(q_pi, first_oh, precision=_HI)
     q_a0 = q_a0 / jnp.maximum(jnp.sum(q_a0), 1e-8)
 
-    mean_efe = jnp.mean(efes.total_efe)
+    mean_efe = jnp.mean(g_all)
     act_counts = jnp.sum(first_oh, axis=0)
-    act_sums = jnp.matmul(efes.total_efe, first_oh, precision=_HI)
+    act_sums = jnp.matmul(g_all, first_oh, precision=_HI)
     action_efe = jnp.where(act_counts > 0.0, act_sums / jnp.maximum(act_counts, 1.0), mean_efe)
 
-    best_idx = jnp.argmin(efes.total_efe)
+    best_idx = jnp.argmin(g_all)
     best_seq = seqs[best_idx]
     best_efe = jax.tree_util.tree_map(lambda a: a[best_idx], efes)
     chosen = (
@@ -823,36 +908,218 @@ def _solve_continuous_efe_plan(
     beta_elite: Optional[float],
     min_std: float,
     ema_alpha: float,
+    noise_beta: float = 1.5,
+    antithetic: bool = True,
+    elite_keep_frac: float = 0.3,
+    adaptive_temp: bool = True,
+    return_mode: str = "mppi_mean",
+    init_elites: Optional[Array] = None,
+    n_centers: int = 1,
+    init_centers: Optional[Array] = None,
+    cbo_alpha: float = 6.0,
+    cbo_drift: float = 0.4,
+    cbo_diffusion: float = 0.35,
+    grad_refine_steps: int = 0,
+    grad_step_size: float = 0.1,
+    grad_clip_norm: float = 1.0,
+    eval_scalar_fn: Optional[Callable[[Array], Array]] = None,
     key: PRNGKeyArray,
 ) -> Tuple[Array, Array, Array, Array, Any]:
-    """Shared bounded pure-JAX CEM / MPPI-weighted continuous EFE solver."""
-    h_int = int(horizon)
+    r"""Shared pure-JAX MPPI-iCEM / CBO-MPPI / opt-in GradCEM continuous EFE solver.
+
+    Combines:
+      1. **Colored-noise temporal correlation** ($1/f^\beta$ Toeplitz Cholesky
+         $A_\rho$, iCEM / dsCEM M1) + **antithetic paired sampling** ($\pm \epsilon$)
+         for smooth, variance-reduced low-sample exploration.
+      2. **Inner-iteration & warm-start elite memory** (`elite_keep_frac`,
+         `init_elites`) so strong trajectories are never discarded.
+      3. **Scale-normalised MPPI Boltzmann weighting** (`adaptive_temp=True`)
+         invariant to task EFE scaling and safe against non-finite rollouts.
+      4. **Multi-center CBO-MPPI free-energy optimization** (`n_centers > 1`;
+         Inoue, Huang & Kalise, 2026) escaping multi-modal local basins via
+         per-center log-sum-exp free energy and consensus drift/diffusion.
+      5. **Opt-in GradCEM refinement** (`grad_refine_steps > 0`, Bharadhwaj et al.,
+         2020) applying clipped action gradients to the top elites only.
+    """
+    h_int = max(1, int(horizon))
     act_dim = int(action_dim)
     low = jnp.asarray(action_low, dtype=jnp.float32)
-    high = jnp.asarray(action_high, dtype=jnp.float32)
+    high = jnp.maximum(jnp.asarray(action_high, dtype=jnp.float32), low)
     mean = (
-        jnp.zeros((h_int, act_dim), dtype=jnp.float32)
+        jnp.clip(jnp.zeros((h_int, act_dim), dtype=jnp.float32), low, high)
         if init_mean is None
-        else jnp.broadcast_to(jnp.asarray(init_mean, dtype=jnp.float32), (h_int, act_dim))
+        else jnp.clip(jnp.broadcast_to(jnp.asarray(init_mean, dtype=jnp.float32), (h_int, act_dim)), low, high)
     )
-    std = jnp.broadcast_to(jnp.asarray(init_std, dtype=jnp.float32), (h_int, act_dim))
+    std = jnp.maximum(
+        jnp.broadcast_to(jnp.asarray(init_std, dtype=jnp.float32), (h_int, act_dim)),
+        float(min_std),
+    )
+    a_rho = _colored_noise_cholesky(h_int, noise_beta)
+    iters = max(1, int(n_iters))
+    n_c = max(1, int(n_centers))
 
-    iter_keys = jr.split(key, max(1, int(n_iters)))
+    # --- Path A: Multi-Center Consensus-Based Optimization MPPI (CBO-MPPI) ---
+    if n_c > 1:
+        l_per_c = max(2, int(n_samples) // n_c)
+        k_init, k_loop = jr.split(key)
+        if init_centers is not None and init_centers.shape == (n_c, h_int, act_dim):
+            centers = jnp.clip(jnp.asarray(init_centers, dtype=jnp.float32), low, high)
+        else:
+            c_noise = _sample_colored_antithetic(
+                k_init, n_c - 1, h_int, act_dim, a_rho, antithetic=antithetic
+            )
+            extra_c = jnp.clip(mean[None, :, :] + (1.25 * std[None, :, :]) * c_noise, low, high)
+            centers = jnp.concatenate([mean[None, :, :], extra_c], axis=0)
+
+        beta_eff = float(beta_elite) if (beta_elite is not None and float(beta_elite) > 0.0) else 4.0
+        iter_keys = jr.split(k_loop, iters)
+        mppi_seq = mean
+        best_seq = mean
+        best_efe = None
+
+        for i in range(iters):
+            ks, ke, kd = jr.split(iter_keys[i], 3)
+            c_keys = jr.split(ks, n_c)
+
+            def _sample_center(c_m, c_k):
+                eps = _sample_colored_antithetic(
+                    c_k, l_per_c - 1, h_int, act_dim, a_rho, antithetic=antithetic
+                )
+                pert = jnp.clip(c_m[None, :, :] + std[None, :, :] * eps, low, high)
+                return jnp.concatenate([c_m[None, :, :], pert], axis=0)
+
+            cand_3d = jax.vmap(_sample_center)(centers, c_keys)  # (n_c, L, H, A)
+            flat_cand = jnp.reshape(cand_3d, (n_c * l_per_c, h_int, act_dim))
+            efes = eval_batch(flat_cand, ke)
+            g_flat = _sanitize_efe(efes.total_efe)
+            g_2d = jnp.reshape(g_flat, (n_c, l_per_c))
+
+            if adaptive_temp:
+                g_scale = jnp.maximum(jnp.std(g_flat), jnp.asarray(1e-4, dtype=jnp.float32))
+                tau_eff = g_scale / beta_eff
+            else:
+                tau_eff = jnp.asarray(1.0 / beta_eff, dtype=jnp.float32)
+
+            # Shifted log-sum-exp free energy per center: F_i = -tau log(1/L sum exp(-S_ij / tau))
+            s_min = jnp.min(g_2d, axis=1, keepdims=True)
+            z_c = jnp.mean(jnp.exp(jnp.clip(-(g_2d - s_min) / tau_eff, -60.0, 0.0)), axis=1)
+            free_e = s_min[:, 0] - tau_eff * jnp.log(jnp.maximum(z_c, 1e-30))
+
+            # Local MPPI weighted mean per center (using local cost scale so losing-basin
+            # spikes never over-smooth the winning basin!)
+            if adaptive_temp:
+                loc_scale = jnp.maximum(jnp.std(g_2d, axis=1, keepdims=True), jnp.asarray(1e-4, dtype=jnp.float32))
+                tau_loc = loc_scale / beta_eff
+            else:
+                tau_loc = jnp.asarray(1.0 / beta_eff, dtype=jnp.float32)
+            w_loc = jax.nn.softmax(jnp.clip(-(g_2d - s_min) / tau_loc, -60.0, 0.0), axis=1)
+            m_loc = jnp.clip(jnp.sum(w_loc[:, :, None, None] * cand_3d, axis=1), low, high)
+
+            # Consensus center weighted by exp(-alpha * F_i)
+            f_shift = free_e - jnp.min(free_e)
+            f_scale = (
+                jnp.maximum(jnp.std(free_e), jnp.asarray(1e-4, dtype=jnp.float32))
+                if adaptive_temp
+                else jnp.asarray(1.0, dtype=jnp.float32)
+            )
+            omega = jax.nn.softmax(jnp.clip(-float(cbo_alpha) * (f_shift / f_scale), -60.0, 0.0))
+            m_cons = jnp.sum(omega[:, None, None] * m_loc, axis=0)
+
+            best_flat_i = jnp.argmin(g_flat)
+            best_seq = flat_cand[best_flat_i]
+            best_efe = jax.tree_util.tree_map(lambda a: a[best_flat_i], efes)
+
+            if i < iters - 1:
+                diff = m_loc - m_cons[None, :, :]
+                dist = jnp.sqrt(jnp.sum(diff * diff, axis=(1, 2), keepdims=True) + 1e-8)
+                xi = _sample_colored_antithetic(kd, n_c, h_int, act_dim, a_rho, antithetic=False)
+                xi = xi / math.sqrt(float(h_int * act_dim))
+                centers = jnp.clip(
+                    m_loc - float(cbo_drift) * diff + float(cbo_diffusion) * dist * xi,
+                    low,
+                    high,
+                )
+                std = jnp.maximum(0.85 * std, float(min_std))
+            else:
+                # Select lowest-free-energy basin & output its crisp local MPPI weighted mean
+                i_star = jnp.argmin(free_e)
+                mppi_seq = m_loc[i_star]
+
+        out_act = best_seq[0] if return_mode == "best" else mppi_seq[0]
+        return out_act, mppi_seq, std, best_seq, best_efe
+
+    # --- Path B: Single-Center MPPI-iCEM (with Colored Noise, Antithetic, Elite Memory & Opt-In GradCEM) ---
+    n_tot = max(1, int(n_samples))
+    n_el = max(1, min(int(n_elites), n_tot))
+    k_keep = min(max(0, int(round(float(elite_keep_frac) * n_el))), max(0, n_tot - 2))
+    keep = 1.0 - float(ema_alpha)
+    iter_keys = jr.split(key, iters)
+
     best_seq = mean
     best_efe = None
-    n_el = min(int(n_elites), int(n_samples))
-    keep = 1.0 - float(ema_alpha)
-    for i in range(max(1, int(n_iters))):
+    e_mean = mean
+    prev_elites: Optional[Array] = None
+    if init_elites is not None and init_elites.ndim == 3 and init_elites.shape[1:] == (h_int, act_dim):
+        n_ie = min(int(init_elites.shape[0]), max(0, n_tot - 1))
+        if n_ie > 0:
+            prev_elites = jnp.clip(jnp.asarray(init_elites[:n_ie], dtype=jnp.float32), low, high)
+
+    for i in range(iters):
         ks, ke = jr.split(iter_keys[i])
-        eps = jr.normal(ks, (int(n_samples), h_int, act_dim), dtype=jnp.float32)
-        cand = jnp.clip(mean[None, :, :] + std[None, :, :] * eps, low, high)
-        cand = cand.at[0].set(jnp.clip(mean, low, high))
+        carry = prev_elites if prev_elites is not None else jnp.zeros((0, h_int, act_dim), dtype=jnp.float32)
+        n_carry = int(carry.shape[0])
+        n_draw = max(0, n_tot - 1 - n_carry)
+        eps = _sample_colored_antithetic(ks, n_draw, h_int, act_dim, a_rho, antithetic=antithetic)
+        drawn = jnp.clip(mean[None, :, :] + std[None, :, :] * eps, low, high)
+        mean_clamped = jnp.clip(mean, low, high)[None, :, :]
+        cand = jnp.concatenate([mean_clamped, carry, drawn], axis=0)[:n_tot]
+
         efes = eval_batch(cand, ke)
-        elite_idx = jnp.argsort(efes.total_efe)[:n_el]
+        g_safe = _sanitize_efe(efes.total_efe)
+        elite_idx = jnp.argsort(g_safe)[:n_el]
         elites = cand[elite_idx]
+        elite_g = g_safe[elite_idx]
+
+        # Opt-in GradCEM refinement on top elites only
+        if int(grad_refine_steps) > 0 and eval_scalar_fn is not None:
+            grad_fn = jax.vmap(jax.grad(eval_scalar_fn))
+            ref_elites = elites
+            for _ in range(int(grad_refine_steps)):
+                g_act = grad_fn(ref_elites)
+                g_act = jnp.where(jnp.isfinite(g_act), g_act, jnp.zeros_like(g_act))
+                g_norm = jnp.sqrt(jnp.sum(g_act * g_act, axis=(1, 2), keepdims=True) + 1e-8)
+                g_act = g_act * jnp.minimum(1.0, float(grad_clip_norm) / g_norm)
+                ref_elites = jnp.clip(ref_elites - float(grad_step_size) * g_act, low, high)
+            ref_efes = eval_batch(ref_elites, jr.fold_in(ke, 99))
+            ref_g = _sanitize_efe(ref_efes.total_efe)
+            improved = ref_g < elite_g
+            elites = jnp.where(improved[:, None, None], ref_elites, elites)
+            elite_g = jnp.where(improved, ref_g, elite_g)
+            # Re-sort refined elites so index 0 is guaranteed best
+            r_ord = jnp.argsort(elite_g)
+            elites = elites[r_ord]
+            elite_g = elite_g[r_ord]
+            best_cand_seq = elites[0]
+            best_was_ref = improved[r_ord[0]]
+            best_orig_efe = jax.tree_util.tree_map(lambda a: a[elite_idx[r_ord[0]]], efes)
+            best_ref_efe = jax.tree_util.tree_map(lambda a: a[r_ord[0]], ref_efes)
+            best_efe = jax.tree_util.tree_map(
+                lambda r, o: jnp.where(best_was_ref, r, o), best_ref_efe, best_orig_efe
+            )
+            best_seq = best_cand_seq
+        else:
+            best_i = elite_idx[0]
+            best_seq = cand[best_i]
+            best_efe = jax.tree_util.tree_map(lambda a: a[best_i], efes)
+
         if beta_elite is not None:
-            elite_g = efes.total_efe[elite_idx]
-            w_el = jax.nn.softmax(-float(beta_elite) * (elite_g - jnp.min(elite_g)))
+            g_shift = elite_g - jnp.min(elite_g)
+            if adaptive_temp:
+                g_scale = jnp.maximum(jnp.std(elite_g), jnp.asarray(1e-4, dtype=jnp.float32))
+                logits = -float(beta_elite) * (g_shift / g_scale)
+            else:
+                logits = -float(beta_elite) * g_shift
+            w_el = jax.nn.softmax(jnp.clip(logits, -60.0, 0.0))
             e_mean = jnp.sum(w_el[:, None, None] * elites, axis=0)
             e_std = jnp.sqrt(
                 jnp.sum(w_el[:, None, None] * ((elites - e_mean[None, :, :]) ** 2), axis=0) + 1e-6
@@ -860,12 +1127,14 @@ def _solve_continuous_efe_plan(
         else:
             e_mean = jnp.mean(elites, axis=0)
             e_std = jnp.std(elites, axis=0)
-        mean = keep * mean + float(ema_alpha) * e_mean
+
+        mean = jnp.clip(keep * mean + float(ema_alpha) * e_mean, low, high)
         std = jnp.maximum(keep * std + float(ema_alpha) * e_std, float(min_std))
-        best_i = elite_idx[0]
-        best_seq = cand[best_i]
-        best_efe = jax.tree_util.tree_map(lambda a: a[best_i], efes)
-    return best_seq[0], mean, std, best_seq, best_efe
+        prev_elites = elites[:k_keep] if k_keep > 0 else None
+
+    use_mppi_out = (beta_elite is not None) and (return_mode != "best")
+    out_act = jnp.clip(e_mean[0], low, high) if use_mppi_out else best_seq[0]
+    return out_act, mean, std, best_seq, best_efe
 
 
 class PbnDiscretePlanResult(NamedTuple):
@@ -1004,6 +1273,18 @@ def plan_pbn_continuous_efe(
     n_iters: int = 3,
     init_mean: Optional[Array] = None,
     init_std: Any = 0.5,
+    beta_elite: Optional[float] = 4.0,
+    noise_beta: float = 1.5,
+    antithetic: bool = True,
+    elite_keep_frac: float = 0.3,
+    adaptive_temp: bool = True,
+    return_mode: str = "mppi_mean",
+    init_elites: Optional[Array] = None,
+    n_centers: int = 1,
+    init_centers: Optional[Array] = None,
+    cbo_alpha: float = 6.0,
+    cbo_drift: float = 0.4,
+    cbo_diffusion: float = 0.35,
     obs_preference: Optional[Array] = None,
     obs_pref_precision: float = 1.0,
     intero_preference: Optional[Array] = None,
@@ -1017,7 +1298,7 @@ def plan_pbn_continuous_efe(
     latent_levels: Optional[Sequence[int]] = None,
     key: PRNGKeyArray = jr.PRNGKey(0),
 ) -> PbnContinuousPlanResult:
-    """Bounded pure-JAX Cross-Entropy Method (CEM) planner for continuous control."""
+    """Bounded pure-JAX MPPI-iCEM / CBO-MPPI planner for continuous PBN control."""
     act_dim = int(model.config.action_dim)
     if act_dim <= 0:
         raise ValueError("plan_pbn_continuous_efe requires model.config.action_dim > 0")
@@ -1065,9 +1346,20 @@ def plan_pbn_continuous_efe(
         n_iters=n_iters,
         init_mean=init_mean,
         init_std=init_std,
-        beta_elite=None,
+        beta_elite=beta_elite,
         min_std=0.05,
         ema_alpha=0.7,
+        noise_beta=noise_beta,
+        antithetic=antithetic,
+        elite_keep_frac=elite_keep_frac,
+        adaptive_temp=adaptive_temp,
+        return_mode=return_mode,
+        init_elites=init_elites,
+        n_centers=n_centers,
+        init_centers=init_centers,
+        cbo_alpha=cbo_alpha,
+        cbo_drift=cbo_drift,
+        cbo_diffusion=cbo_diffusion,
         key=key,
     )
     return PbnContinuousPlanResult(

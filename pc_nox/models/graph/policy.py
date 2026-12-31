@@ -1297,6 +1297,7 @@ class BayesianHabitualPolicyConfig:
     grad_clip: float = 1.0
     grad_accum: int = 4
     ema_decay: float = 0.99
+    ema_gate_positive: bool = False       # Freeze policy_ema anchor on negative-advantage steps
     kl_ema_coef: float = 0.10             # Active Inference habitual trust-region KL(pi_ema || pi)
     entropy_coef: float = 0.015           # Shannon entropy bonus preventing single-action collapse
     target_clip: Optional[Tuple[float, float]] = (-10.0, 15.0)  # Safe TD target bounds preventing bootstrap drift
@@ -1447,6 +1448,7 @@ def init_bayesian_habitual_policy(
         grad_clip=config.grad_clip,
         grad_accum=config.grad_accum,
         ema_decay=config.ema_decay,
+        ema_gate_positive=config.ema_gate_positive,
         kl_ema_coef=config.kl_ema_coef,
         entropy_coef=config.entropy_coef,
         target_clip=config.target_clip,
@@ -1572,8 +1574,11 @@ def update_bayesian_habitual_policy(
 
     ema_d = float(config.ema_decay)
     ema_params, _ = eqx.partition(state.policy_ema, eqx.is_array)
+    ema_advance = valid & ((raw_adv >= 0.0) if bool(config.ema_gate_positive) else jnp.asarray(True))
     ema_params_cand = jax.tree_util.tree_map(
-        lambda e, n: ema_d * e + (1.0 - ema_d) * n, ema_params, new_pol_params,
+        lambda e, n: jnp.where(ema_advance, ema_d * e + (1.0 - ema_d) * n, e),
+        ema_params,
+        new_pol_params,
     )
     ema_cand = eqx.combine(ema_params_cand, pol_static)
 
@@ -1738,6 +1743,7 @@ class BayesianContinuousHabitualPolicyConfig:
     grad_clip: float = 1.0
     grad_accum: int = 4
     ema_decay: float = 0.99
+    ema_gate_positive: bool = False
     kl_ema_coef: float = 0.10
     kl_prior_coef: float = 0.025
     prior_raw_u: Optional[Tuple[float, ...]] = None
@@ -1747,6 +1753,8 @@ class BayesianContinuousHabitualPolicyConfig:
     natural_grad: bool = True
     awr_temperature: float = 0.75
     awr_max_weight: float = 8.0
+    awr_neg_repel: float = 0.0
+    awr_neg_margin: float = 1.0
     target_clip: Optional[Tuple[float, float]] = (-10.0, 15.0)
     adv_clip: float = 5.0
     adv_floor: float = 0.05
@@ -1876,6 +1884,7 @@ def init_bayesian_continuous_habitual_policy(
         grad_clip=config.grad_clip,
         grad_accum=config.grad_accum,
         ema_decay=config.ema_decay,
+        ema_gate_positive=config.ema_gate_positive,
         kl_ema_coef=config.kl_ema_coef,
         kl_prior_coef=config.kl_prior_coef,
         prior_raw_u=config.prior_raw_u if config.prior_raw_u is not None else config.init_mean_bias,
@@ -1885,6 +1894,8 @@ def init_bayesian_continuous_habitual_policy(
         natural_grad=config.natural_grad,
         awr_temperature=config.awr_temperature,
         awr_max_weight=config.awr_max_weight,
+        awr_neg_repel=config.awr_neg_repel,
+        awr_neg_margin=config.awr_neg_margin,
         target_clip=config.target_clip,
         adv_clip=config.adv_clip,
         adv_floor=config.adv_floor,
@@ -2030,6 +2041,7 @@ def update_bayesian_continuous_habitual_policy(
     else:
         is_ratio = jnp.asarray(1.0, dtype=phi.dtype)
 
+    neg_repel_w = jnp.asarray(0.0, dtype=phi.dtype)
     if config.update_mode == "awr":
         pg_weight = jnp.clip(
             jnp.exp(jnp.clip(adv_norm, -3.0, 3.0) / max(float(config.awr_temperature), 1e-4)),
@@ -2050,6 +2062,12 @@ def update_bayesian_continuous_habitual_policy(
             ),
             jnp.asarray(0.0, dtype=phi.dtype),
         )
+        if float(config.awr_neg_repel) > 0.0:
+            # Bounded, proximity-masked mean repulsion for severe crashes (A < -margin * scale)
+            adv_neg_norm = jnp.maximum(-adv_c, 0.0) / (jnp.maximum(new_scale, floor) + 1e-8)
+            excess = jax.nn.relu(adv_neg_norm - float(config.awr_neg_margin))
+            max_repel = 0.5 * max(kl_c, 0.2)
+            neg_repel_w = jnp.clip(float(config.awr_neg_repel) * excess, 0.0, max_repel)
     else:
         pg_weight = is_ratio * adv_norm
 
@@ -2069,6 +2087,13 @@ def update_bayesian_continuous_habitual_policy(
         else:
             lp, mu, std = pol.log_prob_raw(phi, u_act)
             pg = -pg_weight * lp
+        if float(config.awr_neg_repel) > 0.0:
+            # Proximity-masked Gaussian kernel repulsion on mu ONLY (never collapses std or blows up far away)
+            std_sg = jax.lax.stop_gradient(jnp.maximum(std, 1e-2))
+            mu_sg_r = jax.lax.stop_gradient(mu)
+            dist2 = jnp.mean(((u_act - mu_sg_r) / std_sg) ** 2)
+            prox = jnp.exp(-0.5 * jnp.minimum(dist2, 16.0))
+            pg = pg - neg_repel_w * prox * (0.5 * jnp.sum((u_act - mu) ** 2))
         ent = jnp.sum(jnp.log(std) + 0.5 * (1.0 + math.log(2.0 * math.pi)))
         kl_trust = jnp.sum(
             jnp.log(std / ref_std) + (ref_std ** 2 + (ref_mu - mu) ** 2) / (2.0 * std ** 2) - 0.5
@@ -2086,8 +2111,11 @@ def update_bayesian_continuous_habitual_policy(
 
     ema_d = float(config.ema_decay)
     ema_params, _ = eqx.partition(state.policy_ema, eqx.is_array)
+    ema_advance = valid & ((raw_adv >= 0.0) if bool(config.ema_gate_positive) else jnp.asarray(True))
     ema_params_cand = jax.tree_util.tree_map(
-        lambda e, n: ema_d * e + (1.0 - ema_d) * n, ema_params, new_pol_params,
+        lambda e, n: jnp.where(ema_advance, ema_d * e + (1.0 - ema_d) * n, e),
+        ema_params,
+        new_pol_params,
     )
     ema_cand = eqx.combine(ema_params_cand, pol_static)
 

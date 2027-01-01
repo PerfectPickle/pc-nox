@@ -614,13 +614,18 @@ def run(args: argparse.Namespace, run_dir: Path) -> None:
             rgb7 = jnp.reshape(fc.mean[: 3 * 7 * 7], (3, 7, 7)) + 0.5
             hood7 = rgb7[:, 4:6, 2:5]
             far7 = rgb7[:, 2:4, 2:5]
+            ahead7 = rgb7[:, 0:2, 2:5]
             hood_g = jax.nn.sigmoid(14.0 * (hood7[1] - jnp.maximum(hood7[0], hood7[2]) - 0.06))
             far_g = jax.nn.sigmoid(14.0 * (far7[1] - jnp.maximum(far7[0], far7[2]) - 0.06))
+            ahead_g = jax.nn.sigmoid(14.0 * (ahead7[1] - jnp.maximum(ahead7[0], ahead7[2]) - 0.06))
             vis_on_t = 0.65 * (1.0 - jnp.mean(hood_g)) + 0.35 * (1.0 - jnp.mean(far_g))
+            sight7 = 1.0 - jnp.mean(ahead_g)
             i_mh = fc.mean[-3:]
             on_t = 0.50 * jnp.clip(i_mh[2], 0.0, 1.0) + 0.50 * vis_on_t
-            spd_n = jnp.clip(i_mh[1], 0.0, 1.2)
-            costs.append(-(1.0 * i_mh[0] + 0.85 * spd_n * on_t + 0.35 * on_t))
+            spd_n = jnp.clip(i_mh[1], 0.0, 1.5)
+            clr7 = on_t * sight7
+            safe_spd7 = 0.85 * spd_n * on_t * (0.35 + 0.65 * sight7) - 0.50 * (spd_n ** 2) * (1.0 - clr7)
+            costs.append(-(1.0 * i_mh[0] + safe_spd7 + 0.35 * on_t))
         return jnp.mean(jnp.stack(costs))
 
     def _carracing_risk_fn(ro):
@@ -641,9 +646,10 @@ def run(args: argparse.Namespace, run_dir: Path) -> None:
             safe_speed = 0.85 * speed_norm * on_trk * (0.35 + 0.65 * sightline) - 0.50 * (speed_norm ** 2) * (1.0 - clear_ahead)
             return -(1.00 * i[:, 0] + safe_speed + 0.35 * on_trk)
         on_trk = jnp.clip(i[:, 2], 0.0, 1.0)
-        speed_norm = jnp.clip(i[:, 1], 0.0, 1.2)
+        speed_norm = jnp.clip(i[:, 1], 0.0, 1.5)
         if args.continuous:
-            return -(1.00 * i[:, 0] + 0.85 * speed_norm * on_trk + 0.35 * on_trk)
+            safe_speed = 0.85 * speed_norm * on_trk - 0.50 * (speed_norm ** 2) * (1.0 - on_trk)
+            return -(1.00 * i[:, 0] + safe_speed + 0.35 * on_trk)
         return -(0.55 * i[:, 0] + 0.15 * speed_norm + 0.25 * on_trk)
 
     gas_prior = make_gas_prior(args.prior_gas)
@@ -1024,7 +1030,7 @@ def parse_args(argv: Optional[List[str]] = None) -> argparse.Namespace:
     p.add_argument("--dropout-rate", type=float, default=0.05)
     p.add_argument("--enable-precision", dest="enable_precision", action="store_true", default=True)
     p.add_argument("--no-precision", dest="enable_precision", action="store_false")
-    p.add_argument("--precision-granularity", choices=("auto", "spatial", "spatial_channel", "channel", "unit", "scalar"), default="spatial")
+    p.add_argument("--precision-granularity", choices=("auto", "spatial", "spatial_channel", "channel", "unit", "scalar"), default="channel")
     p.add_argument("--prior-merge", choices=("pass_through", "kalman_precision", "precision_error_gate"), default="kalman_precision")
     p.add_argument("--enable-internal-attention", action="store_true", default=False)
     p.add_argument("--planning-space", choices=("observation", "latent", "hybrid"), default="observation",
@@ -1050,8 +1056,8 @@ def parse_args(argv: Optional[List[str]] = None) -> argparse.Namespace:
     p.add_argument("--memory-scope", choices=("auto", "all", "top_dense"), default="auto")
     p.add_argument("--decode-mode", choices=("auto", "rls", "native_decoder"), default="auto",
                    help="Latent-to-observation decode mode ('auto' uses native_decoder for high-D images, default: auto)")
-    p.add_argument("--enable-continual-anchor", dest="use_continual_anchor", action="store_true", default=True,
-                   help="Protect Tier-1 weights with slow-EMA continual anchor (default: True)")
+    p.add_argument("--enable-continual-anchor", dest="use_continual_anchor", action="store_true", default=False,
+                   help="Opt-in: protect Tier-1 weights with slow-EMA continual anchor (default: False)")
     p.add_argument("--no-continual-anchor", dest="use_continual_anchor", action="store_false")
     p.add_argument("--anchor-strength", type=float, default=0.01)
     p.add_argument("--anchor-warmup", type=int, default=4000)
@@ -1068,11 +1074,11 @@ def parse_args(argv: Optional[List[str]] = None) -> argparse.Namespace:
     p.add_argument("--policy-hidden-dim", type=int, default=64)
     p.add_argument("--update-mode", choices=("awr_pos", "awr", "reinforce"), default="awr_pos")
     p.add_argument("--awr-temperature", type=float, default=0.7)
-    p.add_argument("--awr-neg-repel", type=float, default=0.08,
-                   help="Bounded proximity-masked crash repulsion in awr_pos (0 disables, default: 0.08)")
+    p.add_argument("--awr-neg-repel", type=float, default=0.0,
+                   help="Opt-in bounded proximity-masked crash repulsion in awr_pos (default: 0.0)")
     p.add_argument("--ema-decay", type=float, default=0.995, help="Policy EMA trust anchor decay (default: 0.995)")
-    p.add_argument("--ema-gate-positive", dest="ema_gate_positive", action="store_true", default=True,
-                   help="Freeze policy EMA trust anchor on negative-advantage steps (default: True)")
+    p.add_argument("--ema-gate-positive", dest="ema_gate_positive", action="store_true", default=False,
+                   help="Opt-in: freeze policy EMA trust anchor on negative-advantage steps (default: False)")
     p.add_argument("--no-ema-gate-positive", dest="ema_gate_positive", action="store_false")
     p.add_argument("--policy-grad-accum", type=int, default=4)
     p.add_argument("--efe-blend", "--cont-efe-blend", dest="efe_blend", type=float, default=0.25,
@@ -1090,8 +1096,8 @@ def parse_args(argv: Optional[List[str]] = None) -> argparse.Namespace:
     p.add_argument("--efe-elite-keep-frac", type=float, default=0.3)
     p.add_argument("--efe-n-centers", type=int, default=1, help="Number of CBO-MPPI centers (1=MPPI-iCEM, >1=CBO-MPPI)")
     p.add_argument("--efe-grad-refine-steps", type=int, default=0, help="Opt-in GradCEM elite gradient steps (latent/hybrid)")
-    p.add_argument("--plan-commit-steps", type=int, default=2,
-                   help="Open-loop action chunk commitment steps before replanning (1=every step, default: 2)")
+    p.add_argument("--plan-commit-steps", type=int, default=1,
+                   help="Open-loop action chunk commitment steps before replanning (1=every step, default: 1)")
     p.add_argument("--replan-surprise-z", type=float, default=2.0)
     p.add_argument("--s2-ood-surprise-z", type=float, default=3.0)
     p.add_argument("--s2-min-trust", type=float, default=0.15)

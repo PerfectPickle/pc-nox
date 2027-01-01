@@ -623,9 +623,11 @@ def run(args: argparse.Namespace, run_dir: Path) -> None:
             i_mh = fc.mean[-3:]
             on_t = 0.50 * jnp.clip(i_mh[2], 0.0, 1.0) + 0.50 * vis_on_t
             spd_n = jnp.clip(i_mh[1], 0.0, 1.5)
+            mov7 = jnp.clip(spd_n / 0.25, 0.0, 1.0)
+            stall7 = 0.50 * jax.nn.relu(0.20 - spd_n)
             clr7 = on_t * sight7
             safe_spd7 = 0.85 * spd_n * on_t * (0.35 + 0.65 * sight7) - 0.50 * (spd_n ** 2) * (1.0 - clr7)
-            costs.append(-(1.0 * i_mh[0] + safe_spd7 + 0.35 * on_t))
+            costs.append(-(1.0 * i_mh[0] + safe_spd7 + 0.35 * on_t * mov7 - stall7))
         return jnp.mean(jnp.stack(costs))
 
     def _carracing_risk_fn(ro):
@@ -642,14 +644,18 @@ def run(args: argparse.Namespace, run_dir: Path) -> None:
             sightline = 1.0 - jnp.mean(ahead_grass, axis=(1, 2))
             on_trk = 0.50 * jnp.clip(i[:, 2], 0.0, 1.0) + 0.50 * vis_on_track
             speed_norm = jnp.clip(i[:, 1], 0.0, 1.5)
+            moving = jnp.clip(speed_norm / 0.25, 0.0, 1.0)
+            stall_pen = 0.50 * jax.nn.relu(0.20 - speed_norm)
             clear_ahead = on_trk * sightline
             safe_speed = 0.85 * speed_norm * on_trk * (0.35 + 0.65 * sightline) - 0.50 * (speed_norm ** 2) * (1.0 - clear_ahead)
-            return -(1.00 * i[:, 0] + safe_speed + 0.35 * on_trk)
+            return -(1.00 * i[:, 0] + safe_speed + 0.35 * on_trk * moving - stall_pen)
         on_trk = jnp.clip(i[:, 2], 0.0, 1.0)
         speed_norm = jnp.clip(i[:, 1], 0.0, 1.5)
         if args.continuous:
+            moving = jnp.clip(speed_norm / 0.25, 0.0, 1.0)
+            stall_pen = 0.50 * jax.nn.relu(0.20 - speed_norm)
             safe_speed = 0.85 * speed_norm * on_trk - 0.50 * (speed_norm ** 2) * (1.0 - on_trk)
-            return -(1.00 * i[:, 0] + safe_speed + 0.35 * on_trk)
+            return -(1.00 * i[:, 0] + safe_speed + 0.35 * on_trk * moving - stall_pen)
         return -(0.55 * i[:, 0] + 0.15 * speed_norm + 0.25 * on_trk)
 
     gas_prior = make_gas_prior(args.prior_gas)

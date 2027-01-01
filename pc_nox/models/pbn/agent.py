@@ -226,7 +226,7 @@ class PbnAgentConfig:
     habit_lr: float = 1e-3
     habit_hidden_dim: int = 64
     habit_ema_decay: float = 0.995
-    habit_ema_gate_positive: bool = True
+    habit_ema_gate_positive: bool = False
     habit_kl_ema_coef: float = 0.15
     habit_kl_prior_coef: float = 0.02
     habit_entropy_coef: float = 0.005

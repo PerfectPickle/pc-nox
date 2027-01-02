@@ -1,11 +1,8 @@
 # SOMA: State-space Oscillatory Memory & Agency (`pc_nox.models.soma`)
 
-**SOMA** is a lean, fractal, online-first ($B=1, T=1$) continual learning and Active Inference framework built in pure JAX / Equinox (`ModelBase` subclass, `model_type="soma"`).
+**SOMA** is a lean, online-first ($B=1, T=1$) continual learning and Active Inference framework built in pure JAX / Equinox (`ModelBase` subclass, `model_type="soma"`).
 
-It is designed as a **scale-agnostic dynamical primitive**—every state and module is a static-shape, `jit`/`scan`/`vmap`-compatible Equinox PyTree so the exact same verified math scales seamlessly across three distinct agentic roles and timescales:
-- **Macro Generative Belief Network ($D = 32\text{--}512$):** Multimodal latent world modeling (consuming raw vectors, PBN Online-SIGReg latents, or frozen/adapted pretrained embeddings such as DINOv3 + proprioception), episodic memory, and counterfactual Active Inference planning.
-- **Meso Synapse / Routing Mixer:** Continual cross-unit coupling protected against drift and plasticity collapse.
-- **Micro Agentic Neuron Units ($D = 1\text{--}8$, `jax.vmap`-able across $N$ heterogeneous units):** Self-contained cellular/neuronal agents predicting local synaptic pre-activations and minimizing local VFE/EFE at private timescales.
+It is designed as a **scale-agnostic dynamical primitive**—every state and module is a static-shape, `jit`/`scan`/`vmap`-compatible Equinox PyTree. The same core math scales smoothly from compact, low-dimensional recurrent units ($D = 1\text{--}8$, `jax.vmap`-able across parallel instances) up to wide multimodal latent world models ($D = 32\text{--}512$, consuming raw vectors, PBN Online-SIGReg latents, or frozen/adapted pretrained embeddings such as DINOv3 + proprioception) for episodic memory and counterfactual Active Inference planning.
 
 ---
 
@@ -24,7 +21,7 @@ where:
 - **Selective Complex Delta-Rule erasure** ($\|\hat{\mathbf{k}}_t\|_2 \le 1$, $\eta_t \in [0, 1]$) preserves strict BIBO stability while enabling 1-shot selective overwrite of flipped key–value associations without wiping orthogonal memories.
 - **Exact $O(1)$ Markov snapshots** `SsmState(h_re, h_im, u_prev, has_prev)` clone cleanly across $K$ parallel imagination branches (with MIMO rank-$R$ tensor-core support).
 - **Zero-BPTT local online eligibility traces (`step_with_traced_grad`):**
-  - `"exact_rtrl"`: 100% exact online RTRL matching full-sequence BPTT to float32 machine precision (`< 2e-4`) across every recurrent parameter (ideal for compact latent models & Agentic Neuron Units).
+  - `"exact_rtrl"`: 100% exact online RTRL matching full-sequence BPTT to float32 machine precision (`< 2e-4`) across every recurrent parameter (ideal for compact, low-dimensional models).
   - `"fast_local"`: $O(M(P + R D_{\text{in}}))$ compact online traces with exact infinite-horizon RTRL for `(w_x, b_x, a_base, w_a, theta_base, b_theta, w_theta, b_eta)` and local 1-step trapezoidal VJP for the remaining key/readout projections.
 
 ### 2. Robust Closed-Form gHGF Volatility vs. Noise Meta-Filter ([ghgf.py](file:///var/home/wilfred/Repos/ai/pc-nox/pc_nox/models/soma/ghgf.py))
@@ -123,11 +120,11 @@ Run `python examples/soma/benchmark_soma_delayed_credit.py` (GPU verified; every
 
 ### Single-Tick GPU Scaling Profile (`step_with_traced_grad`, CUDA)
 
-| Scale / Role | Dimensions $(D_{\text{in}}, M, P)$ | `fast_local` Latency | `fast_local` Trace RAM | `exact_rtrl` Latency | `exact_rtrl` Trace RAM |
+| Scale | Dimensions $(D_{\text{in}}, M, P)$ | `fast_local` Latency | `fast_local` Trace RAM | `exact_rtrl` Latency | `exact_rtrl` Trace RAM |
 | :--- | :---: | :---: | :---: | :---: | :---: |
-| **Micro ANU** | `(4, 4, 4)` | `0.037 ms/tick` | `1.4 KB` (`360` floats) | `0.083 ms/tick` | `13.2 KB` (`3,392` floats) |
+| **Compact** | `(4, 4, 4)` | `0.037 ms/tick` | `1.4 KB` (`360` floats) | `0.083 ms/tick` | `13.2 KB` (`3,392` floats) |
 | **Small Latent** | `(16, 8, 12)` | `0.032 ms/tick` | `19.1 KB` (`4,880` floats) | `0.090 ms/tick` | `520.5 KB` (`133,248` floats) |
-| **Macro Latent** | `(64, 16, 32)` | `0.044 ms/tick` | `296.1 KB` (`75,808` floats) | — | — |
+| **Standard Latent** | `(64, 16, 32)` | `0.044 ms/tick` | `296.1 KB` (`75,808` floats) | — | — |
 | **Wide Latent** | `(128, 24, 48)` | `0.055 ms/tick` | `96.2 KB` (`24,624` floats) | — | — |
 
 ---

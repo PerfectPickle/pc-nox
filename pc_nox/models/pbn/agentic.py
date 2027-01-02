@@ -206,6 +206,8 @@ def init_pbn_multihorizon(
     rf_dim: Optional[int] = None,
     n_freqs: int = 4,
     forgetting: float = 1.0,
+    cov_mode: Optional[str] = None,
+    cov_rank: Optional[int] = None,
     head_config: Optional[BayesianHeadConfig] = None,
     hier_config: PbnMemoryHierarchyConfig = PbnMemoryHierarchyConfig(),
     key: PRNGKeyArray = jr.PRNGKey(0),
@@ -236,9 +238,11 @@ def init_pbn_multihorizon(
     eff_rf = auto_rf_dim(in_dim) if rf_dim is None else int(rf_dim)
     if head_config is None:
         base_hcfg = auto_bayesian_head_config(eff_rf)
+        eff_cov_mode = base_hcfg.cov_mode if (cov_mode is None or str(cov_mode) == "auto") else str(cov_mode)
+        eff_cov_rank = base_hcfg.rank if cov_rank is None else int(cov_rank)
         eff_hcfg = BayesianHeadConfig(
-            cov_mode=base_hcfg.cov_mode,
-            rank=base_hcfg.rank,
+            cov_mode=eff_cov_mode,
+            rank=eff_cov_rank,
             prior_precision=base_hcfg.prior_precision,
             bias_prior_precision=base_hcfg.bias_prior_precision,
             alpha0=base_hcfg.alpha0,
@@ -457,6 +461,23 @@ class PbnImaginationRollout(NamedTuple):
     terminal_packed_latent: Optional[Array] = None  # (z_dim,) mean terminal packed latent context
 
 
+def _resolve_rollout_dtype(rollout_dtype: str) -> Any:
+    mode = str(rollout_dtype).lower()
+    if mode in ("float32", "fp32"):
+        return jnp.float32
+    if mode in ("bfloat16", "bf16"):
+        return jnp.bfloat16
+    raise ValueError(f"rollout_dtype must be 'float32' or 'bfloat16', got {rollout_dtype!r}")
+
+
+def _cast_float_tree(tree: Any, dtype: Any) -> Any:
+    """Cast all floating-point array leaves of `tree` to `dtype`, preserving ints/bools/statics."""
+    return jax.tree_util.tree_map(
+        lambda x: x.astype(dtype) if (eqx.is_inexact_array(x) and x.dtype != dtype) else x,
+        tree,
+    )
+
+
 def rollout_pbn_imagination(
     model: PredictiveBrainNetwork,
     state_init: PbnState,
@@ -471,6 +492,7 @@ def rollout_pbn_imagination(
     hier_config: Optional[PbnMemoryHierarchyConfig] = None,
     latent_levels: Optional[Sequence[int]] = None,
     wmcahn_precomp: Optional[PrecomputedWhitenedQuery] = None,
+    rollout_dtype: str = "float32",
     key: PRNGKeyArray = jr.PRNGKey(0),
 ) -> PbnImaginationRollout:
     """Open-loop multi-particle MC-dropout imagination rollout from `state_init`.
@@ -489,27 +511,36 @@ def rollout_pbn_imagination(
             `enable_precision=False`.
         hier_state / hier_config / latent_levels: Optional 3-tier memory hierarchy
             whose Tier-2/Tier-3 recalls inject soft `memory_priors` during rollout.
+        rollout_dtype: Compute precision for read-only imagination forward passes
+            (`"float32"` or `"bfloat16"`). 3-tier memory whitening, variance
+            reductions, and returned rollout arrays remain full `float32`.
         key: JAX PRNGKey.
     """
     h_int = int(horizon)
     if h_int < 1:
         raise ValueError(f"horizon must be >= 1, got {horizon}")
     k_int = max(1, int(n_particles))
-    x0 = state_init.priors[0] if x_init is None else jnp.asarray(x_init, dtype=state_init.priors[0].dtype)
+    r_dtype = _resolve_rollout_dtype(rollout_dtype)
+    use_lowp = r_dtype != jnp.float32
+    eff_model = _cast_float_tree(model, r_dtype) if use_lowp else model
+    eff_state_init = _cast_float_tree(state_init, r_dtype) if use_lowp else state_init
+
+    x0_raw = state_init.priors[0] if x_init is None else jnp.asarray(x_init, dtype=state_init.priors[0].dtype)
+    x0 = x0_raw.astype(r_dtype) if use_lowp else x0_raw
 
     if control_seq is None:
         ctrl_arr = (
-            jnp.zeros((h_int, model.config.action_dim), dtype=x0.dtype)
+            jnp.zeros((h_int, model.config.action_dim), dtype=r_dtype)
             if model.config.action_dim > 0
             else None
         )
     else:
-        ctrl_arr = jnp.asarray(control_seq, dtype=x0.dtype)
+        ctrl_arr = jnp.asarray(control_seq, dtype=r_dtype)
 
     use_hier = (hier_state is not None) and (hier_config is not None) and (latent_levels is not None)
     levels = tuple(int(i) for i in latent_levels) if latent_levels is not None else ()
-    z_init = hier_state.prev_z if use_hier else jnp.zeros((0,), dtype=x0.dtype)
-    h_init = hier_state.prev_h if use_hier else jnp.zeros((0,), dtype=x0.dtype)
+    z_init = hier_state.prev_z if use_hier else jnp.zeros((0,), dtype=jnp.float32)
+    h_init = hier_state.prev_h if use_hier else jnp.zeros((0,), dtype=jnp.float32)
 
     if use_hier:
         t3_warmup = hier_state.tier3_hit_count < jnp.asarray(2, dtype=jnp.int32)
@@ -552,8 +583,9 @@ def rollout_pbn_imagination(
             k_step, u_step = inp
             mem_priors = None
             if use_hier:
-                # Phase-aligned (z_t, h_t, u_t) query matching `memory_hierarchy.py`!
-                mkey = build_pbn_memory_key(z_prev, u_step, model, hier_config, h_vec=h_prev_vec)
+                # Phase-aligned (z_t, h_t, u_t) query in FP32 for exact whitening precision
+                u_f32 = None if u_step is None else u_step.astype(jnp.float32)
+                mkey = build_pbn_memory_key(z_prev, u_f32, model, hier_config, h_vec=h_prev_vec)
                 t3 = query_whitened_sequence_memory_precomputed(
                     hier_state.wmcahn, eff_wm_precomp, mkey, hier_config.wmcahn_config
                 )
@@ -584,8 +616,10 @@ def rollout_pbn_imagination(
                     jnp.where(use_t25 | use_t2, 0.5 * blend_max, 0.0),
                 )
                 mem_priors = unpack_pbn_context(z_rec, model, levels, b_val, hier_config)
+                if use_lowp:
+                    mem_priors = _cast_float_tree(mem_priors, r_dtype)
 
-            st_next, out = model.step(
+            st_next, out = eff_model.step(
                 x_in,
                 st,
                 control_input=u_step,
@@ -596,33 +630,51 @@ def rollout_pbn_imagination(
             )
             obs_pred = out.decoder_outputs[0]
             if model.config.enable_precision:
-                alea_var = jnp.exp(-out.log_precisions[0])
+                alea_var = jnp.exp(-out.log_precisions[0].astype(jnp.float32))
             else:
-                alea_var = jnp.full_like(obs_pred, float(aleatoric_var_floor))
+                alea_var = jnp.full(obs_pred.shape, float(aleatoric_var_floor), dtype=jnp.float32)
             top_post = out.posteriors[-1]
             intero_p = (
                 out.intero_pred
                 if out.intero_pred is not None
                 else jnp.zeros((0,), dtype=obs_pred.dtype)
             )
-            z_next = pack_pbn_context(out, model, levels, hier_config) if use_hier else z_prev
+            z_next = (
+                pack_pbn_context(out, eff_model, levels, hier_config).astype(jnp.float32)
+                if use_hier
+                else z_prev
+            )
             # Match `memory_hierarchy.py`: pair `z_{t+h}` with `st` (the pre-step context `h_{t+h-1}`)
-            h_next = pack_pbn_memory_state(st, levels, hier_config) if use_hier else h_prev_vec
+            h_next = (
+                pack_pbn_memory_state(st, levels, hier_config).astype(jnp.float32)
+                if use_hier
+                else h_prev_vec
+            )
             return (st_next, obs_pred, z_next, h_next), (obs_pred, alea_var, top_post, intero_p)
 
-        u_scan = ctrl_arr if ctrl_arr is not None else jnp.zeros((h_int, 0), dtype=x0.dtype)
+        u_scan = ctrl_arr if ctrl_arr is not None else jnp.zeros((h_int, 0), dtype=r_dtype)
         if ctrl_arr is None:
             # Pass None as control_input inside scan_body
             def scan_body_no_ctrl(carry, k_step):
                 return scan_body(carry, (k_step, None))
 
-            (st_end, _, z_end, _), traj = jax.lax.scan(scan_body_no_ctrl, (state_init, x0, z_init, h_init), step_keys)
+            (st_end, _, z_end, _), traj = jax.lax.scan(
+                scan_body_no_ctrl, (eff_state_init, x0, z_init, h_init), step_keys
+            )
         else:
-            (st_end, _, z_end, _), traj = jax.lax.scan(scan_body, (state_init, x0, z_init, h_init), (step_keys, u_scan))
+            (st_end, _, z_end, _), traj = jax.lax.scan(
+                scan_body, (eff_state_init, x0, z_init, h_init), (step_keys, u_scan)
+            )
         return st_end, z_end, traj
 
     p_keys = jr.split(key, k_int)
     term_states, z_end_p, (obs_p, alea_p, top_p, intero_p) = jax.vmap(single_particle)(p_keys)
+
+    if use_lowp:
+        obs_p = obs_p.astype(jnp.float32)
+        top_p = top_p.astype(jnp.float32)
+        intero_p = intero_p.astype(jnp.float32)
+        term_states = _cast_float_tree(term_states, jnp.float32)
 
     obs_mean = jnp.mean(obs_p, axis=0)
     obs_mc_var = jnp.var(obs_p, axis=0) if (mc_dropout and k_int > 1) else jnp.zeros_like(obs_mean)
@@ -1225,6 +1277,7 @@ def plan_pbn_discrete_efe(
     hier_state: Optional[PbnMemoryHierarchyState] = None,
     hier_config: Optional[PbnMemoryHierarchyConfig] = None,
     latent_levels: Optional[Sequence[int]] = None,
+    rollout_dtype: str = "float32",
     key: PRNGKeyArray = jr.PRNGKey(0),
 ) -> PbnDiscretePlanResult:
     """Discrete-action Active Inference EFE planner over PBN imagination rollouts.
@@ -1261,6 +1314,7 @@ def plan_pbn_discrete_efe(
                 hier_config=hier_config,
                 latent_levels=latent_levels,
                 wmcahn_precomp=wm_precomp,
+                rollout_dtype=rollout_dtype,
                 key=k_pol,
             )
             return compute_pbn_efe(
@@ -1349,6 +1403,7 @@ def plan_pbn_continuous_efe(
     hier_state: Optional[PbnMemoryHierarchyState] = None,
     hier_config: Optional[PbnMemoryHierarchyConfig] = None,
     latent_levels: Optional[Sequence[int]] = None,
+    rollout_dtype: str = "float32",
     key: PRNGKeyArray = jr.PRNGKey(0),
 ) -> PbnContinuousPlanResult:
     """Bounded pure-JAX MPPI-iCEM / CBO-MPPI planner for continuous PBN control."""
@@ -1378,6 +1433,7 @@ def plan_pbn_continuous_efe(
                 hier_config=hier_config,
                 latent_levels=latent_levels,
                 wmcahn_precomp=wm_precomp,
+                rollout_dtype=rollout_dtype,
                 key=k_pol,
             )
             return compute_pbn_efe(

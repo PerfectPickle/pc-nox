@@ -38,17 +38,47 @@ Usage
 
 from __future__ import annotations
 
+import math
 import os
+import sys
 
-# Prevent known JAX/XLA GPU Triton GEMM issues & keep cold compile times fast on desktop GPUs
-os.environ.setdefault("XLA_FLAGS", "--xla_gpu_autotune_level=0 --xla_gpu_enable_triton_gemm=false")
+# Pre-JAX bootstrap: configure XLA autotuning & persistent compilation cache before importing JAX
+_want_autotune = "--xla-autotune" in sys.argv
+_want_bf16 = ("--rollout-dtype=bfloat16" in sys.argv) or (
+    "--rollout-dtype" in sys.argv
+    and sys.argv.index("--rollout-dtype") + 1 < len(sys.argv)
+    and sys.argv[sys.argv.index("--rollout-dtype") + 1] == "bfloat16"
+)
+_want_obs_space = ("--planning-space" not in sys.argv and "--planning-space=latent" not in sys.argv and "--planning-space=hybrid" not in sys.argv) or (
+    "--planning-space=observation" in sys.argv
+) or (
+    "--planning-space" in sys.argv
+    and sys.argv.index("--planning-space") + 1 < len(sys.argv)
+    and sys.argv[sys.argv.index("--planning-space") + 1] == "observation"
+)
+if _want_autotune and not (_want_bf16 and _want_obs_space):
+    os.environ.setdefault("XLA_FLAGS", "--xla_gpu_enable_triton_gemm=false")
+else:
+    if _want_autotune and _want_bf16 and _want_obs_space:
+        print(
+            "  [xla] Note: disabling conv autotuning for observation-space BF16 rollouts "
+            "(avoids cuDNN 9 CUDNN_STATUS_EXECUTION_FAILED on odd-channel 2-D convs).",
+            file=sys.stderr,
+        )
+    os.environ.setdefault("XLA_FLAGS", "--xla_gpu_autotune_level=0 --xla_gpu_enable_triton_gemm=false")
 os.environ.setdefault("XLA_PYTHON_CLIENT_PREALLOCATE", "false")
+
+_pre_cache_dir = None
+for _ai, _arg in enumerate(sys.argv):
+    if _arg == "--jax-cache-dir" and _ai + 1 < len(sys.argv):
+        _pre_cache_dir = sys.argv[_ai + 1]
+    elif _arg.startswith("--jax-cache-dir="):
+        _pre_cache_dir = _arg.split("=", 1)[1]
 
 import argparse
 from contextlib import redirect_stderr, redirect_stdout
 from datetime import datetime
 from pathlib import Path
-import sys
 import time
 from typing import List, Optional, Tuple
 
@@ -58,6 +88,12 @@ import jax
 import jax.numpy as jnp
 import jax.random as jr
 import numpy as np
+
+if _pre_cache_dir:
+    Path(_pre_cache_dir).mkdir(parents=True, exist_ok=True)
+    jax.config.update("jax_compilation_cache_dir", str(Path(_pre_cache_dir).resolve()))
+    jax.config.update("jax_persistent_cache_min_entry_size_bytes", -1)
+    jax.config.update("jax_persistent_cache_min_compile_time_secs", 1.0)
 
 from pc_nox.models.graph import log_spaced_horizons
 from pc_nox.models.pbn import (
@@ -135,6 +171,7 @@ class CarRacingWrapper:
         lap_complete_percent: float = 0.95,
         domain_randomize: bool = False,
         capture_rgb: bool = False,
+        fast_render: bool = True,
     ):
         self.continuous = bool(continuous)
         self.obs_size = int(obs_size)
@@ -143,6 +180,7 @@ class CarRacingWrapper:
         self.speed_bonus = float(speed_bonus)
         self.reward_scale = float(reward_scale)
         self.capture_rgb = bool(capture_rgb)
+        self.fast_render = bool(fast_render) and (not self.capture_rgb)
         self.env = gym.make(
             "CarRacing-v3",
             continuous=self.continuous,
@@ -152,21 +190,128 @@ class CarRacingWrapper:
             disable_env_checker=True,
         )
         self.stall = 0
+        self._orig_render = getattr(self.env.unwrapped, "_render", None)
+        self._fast_render_fn = None
+        self._fast_surf = None
+        self._grass_arr = None
+        self._field_arr = None
+
+    def _build_fast_render(self):
+        """Build a vectorized frustum-culled HUD-free state_pixels renderer (~2.2x faster, cropped-obs parity)."""
+        if not self.fast_render or self._orig_render is None:
+            return self._orig_render
+        try:
+            import pygame
+            from pygame import gfxdraw
+            from gymnasium.envs.box2d.car_racing import (
+                GRASS_DIM,
+                PLAYFIELD,
+                SCALE,
+                STATE_H,
+                STATE_W,
+                WINDOW_H,
+                WINDOW_W,
+                ZOOM,
+            )
+        except Exception:
+            return self._orig_render
+
+        u = self.env.unwrapped
+        if self._fast_surf is None:
+            self._fast_surf = pygame.Surface((WINDOW_W, WINDOW_H))
+        if self._grass_arr is None:
+            grass_polys = [
+                [
+                    (GRASS_DIM * x + GRASS_DIM, GRASS_DIM * y),
+                    (GRASS_DIM * x, GRASS_DIM * y),
+                    (GRASS_DIM * x, GRASS_DIM * y + GRASS_DIM),
+                    (GRASS_DIM * x + GRASS_DIM, GRASS_DIM * y + GRASS_DIM),
+                ]
+                for x in range(-20, 20, 2)
+                for y in range(-20, 20, 2)
+            ]
+            self._grass_arr = np.asarray(grass_polys, dtype=np.float64)
+            self._field_arr = np.asarray(
+                [
+                    [PLAYFIELD, PLAYFIELD],
+                    [PLAYFIELD, -PLAYFIELD],
+                    [-PLAYFIELD, -PLAYFIELD],
+                    [-PLAYFIELD, PLAYFIELD],
+                ],
+                dtype=np.float64,
+            )
+
+        road_arr = np.asarray([[(p[0], p[1]) for p in poly] for poly, _ in u.road_poly], dtype=np.float64)
+        road_cols = [tuple(int(c) for c in col) for _, col in u.road_poly]
+        grass_col = tuple(int(c) for c in u.grass_color)
+        bg_col = tuple(int(c) for c in u.bg_color)
+        surf = self._fast_surf
+        grass_arr = self._grass_arr
+        field_arr = self._field_arr
+        orig_render = self._orig_render
+
+        def _render_fast(mode: str):
+            if mode != "state_pixels":
+                return orig_render(mode)
+            if "t" not in u.__dict__:
+                return None
+            u.surf = surf
+            angle = -u.car.hull.angle
+            zoom = 0.1 * SCALE * max(1.0 - u.t, 0.0) + ZOOM * SCALE * min(u.t, 1.0)
+            scroll_x = -(u.car.hull.position[0]) * zoom
+            scroll_y = -(u.car.hull.position[1]) * zoom
+            ca, sa = math.cos(angle), math.sin(angle)
+            tx = WINDOW_W / 2.0 + (scroll_x * ca - scroll_y * sa)
+            ty = WINDOW_H / 4.0 + (scroll_x * sa + scroll_y * ca)
+            rot = np.array([[ca * zoom, sa * zoom], [-sa * zoom, ca * zoom]], dtype=np.float64)
+            tvec = np.array([tx, ty], dtype=np.float64)
+            if u.t < 1.0:
+                surf.fill((0, 0, 0))
+                fp = (field_arr @ rot + tvec).tolist()
+                gfxdraw.aapolygon(surf, fp, bg_col)
+                gfxdraw.filled_polygon(surf, fp, bg_col)
+            else:
+                surf.fill(bg_col)
+            for arr, cols in ((grass_arr, None), (road_arr, road_cols)):
+                pts = arr @ rot + tvec
+                in_x = (pts[:, :, 0].max(axis=1) >= -4.0) & (pts[:, :, 0].min(axis=1) <= WINDOW_W + 4.0)
+                in_y = (pts[:, :, 1].max(axis=1) >= -4.0) & (pts[:, :, 1].min(axis=1) <= WINDOW_H + 4.0)
+                vis = np.flatnonzero(in_x & in_y)
+                pts_vis = pts[vis]
+                if cols is None:
+                    for p in pts_vis.tolist():
+                        gfxdraw.aapolygon(surf, p, grass_col)
+                        gfxdraw.filled_polygon(surf, p, grass_col)
+                else:
+                    for idx, p in zip(vis, pts_vis.tolist()):
+                        c = cols[idx]
+                        gfxdraw.aapolygon(surf, p, c)
+                        gfxdraw.filled_polygon(surf, p, c)
+            u.car.draw(surf, zoom, (tx, ty), angle, False)
+            flipped = pygame.transform.flip(surf, False, True)
+            return u._create_image_array(flipped, (STATE_W, STATE_H))
+
+        return _render_fast
 
     def reset(self, seed: int) -> Tuple[np.ndarray, np.ndarray, Optional[np.ndarray]]:
+        unwrapped = self.env.unwrapped
+        if self._orig_render is not None:
+            unwrapped._render = self._orig_render
         frame, _ = self.env.reset(seed=int(seed))
         self.stall = 0
+        self._fast_render_fn = self._build_fast_render()
+        if self._fast_render_fn is not None:
+            unwrapped._render = self._fast_render_fn
         noop = np.zeros((3,), dtype=np.float32) if self.continuous else 0
-        unwrapped = self.env.unwrapped
         skip_intermediate_render = (not self.capture_rgb) and hasattr(unwrapped, "_render")
         if skip_intermediate_render:
-            orig_render = unwrapped._render
+            base_render = unwrapped._render
             try:
                 unwrapped._render = lambda _mode: unwrapped.state
                 for _ in range(11):
                     _, _, _, _, _ = self.env.step(noop)
             finally:
-                unwrapped._render = orig_render
+                unwrapped._render = base_render
             frame, _, _, _, _ = self.env.step(noop)
         else:
             for _ in range(12):
@@ -537,6 +682,7 @@ def run(args: argparse.Namespace, run_dir: Path) -> None:
         intero_dim=3,
         planning_space=planning_space,
         planning_levels=str(args.planning_levels),
+        rollout_dtype=str(args.rollout_dtype),
         ensemble_members=int(args.ensemble_members),
         ensemble_hidden_dim=int(args.ensemble_hidden_dim),
         ensemble_lr=float(args.ensemble_lr),
@@ -576,6 +722,8 @@ def run(args: argparse.Namespace, run_dir: Path) -> None:
         s2_min_trust=float(args.s2_min_trust),
         enable_multihorizon=True,
         mh_horizons=mh_horizons,
+        mh_cov_mode=str(args.mh_cov_mode),
+        mh_cov_rank=int(args.mh_cov_rank),
         mh_target_mode="obs_and_intero",
         mh_obs_pool_shape=(7, 7),
         enable_habit=True,
@@ -620,7 +768,7 @@ def run(args: argparse.Namespace, run_dir: Path) -> None:
         f"| merge={state.model.config.prior_merge}"
     )
     print(
-        f"  planning / EFE       = space={planning_space} | levels={agent.pbn_system.latent_levels} (z_dim={agent.latent_dim}) "
+        f"  planning / EFE       = space={planning_space} (dtype={args.rollout_dtype}) | levels={agent.pbn_system.latent_levels} (z_dim={agent.latent_dim}) "
         f"| H={args.efe_horizon} | N={args.efe_cem_candidates}x{args.efe_cem_iters} | centers={args.efe_n_centers} "
         f"| noise_beta={args.efe_noise_beta} | commit={args.plan_commit_steps} | s2_ood_z={args.s2_ood_surprise_z}"
     )
@@ -630,7 +778,10 @@ def run(args: argparse.Namespace, run_dir: Path) -> None:
         f"| anchor={hcfg.enable_continual_anchor} (lam={hcfg.continual_anchor_config.anchor_strength}) "
         f"| t1_replay={hcfg.enable_tier1_replay} ({hcfg.replay_config.mode}/{hcfg.replay_config.replay_every})"
     )
-    print(f"  belief / MH          = belief_mode={args.belief_mode} (dim={agent.belief_dim}) | mh_horizons={mh_horizons}")
+    print(
+        f"  belief / MH          = belief_mode={args.belief_mode} (dim={agent.belief_dim}) "
+        f"| mh_horizons={mh_horizons} (cov={state.mh_state.head_config.cov_mode}) | fast_render={args.fast_render}"
+    )
     print("=" * 88, flush=True)
 
     # --- CarRacing-Specific Differentiable Windshield Sightline Preferences --- #
@@ -927,12 +1078,13 @@ def run(args: argparse.Namespace, run_dir: Path) -> None:
     # --- Online Training Loop --- #
     train_env = CarRacingWrapper(
         continuous=args.continuous, obs_size=obs_size, action_repeat=args.action_repeat,
-        stall_limit=args.stall_limit, domain_randomize=args.domain_randomize, capture_rgb=False,
+        stall_limit=args.stall_limit, domain_randomize=args.domain_randomize,
+        capture_rgb=False, fast_render=bool(args.fast_render),
     )
     eval_env = CarRacingWrapper(
         continuous=args.continuous, obs_size=obs_size, action_repeat=args.action_repeat,
         stall_limit=args.stall_limit, domain_randomize=args.domain_randomize,
-        capture_rgb=(args.save_videos or args.render_eval),
+        capture_rgb=(args.save_videos or args.render_eval), fast_render=bool(args.fast_render),
     ) if args.eval_every > 0 else None
     viewer = LiveFrameViewer(enabled=args.render_eval)
     recent_returns: List[float] = []
@@ -1100,6 +1252,19 @@ def parse_args(argv: Optional[List[str]] = None) -> argparse.Namespace:
                    help="Backwards-compatible alias for --planning-space ('pixel' -> 'observation')")
     p.add_argument("--planning-levels", choices=("auto", "deepest", "mid", "shallow", "top_dense", "multi_scale"), default="auto",
                    help="PBN hierarchy levels used for latent/hybrid planning & memory (default: auto)")
+    p.add_argument("--rollout-dtype", choices=("float32", "bfloat16"), default="float32",
+                   help="Read-only imagination rollout precision (default: float32; 'bfloat16' uses TensorCores)")
+    p.add_argument("--mh-cov-mode", choices=("auto", "sherman_morrison", "low_rank_diag", "diagonal"), default="auto",
+                   help="Multi-horizon Bayesian head covariance mode (default: auto)")
+    p.add_argument("--mh-cov-rank", type=int, default=16,
+                   help="Low-rank Woodbury covariance rank when --mh-cov-mode low_rank_diag (default: 16)")
+    p.add_argument("--xla-autotune", action="store_true", default=False,
+                   help="Enable XLA GPU kernel autotuning (pairs best with --rollout-dtype bfloat16 & --jax-cache-dir)")
+    p.add_argument("--jax-cache-dir", type=str, default=None,
+                   help="Directory for JAX persistent XLA compilation cache (near-instant repeat startups)")
+    p.add_argument("--fast-render", dest="fast_render", action="store_true", default=True,
+                   help="Use vectorized frustum-culled HUD-free CarRacing state_pixels renderer (default: True)")
+    p.add_argument("--no-fast-render", dest="fast_render", action="store_false")
     p.add_argument("--belief-mode", choices=("hybrid", "latent"), default="hybrid")
     p.add_argument("--ensemble-members", type=int, default=4)
     p.add_argument("--ensemble-hidden-dim", type=int, default=96)

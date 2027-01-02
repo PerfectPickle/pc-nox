@@ -180,6 +180,7 @@ class PbnAgentConfig:
     # --- Planning space, level selection & EFE imagination ---
     planning_space: str = "latent"  # "latent" | "observation" | "hybrid"
     planning_levels: Union[str, Tuple[int, ...]] = "auto"
+    rollout_dtype: str = "float32"  # "float32" | "bfloat16" (read-only imagination forward precision)
     ensemble_members: int = 5
     ensemble_hidden_dim: int = 128
     ensemble_lr: float = 1e-3
@@ -214,6 +215,8 @@ class PbnAgentConfig:
     enable_multihorizon: bool = True
     mh_horizons: Tuple[int, ...] = (2, 4, 8)
     mh_forgetting: float = 0.998
+    mh_cov_mode: str = "auto"  # "auto" | "sherman_morrison" | "low_rank_diag" | "diagonal"
+    mh_cov_rank: int = 16
     mh_target_mode: str = "auto"  # "auto" | "intero" | "latent" | "obs_and_intero"
     mh_obs_pool_shape: Tuple[int, int] = (7, 7)
 
@@ -471,6 +474,13 @@ def build_pbn_agent(
         )
     if config.belief_mode not in ("latent", "hybrid"):
         raise ValueError(f"belief_mode must be 'latent' or 'hybrid', got {config.belief_mode!r}")
+    if str(config.rollout_dtype).lower() not in ("float32", "fp32", "bfloat16", "bf16"):
+        raise ValueError(f"rollout_dtype must be 'float32' or 'bfloat16', got {config.rollout_dtype!r}")
+    if str(config.mh_cov_mode) not in ("auto", "sherman_morrison", "low_rank_diag", "diagonal"):
+        raise ValueError(
+            f"mh_cov_mode must be 'auto', 'sherman_morrison', 'low_rank_diag', or 'diagonal', "
+            f"got {config.mh_cov_mode!r}"
+        )
 
     is_spatial = isinstance(in_dim_or_shape, tuple) and len(in_dim_or_shape) == 3
     in_shape: Tuple[int, ...] = (
@@ -604,6 +614,8 @@ def build_pbn_agent(
             target_shape=tuple(int(x) for x in sample_mh_tgt.shape),
             latent_levels=pbn_sys.latent_levels,
             forgetting=float(config.mh_forgetting),
+            cov_mode=str(config.mh_cov_mode),
+            cov_rank=int(config.mh_cov_rank),
             hier_config=pbn_sys.hier_config,
             key=k_mh,
         )
@@ -1077,16 +1089,29 @@ def pbn_agent_act(
         hcfg_dec = agent.pbn_system.hier_config
         if (hcfg_dec.decode_mode != "native_decoder") and (not st.hier_state.obs_readout.enabled):
             hcfg_dec = replace(hcfg_dec, decode_mode="native_decoder")
+        use_bf16_dec = (
+            str(cfg.rollout_dtype).lower() in ("bfloat16", "bf16")
+            and (hcfg_dec.decode_mode == "native_decoder" or not st.hier_state.obs_readout.enabled)
+        )
+        dec_model = (
+            jax.tree_util.tree_map(
+                lambda x: x.astype(jnp.bfloat16) if (eqx.is_inexact_array(x) and x.dtype != jnp.bfloat16) else x,
+                st.model,
+            )
+            if use_bf16_dec
+            else st.model
+        )
 
         def _dec(z_v: Array) -> Array:
+            z_in = z_v.astype(jnp.bfloat16) if use_bf16_dec else z_v
             y_hat, _ = decode_pbn_memory_latent(
-                st.model,
+                dec_model,
                 st.hier_state.obs_readout,
-                z_v,
+                z_in,
                 agent.pbn_system.latent_levels,
                 hcfg_dec,
             )
-            return y_hat
+            return y_hat.astype(jnp.float32) if use_bf16_dec else y_hat
 
         return _dec
 
@@ -1265,6 +1290,7 @@ def pbn_agent_act(
                         hier_state=st.hier_state if cfg.enable_3tier else None,
                         hier_config=agent.pbn_system.hier_config if cfg.enable_3tier else None,
                         latent_levels=agent.pbn_system.latent_levels if cfg.enable_3tier else None,
+                        rollout_dtype=str(cfg.rollout_dtype),
                         key=k_plan,
                     )
                 return plan_pbn_latent_discrete_efe(
@@ -1493,6 +1519,7 @@ def pbn_agent_act(
                     hier_state=st.hier_state if cfg.enable_3tier else None,
                     hier_config=agent.pbn_system.hier_config if cfg.enable_3tier else None,
                     latent_levels=agent.pbn_system.latent_levels if cfg.enable_3tier else None,
+                    rollout_dtype=str(cfg.rollout_dtype),
                     key=k_plan,
                 )
             return plan_pbn_latent_continuous_efe(

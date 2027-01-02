@@ -345,3 +345,127 @@ def test_cbo_mppi_scan_planner_and_rollout_without_sigreg():
     assert jnp.all(jnp.isfinite(plan1.plan_mean))
     np.testing.assert_allclose(np.asarray(plan1.action), np.asarray(plan2.action), atol=1e-6)
     np.testing.assert_allclose(np.asarray(plan1.plan_std), np.asarray(plan2.plan_std), atol=1e-6)
+
+
+def test_bf16_imagination_rollout_and_planner_outputs_fp32_finite():
+    """rollout_dtype='bfloat16' must keep FP32 outputs/reductions finite and close to float32."""
+    cfg = PbnAgentConfig(
+        widths=(8, 16, 12),
+        memory_kind="mamba3",
+        action_mode="continuous",
+        action_low=(-1.0, -1.0),
+        action_high=(1.0, 1.0),
+        intero_dim=2,
+        enable_3tier=True,
+        planning_space="observation",
+        rollout_dtype="bfloat16",
+        efe_horizon=4,
+        efe_cem_samples=8,
+        efe_cem_elites=3,
+        efe_cem_iters=2,
+        efe_particles=2,
+        efe_mc_dropout=True,
+        enable_multihorizon=True,
+        mh_horizons=(1, 2, 4),
+        mh_cov_mode="low_rank_diag",
+        mh_cov_rank=8,
+    )
+    agent = build_pbn_agent(8, config=cfg, key=jr.PRNGKey(21))
+    assert agent.state.mh_state.head_config.cov_mode == "low_rank_diag"
+    assert agent.state.mh_state.head_config.rank == 8
+
+    st = agent.state
+    x0 = jr.normal(jr.PRNGKey(22), (8,), dtype=jnp.float32) * 0.25
+    ctrl = jr.uniform(jr.PRNGKey(23), (4, 2), minval=-0.5, maxval=0.5, dtype=jnp.float32)
+
+    ro_f32 = rollout_pbn_imagination(
+        st.model,
+        st.hier_state.tick_state.pbn_state,
+        horizon=4,
+        control_seq=ctrl,
+        x_init=x0,
+        n_particles=2,
+        mc_dropout=False,
+        hier_state=st.hier_state,
+        hier_config=agent.pbn_system.hier_config,
+        latent_levels=agent.pbn_system.latent_levels,
+        rollout_dtype="float32",
+        key=jr.PRNGKey(24),
+    )
+    ro_bf16 = rollout_pbn_imagination(
+        st.model,
+        st.hier_state.tick_state.pbn_state,
+        horizon=4,
+        control_seq=ctrl,
+        x_init=x0,
+        n_particles=2,
+        mc_dropout=False,
+        hier_state=st.hier_state,
+        hier_config=agent.pbn_system.hier_config,
+        latent_levels=agent.pbn_system.latent_levels,
+        rollout_dtype="bfloat16",
+        key=jr.PRNGKey(24),
+    )
+    assert ro_bf16.obs_mean.dtype == jnp.float32
+    assert ro_bf16.aleatoric_var.dtype == jnp.float32
+    assert ro_bf16.intero_mean.dtype == jnp.float32
+    assert jnp.all(jnp.isfinite(ro_bf16.obs_mean))
+    assert jnp.all(jnp.isfinite(ro_bf16.aleatoric_var))
+    np.testing.assert_allclose(np.asarray(ro_bf16.obs_mean), np.asarray(ro_f32.obs_mean), atol=5e-2, rtol=5e-2)
+
+    kernels, packed = make_packed_pbn_agent_kernels(agent, st, distill_habit=False)
+    packed = kernels.reset_episode(packed, episode_id=0)
+    packed, act, m_vec = kernels.step_online(
+        packed,
+        x0,
+        action_taken=jnp.zeros((2,), dtype=jnp.float32),
+        intero_target=jnp.zeros((2,), dtype=jnp.float32),
+        efe_weight=0.25,
+        key=jr.PRNGKey(25),
+    )
+    assert act.dtype == jnp.float32 and jnp.all(jnp.isfinite(act))
+    assert jnp.all(jnp.isfinite(m_vec))
+
+
+@pytest.mark.parametrize("mh_cov_mode", ["low_rank_diag", "diagonal"])
+def test_agent_mh_cov_mode_and_hybrid_bf16_decoder(mh_cov_mode):
+    """PbnAgent supports mh_cov_mode overrides and hybrid BF16 native observation decoding."""
+    cfg = PbnAgentConfig(
+        stage_shapes=((4, 4, 4), (8,)),
+        memory_kind="dpc_cgc",
+        action_mode="continuous",
+        action_low=(-1.0, -1.0),
+        action_high=(1.0, 1.0),
+        intero_dim=2,
+        enable_3tier=True,
+        enable_product_key=False,
+        planning_space="hybrid",
+        rollout_dtype="bfloat16",
+        decode_mode="native_decoder",
+        efe_horizon=3,
+        efe_cem_samples=6,
+        efe_cem_elites=2,
+        efe_cem_iters=1,
+        enable_multihorizon=True,
+        mh_horizons=(1, 3),
+        mh_cov_mode=mh_cov_mode,
+        mh_cov_rank=8,
+        enable_habit=True,
+        enable_rl=True,
+        rl_value_horizons=(2, 4),
+    )
+    agent = build_pbn_agent((3, 8, 8), config=cfg, key=jr.PRNGKey(31))
+    assert agent.state.mh_state.head_config.cov_mode == mh_cov_mode
+    kernels, packed = make_packed_pbn_agent_kernels(agent, agent.state, distill_habit=False)
+    packed = kernels.reset_episode(packed, episode_id=0)
+    obs = jr.normal(jr.PRNGKey(32), (3, 8, 8), dtype=jnp.float32) * 0.2
+    packed, act, m_vec = kernels.step_online(
+        packed,
+        obs,
+        action_taken=jnp.zeros((2,), dtype=jnp.float32),
+        intero_target=jnp.zeros((2,), dtype=jnp.float32),
+        efe_weight=0.25,
+        key=jr.PRNGKey(33),
+    )
+    assert act.dtype == jnp.float32 and jnp.all(jnp.isfinite(act))
+    assert jnp.all(jnp.isfinite(m_vec))

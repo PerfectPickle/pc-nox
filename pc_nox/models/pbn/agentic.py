@@ -51,7 +51,12 @@ from jaxtyping import Array, PRNGKeyArray
 
 from pc_nox.memory.product_key import query_product_key_memory
 from pc_nox.memory.titans_hope import query_titans_hope_memory
-from pc_nox.memory.whitened_sequence import query_whitened_sequence_memory
+from pc_nox.memory.whitened_sequence import (
+    PrecomputedWhitenedQuery,
+    precompute_whitened_query,
+    query_whitened_sequence_memory,
+    query_whitened_sequence_memory_precomputed,
+)
 from pc_nox.models.graph.bayesian_heads import (
     BayesianHeadConfig,
     BayesianLinearHeadState,
@@ -308,18 +313,31 @@ def predict_pbn_multihorizon(
     action_summaries: Optional[Mapping[int, Array]] = None,
 ) -> Dict[int, PbnHorizonForecast]:
     """Predict calibrated multi-horizon forecasts for every horizon $h \\in \\mathcal{H}$."""
+    phis = jnp.stack(
+        [
+            _pbn_mh_feature(
+                mh,
+                z_curr,
+                h,
+                None if action_summaries is None else action_summaries.get(h, None),
+            )
+            for h in mh.horizons
+        ],
+        axis=0,
+    )
+    heads_stacked = jax.tree_util.tree_map(lambda *xs: jnp.stack(xs, axis=0), *mh.bayes_heads)
+    bps = jax.vmap(lambda hd, ph: predict_bayesian_linear_head(hd, ph, mh.head_config))(
+        heads_stacked, phis
+    )
     out: Dict[int, PbnHorizonForecast] = {}
     for idx, h in enumerate(mh.horizons):
-        u_h = None if action_summaries is None else action_summaries.get(h, None)
-        phi = _pbn_mh_feature(mh, z_curr, h, u_h)
-        bp = predict_bayesian_linear_head(mh.bayes_heads[idx], phi, mh.head_config)
         out[h] = PbnHorizonForecast(
-            mean=jnp.reshape(bp.mean, mh.target_shape),
-            aleatoric_var=jnp.reshape(bp.aleatoric_var, mh.target_shape),
-            epistemic_var=jnp.reshape(bp.epistemic_var, mh.target_shape),
-            total_var=jnp.reshape(bp.total_var, mh.target_shape),
-            param_ig=bp.param_ig,
-            expected_ambiguity=bp.expected_ambiguity,
+            mean=jnp.reshape(bps.mean[idx], mh.target_shape),
+            aleatoric_var=jnp.reshape(bps.aleatoric_var[idx], mh.target_shape),
+            epistemic_var=jnp.reshape(bps.epistemic_var[idx], mh.target_shape),
+            total_var=jnp.reshape(bps.total_var[idx], mh.target_shape),
+            param_ig=bps.param_ig[idx],
+            expected_ambiguity=bps.expected_ambiguity[idx],
         )
     return out
 
@@ -367,13 +385,14 @@ def update_pbn_multihorizon(
         ctrl_pad = jnp.reshape(jnp.asarray(control_input, dtype=z_curr.dtype), (mh.action_dim,))
     controls_next = buf.controls.at[w_idx].set(jax.lax.stop_gradient(ctrl_pad))
 
-    new_heads = []
-    for idx, h in enumerate(mh.horizons):
+    phi_list = []
+    valid_list = []
+    for h in mh.horizons:
         # Anchor stored h steps ago sits at (write_idx - h) % cap
         anc_slot = (w_idx - h) % cap
         has_enough = buf.count >= h
         same_ep = buf.episode_ids[anc_slot] == ep
-        valid = has_enough & same_ep
+        valid_list.append(has_enough & same_ep)
         z_anc = buf.latents[anc_slot]
 
         u_avg = None
@@ -388,10 +407,21 @@ def update_pbn_multihorizon(
                 u_seq = buf.controls[offsets, : mh.action_dim]
             u_avg = jnp.mean(u_seq, axis=0)
 
-        phi = _pbn_mh_feature(mh, z_anc, h, u_avg)
-        upd = update_bayesian_linear_head(mh.bayes_heads[idx], phi, y_flat, mh.head_config)
-        gated = jax.tree_util.tree_map(lambda u, c: jnp.where(valid, u, c), upd, mh.bayes_heads[idx])
-        new_heads.append(gated)
+        phi_list.append(_pbn_mh_feature(mh, z_anc, h, u_avg))
+
+    phis = jnp.stack(phi_list, axis=0)
+    valids = jnp.stack(valid_list, axis=0)
+    heads_stacked = jax.tree_util.tree_map(lambda *xs: jnp.stack(xs, axis=0), *mh.bayes_heads)
+
+    def _update_one_head(hd: BayesianLinearHeadState, ph: Array, is_val: Array) -> BayesianLinearHeadState:
+        upd = update_bayesian_linear_head(hd, ph, y_flat, mh.head_config)
+        return jax.tree_util.tree_map(lambda u, c: jnp.where(is_val, u, c), upd, hd)
+
+    updated_stacked = jax.vmap(_update_one_head)(heads_stacked, phis, valids)
+    new_heads = tuple(
+        jax.tree_util.tree_map(lambda a, i=idx: a[i], updated_stacked)
+        for idx in range(len(mh.horizons))
+    )
 
     # Push current latent & control into circular buffer
     buf_next = PbnHorizonBuffer(
@@ -440,6 +470,7 @@ def rollout_pbn_imagination(
     hier_state: Optional[PbnMemoryHierarchyState] = None,
     hier_config: Optional[PbnMemoryHierarchyConfig] = None,
     latent_levels: Optional[Sequence[int]] = None,
+    wmcahn_precomp: Optional[PrecomputedWhitenedQuery] = None,
     key: PRNGKeyArray = jr.PRNGKey(0),
 ) -> PbnImaginationRollout:
     """Open-loop multi-particle MC-dropout imagination rollout from `state_init`.
@@ -500,12 +531,18 @@ def rollout_pbn_imagination(
             if use_pk_hier
             else jnp.asarray(False)
         )
+        eff_wm_precomp = (
+            wmcahn_precomp
+            if wmcahn_precomp is not None
+            else precompute_whitened_query(hier_state.wmcahn, hier_config.wmcahn_config)
+        )
     else:
         t3_tr_ratio = jnp.asarray(1.0, dtype=jnp.float32)
         t3_base_trusted = jnp.asarray(False)
         t2_base_trusted = jnp.asarray(False)
         use_pk_hier = False
         t25_base_trusted = jnp.asarray(False)
+        eff_wm_precomp = None
 
     def single_particle(p_key: PRNGKeyArray):
         step_keys = jr.split(p_key, h_int)
@@ -517,7 +554,9 @@ def rollout_pbn_imagination(
             if use_hier:
                 # Phase-aligned (z_t, h_t, u_t) query matching `memory_hierarchy.py`!
                 mkey = build_pbn_memory_key(z_prev, u_step, model, hier_config, h_vec=h_prev_vec)
-                t3 = query_whitened_sequence_memory(hier_state.wmcahn, mkey, hier_config.wmcahn_config)
+                t3 = query_whitened_sequence_memory_precomputed(
+                    hier_state.wmcahn, eff_wm_precomp, mkey, hier_config.wmcahn_config
+                )
                 t2 = query_titans_hope_memory(hier_state.titans, mkey, hier_config.titans_config)
                 pk = (
                     query_product_key_memory(hier_state.product_key, mkey, hier_config.product_key_config)
@@ -553,6 +592,7 @@ def rollout_pbn_imagination(
                 memory_priors=mem_priors,
                 key=k_step,
                 inference=not mc_dropout,
+                compute_online_reg=False,
             )
             obs_pred = out.decoder_outputs[0]
             if model.config.enable_precision:
@@ -973,22 +1013,21 @@ def _solve_continuous_efe_plan(
 
         beta_eff = float(beta_elite) if (beta_elite is not None and float(beta_elite) > 0.0) else 4.0
         iter_keys = jr.split(k_loop, iters)
-        mppi_seq = mean
-        best_seq = mean
-        best_efe = None
 
-        for i in range(iters):
-            ks, ke, kd = jr.split(iter_keys[i], 3)
+        def _cbo_step(carry, inp):
+            cur_centers, cur_std = carry
+            iter_idx, it_key = inp
+            ks, ke, kd = jr.split(it_key, 3)
             c_keys = jr.split(ks, n_c)
 
             def _sample_center(c_m, c_k):
                 eps = _sample_colored_antithetic(
                     c_k, l_per_c - 1, h_int, act_dim, a_rho, antithetic=antithetic
                 )
-                pert = jnp.clip(c_m[None, :, :] + std[None, :, :] * eps, low, high)
+                pert = jnp.clip(c_m[None, :, :] + cur_std[None, :, :] * eps, low, high)
                 return jnp.concatenate([c_m[None, :, :], pert], axis=0)
 
-            cand_3d = jax.vmap(_sample_center)(centers, c_keys)  # (n_c, L, H, A)
+            cand_3d = jax.vmap(_sample_center)(cur_centers, c_keys)  # (n_c, L, H, A)
             flat_cand = jnp.reshape(cand_3d, (n_c * l_per_c, h_int, act_dim))
             efes = eval_batch(flat_cand, ke)
             g_flat = _sanitize_efe(efes.total_efe)
@@ -1026,24 +1065,32 @@ def _solve_continuous_efe_plan(
             m_cons = jnp.sum(omega[:, None, None] * m_loc, axis=0)
 
             best_flat_i = jnp.argmin(g_flat)
-            best_seq = flat_cand[best_flat_i]
-            best_efe = jax.tree_util.tree_map(lambda a: a[best_flat_i], efes)
+            b_seq = flat_cand[best_flat_i]
+            b_efe = jax.tree_util.tree_map(lambda a: a[best_flat_i], efes)
 
-            if i < iters - 1:
-                diff = m_loc - m_cons[None, :, :]
-                dist = jnp.sqrt(jnp.sum(diff * diff, axis=(1, 2), keepdims=True) + 1e-8)
-                xi = _sample_colored_antithetic(kd, n_c, h_int, act_dim, a_rho, antithetic=False)
-                xi = xi / math.sqrt(float(h_int * act_dim))
-                centers = jnp.clip(
-                    m_loc - float(cbo_drift) * diff + float(cbo_diffusion) * dist * xi,
-                    low,
-                    high,
-                )
-                std = jnp.maximum(0.85 * std, float(min_std))
-            else:
-                # Select lowest-free-energy basin & output its crisp local MPPI weighted mean
-                i_star = jnp.argmin(free_e)
-                mppi_seq = m_loc[i_star]
+            diff = m_loc - m_cons[None, :, :]
+            dist = jnp.sqrt(jnp.sum(diff * diff, axis=(1, 2), keepdims=True) + 1e-8)
+            xi = _sample_colored_antithetic(kd, n_c, h_int, act_dim, a_rho, antithetic=False)
+            xi = xi / math.sqrt(float(h_int * act_dim))
+            cand_centers = jnp.clip(
+                m_loc - float(cbo_drift) * diff + float(cbo_diffusion) * dist * xi,
+                low,
+                high,
+            )
+            cand_std = jnp.maximum(0.85 * cur_std, float(min_std))
+            is_last = iter_idx >= (iters - 1)
+            nxt_centers = jnp.where(is_last, cur_centers, cand_centers)
+            nxt_std = jnp.where(is_last, cur_std, cand_std)
+            i_star = jnp.argmin(free_e)
+            m_seq = m_loc[i_star]
+            return (nxt_centers, nxt_std), (m_seq, b_seq, b_efe)
+
+        (_, std), (mppi_all, best_seq_all, best_efe_all) = jax.lax.scan(
+            _cbo_step, (centers, std), (jnp.arange(iters, dtype=jnp.int32), iter_keys)
+        )
+        mppi_seq = mppi_all[-1]
+        best_seq = best_seq_all[-1]
+        best_efe = jax.tree_util.tree_map(lambda a: a[-1], best_efe_all)
 
         out_act = best_seq[0] if return_mode == "best" else mppi_seq[0]
         return out_act, mppi_seq, std, best_seq, best_efe
@@ -1188,6 +1235,11 @@ def plan_pbn_discrete_efe(
     n_act = int(num_actions)
     h_int = int(horizon)
     ar = max(1, int(action_repeat))
+    wm_precomp = (
+        precompute_whitened_query(hier_state.wmcahn, hier_config.wmcahn_config)
+        if (hier_state is not None and hier_config is not None and latent_levels is not None)
+        else None
+    )
 
     def eval_sequences(action_seqs: Array, eval_key: PRNGKeyArray) -> PbnEFEBreakdown:
         ctrl_seqs = sequences_to_control(
@@ -1208,6 +1260,7 @@ def plan_pbn_discrete_efe(
                 hier_state=hier_state,
                 hier_config=hier_config,
                 latent_levels=latent_levels,
+                wmcahn_precomp=wm_precomp,
                 key=k_pol,
             )
             return compute_pbn_efe(
@@ -1303,6 +1356,11 @@ def plan_pbn_continuous_efe(
     if act_dim <= 0:
         raise ValueError("plan_pbn_continuous_efe requires model.config.action_dim > 0")
     h_int = int(horizon)
+    wm_precomp = (
+        precompute_whitened_query(hier_state.wmcahn, hier_config.wmcahn_config)
+        if (hier_state is not None and hier_config is not None and latent_levels is not None)
+        else None
+    )
 
     def eval_batch(c_seqs: Array, eval_key: PRNGKeyArray) -> PbnEFEBreakdown:
         p_keys = jr.split(eval_key, c_seqs.shape[0])
@@ -1319,6 +1377,7 @@ def plan_pbn_continuous_efe(
                 hier_state=hier_state,
                 hier_config=hier_config,
                 latent_levels=latent_levels,
+                wmcahn_precomp=wm_precomp,
                 key=k_pol,
             )
             return compute_pbn_efe(

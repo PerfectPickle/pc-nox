@@ -43,7 +43,11 @@ from jaxtyping import Array, PRNGKeyArray
 
 from pc_nox.memory.product_key import query_product_key_memory
 from pc_nox.memory.titans_hope import query_titans_hope_memory
-from pc_nox.memory.whitened_sequence import query_whitened_sequence_memory
+from pc_nox.memory.whitened_sequence import (
+    PrecomputedWhitenedQuery,
+    precompute_whitened_query,
+    query_whitened_sequence_memory_precomputed,
+)
 from pc_nox.models.graph.bayesian_heads import (
     BayesianHeadConfig,
     BayesianLinearHeadState,
@@ -579,6 +583,7 @@ def rollout_pbn_latent_imagination(
     hier_config: Optional[PbnMemoryHierarchyConfig] = None,
     model_for_key=None,
     obs_decoder_fn: Optional[Callable[[Array], Array]] = None,
+    wmcahn_precomp: Optional[PrecomputedWhitenedQuery] = None,
 ) -> PbnLatentRollout:
     """Fast $E$-particle open-loop imagination rollout strictly inside PBN's latent space.
 
@@ -621,12 +626,18 @@ def rollout_pbn_latent_imagination(
             else jnp.asarray(False)
         )
         h_vec0 = hier_state.prev_h
+        eff_wm_precomp = (
+            wmcahn_precomp
+            if wmcahn_precomp is not None
+            else precompute_whitened_query(hier_state.wmcahn, hier_config.wmcahn_config)
+        )
     else:
         t3_base_ok = jnp.asarray(False)
         t2_ok = jnp.asarray(False)
         use_pk = False
         t25_ok = jnp.asarray(False)
         h_vec0 = None
+        eff_wm_precomp = None
 
     def scan_body(z_e_prev, inp):
         u_step, step_idx = inp
@@ -641,7 +652,9 @@ def rollout_pbn_latent_imagination(
             step_mem_ok = (step_idx == 0) if has_h_in_key else jnp.asarray(True)
             z_mean_prev = jnp.mean(z_e_prev, axis=0)
             mkey = build_pbn_memory_key(z_mean_prev, u_in, model_for_key, hier_config, h_vec=h_vec0)
-            t3 = query_whitened_sequence_memory(hier_state.wmcahn, mkey, hier_config.wmcahn_config)
+            t3 = query_whitened_sequence_memory_precomputed(
+                hier_state.wmcahn, eff_wm_precomp, mkey, hier_config.wmcahn_config
+            )
             t2 = query_titans_hope_memory(hier_state.titans, mkey, hier_config.titans_config)
             pk = (
                 query_product_key_memory(hier_state.product_key, mkey, hier_config.product_key_config)
@@ -868,6 +881,16 @@ def plan_pbn_latent_discrete_efe(
     n_act = int(num_actions)
     h_int = int(horizon)
     ar = max(1, int(action_repeat))
+    wm_precomp = (
+        precompute_whitened_query(hier_state.wmcahn, hier_config.wmcahn_config)
+        if (
+            hier_state is not None
+            and hier_config is not None
+            and model_for_key is not None
+            and hier_state.prev_z.shape[0] == ens.z_dim
+        )
+        else None
+    )
 
     def eval_sequences(action_seqs: Array) -> PbnLatentEFEBreakdown:
         ctrl_seqs = sequences_to_control(
@@ -884,6 +907,7 @@ def plan_pbn_latent_discrete_efe(
                 hier_config=hier_config,
                 model_for_key=model_for_key,
                 obs_decoder_fn=obs_decoder_fn,
+                wmcahn_precomp=wm_precomp,
             )
             u_sum = jnp.mean(c_seq, axis=0) if multihorizon_state is not None else None
             return compute_pbn_latent_efe(
@@ -989,6 +1013,16 @@ def plan_pbn_latent_continuous_efe(
     if act_dim <= 0:
         raise ValueError("plan_pbn_latent_continuous_efe requires ens.action_dim > 0")
     h_int = int(horizon)
+    wm_precomp = (
+        precompute_whitened_query(hier_state.wmcahn, hier_config.wmcahn_config)
+        if (
+            hier_state is not None
+            and hier_config is not None
+            and model_for_key is not None
+            and hier_state.prev_z.shape[0] == ens.z_dim
+        )
+        else None
+    )
 
     def eval_one(c_seq: Array) -> PbnLatentEFEBreakdown:
         ro = rollout_pbn_latent_imagination(
@@ -1000,6 +1034,7 @@ def plan_pbn_latent_continuous_efe(
             hier_config=hier_config,
             model_for_key=model_for_key,
             obs_decoder_fn=obs_decoder_fn,
+            wmcahn_precomp=wm_precomp,
         )
         u_sum = jnp.mean(c_seq, axis=0) if multihorizon_state is not None else None
         return compute_pbn_latent_efe(

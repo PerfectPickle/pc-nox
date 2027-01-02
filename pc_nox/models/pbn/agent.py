@@ -524,6 +524,7 @@ def build_pbn_agent(
             replay_lr_scale=float(config.replay_lr_scale),
         ),
         auto_refresh_every=int(config.auto_refresh_every),
+        prequery_next_priors=(str(config.control_timing) != "transition"),
     )
 
     wm_optim = optax.chain(
@@ -776,7 +777,7 @@ def reset_pbn_agent_episode(
         agent.pbn_system.hier_config,
     )
     next_ep = (
-        jnp.asarray(int(episode_id), dtype=jnp.int32)
+        jnp.asarray(episode_id, dtype=jnp.int32)
         if episode_id is not None
         else state.episode_id + jnp.asarray(1, dtype=jnp.int32)
     )

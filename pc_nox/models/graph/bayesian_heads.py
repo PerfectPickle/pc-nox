@@ -185,6 +185,22 @@ def _woodbury_apply(diag_d: Array, u_mat: Array, vec: Array, jitter: float) -> A
     return inv_d_v - jnp.matmul(inv_d_u, solved, precision=_HI)
 
 
+def _woodbury_apply_matrix(diag_d: Array, u_mat: Array, mat: Array, jitter: float) -> Array:
+    r"""Apply $(\operatorname{diag}(\mathbf{d}) + \mathbf{U}\mathbf{U}^\top)^{-1}\mathbf{M}$
+    for a `(D, K)` matrix $\mathbf{M}$ by factoring the `(r, r)` capacitance matrix ONCE
+    via Cholesky in $\mathcal{O}(D r K + r^3)$ instead of solving `K` separate systems."""
+    inv_d = 1.0 / jnp.maximum(diag_d, jitter)
+    inv_d_m = inv_d[:, None] * mat                         # (D, K)
+    inv_d_u = inv_d[:, None] * u_mat                       # (D, r)
+    r = u_mat.shape[1]
+    cap = jnp.eye(r, dtype=u_mat.dtype) + jnp.matmul(u_mat.T, inv_d_u, precision=_HI)
+    cap = 0.5 * (cap + cap.T) + jitter * jnp.eye(r, dtype=u_mat.dtype)
+    c_fac = jax.scipy.linalg.cho_factor(cap, lower=True)
+    rhs = jnp.matmul(u_mat.T, inv_d_m, precision=_HI)      # (r, K)
+    solved = jax.scipy.linalg.cho_solve(c_fac, rhs)        # (r, K)
+    return inv_d_m - jnp.matmul(inv_d_u, solved, precision=_HI)
+
+
 def _apply_cov(state: BayesianLinearHeadState, vec: Array, cov_mode: str, jitter: float) -> Array:
     """Compute $\\mathbf{V}\\mathbf{v}$ under the active covariance representation."""
     if cov_mode == "sherman_morrison":
@@ -365,24 +381,26 @@ def update_bayesian_linear_head(
             new_prec_mat = state.prec_mat
         else:
             # Exact prior-anchored exponential forgetting toward N(0, diag(lam_vec)^{-1}):
-            # P_prior = gamma_eff * P + (1 - gamma_eff) * diag(lam_vec) >= diag(lam_vec)
-            # m_prior = P_prior^{-1} (gamma_eff * P * m_old)  (contractive -> prevents TD blowup!)
+            # P_prior = gamma_eff * P + (1 - gamma_eff) * diag(lam_vec) >= diag(lam_vec) > 0 (SPD)
+            # Factor P_reg ONCE via Cholesky to obtain cov_prior = P_reg^{-1}, then apply
+            # exact Sherman-Morrison rank-1 update for new_cov = (P_reg + feat feat^T)^{-1}!
             eye = jnp.eye(feat_dim, dtype=feat.dtype)
             p_prior = gamma_eff * state.prec_mat + (1.0 - gamma_eff) * jnp.diag(lam_vec)
             p_prior = 0.5 * (p_prior + p_prior.T)
             p_reg = p_prior + jitter * eye
+            c_fac = jax.scipy.linalg.cho_factor(p_reg, lower=True)
+            cov_prior = jax.scipy.linalg.cho_solve(c_fac, eye)
+            cov_prior = 0.5 * (cov_prior + cov_prior.T)
+            u = jnp.matmul(cov_prior, feat, precision=_HI)
             rhs_mean = gamma_eff * jnp.matmul(state.prec_mat, state.mean.T, precision=_HI)  # (D, O)
-            rhs_all = jnp.concatenate([feat[:, None], rhs_mean], axis=1)                    # (D, 1 + O)
-            sol_all = jnp.linalg.solve(p_reg, rhs_all)
-            u = sol_all[:, 0]
-            mean_prior = sol_all[:, 1:].T                                                   # (O, D)
+            mean_prior = jnp.matmul(cov_prior, rhs_mean, precision=_HI).T                   # (O, D)
             err = y_flat - jnp.matmul(mean_prior, feat, precision=_HI)
             h = jnp.maximum(jnp.dot(feat, u, precision=_HI), 0.0)
             s = 1.0 + h
             k_gain = u / s
             new_prec_mat = p_prior + jnp.outer(feat, feat)
             new_prec_mat = 0.5 * (new_prec_mat + new_prec_mat.T)
-            new_cov = jnp.linalg.solve(new_prec_mat + jitter * eye, eye)
+            new_cov = cov_prior - jnp.outer(u, u) / s
             new_cov = 0.5 * (new_cov + new_cov.T)
         new_diag = state.diag_prec
         new_lr = state.lr_factors
@@ -405,16 +423,19 @@ def update_bayesian_linear_head(
     else:  # "low_rank_diag"
         d_prior = gamma_eff * state.diag_prec + (1.0 - gamma_eff) * lam_vec
         u_prior = jnp.sqrt(gamma_eff) * state.lr_factors
-        # Exact prior-anchored mean shrinkage via Woodbury: m_prior = P_prior^{-1} (gamma * P_old * m_old)
-        def _shrink_row(m_row: Array) -> Array:
-            p_old_m = state.diag_prec * m_row + jnp.matmul(
-                state.lr_factors, jnp.matmul(state.lr_factors.T, m_row, precision=_HI), precision=_HI,
-            )
-            return _woodbury_apply(d_prior, u_prior, gamma_eff * p_old_m, jitter)
-
-        mean_prior = jax.vmap(_shrink_row)(state.mean)
+        # Exact batched prior-anchored mean shrinkage + leverage vector via single Woodbury Cholesky:
+        # P_prior^{-1} [gamma * P_old * M^T, feat] in ONE (r x r) Cholesky factorisation!
+        m_t = state.mean.T                                                                  # (D, O)
+        p_old_mt = state.diag_prec[:, None] * m_t + jnp.matmul(
+            state.lr_factors,
+            jnp.matmul(state.lr_factors.T, m_t, precision=_HI),
+            precision=_HI,
+        )
+        rhs_all = jnp.concatenate([gamma_eff * p_old_mt, feat[:, None]], axis=1)            # (D, O + 1)
+        sol_all = _woodbury_apply_matrix(d_prior, u_prior, rhs_all, jitter)                 # (D, O + 1)
+        mean_prior = sol_all[:, :-1].T                                                      # (O, D)
+        u = sol_all[:, -1]                                                                  # (D,)
         err = y_flat - jnp.matmul(mean_prior, feat, precision=_HI)
-        u = _woodbury_apply(d_prior, u_prior, feat, jitter)
         h = jnp.maximum(jnp.dot(feat, u, precision=_HI), 0.0)
         s = 1.0 + h
         k_gain = u / s

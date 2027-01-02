@@ -529,26 +529,154 @@ def _compute_similarities(
     return _whitened_similarities_dense(mem.keys, q, mu, P, config.similarity)
 
 
-def query_whitened_sequence_memory(
+class PrecomputedWhitenedQuery(NamedTuple):
+    """Frozen W-MCAHN whitening factors precomputed once before batched imagination rollouts.
+
+    Eliminates redundant $\\mathcal{O}(C D r + r^3)$ Woodbury factorisations and
+    key-norm evaluations across $N \\times H$ queries against an unchanged memory store.
+    """
+
+    mu: Array                # (D,)
+    kc: Array                # (C, D) centered keys (or normalized keys for cosine)
+    inv_d: Array             # (D,) for low_rank_diag
+    W: Array                 # (D, r) for low_rank_diag
+    C: Array                 # (r, r) for low_rank_diag
+    k_norm_sq: Array         # (C,)
+    w_sqrt: Array            # (D,) for whitened_l1
+    precision: Array         # (D, D) for dense mode (or empty (0, 0) in low_rank_diag)
+    is_low_rank: bool
+
+
+def precompute_whitened_query(
     mem: WhitenedSequenceMemoryState,
+    config: WhitenedSequenceMemoryConfig = WhitenedSequenceMemoryConfig(),
+    eps: float = 1e-8,
+) -> PrecomputedWhitenedQuery:
+    """Precompute invariant key-side whitening quantities for repeated queries on frozen `mem`."""
+    d = mem.keys.shape[1]
+    c_cap = mem.keys.shape[0]
+    dtype = mem.keys.dtype
+    empty_d = jnp.zeros((d,), dtype=dtype)
+    empty_c = jnp.zeros((c_cap,), dtype=dtype)
+    empty_2d = jnp.zeros((0, 0), dtype=dtype)
+
+    if config.similarity in ("cosine", "dot", "l1"):
+        kc = (
+            mem.keys / (jnp.linalg.norm(mem.keys, axis=-1, keepdims=True) + eps)
+            if config.similarity == "cosine"
+            else mem.keys
+        )
+        return PrecomputedWhitenedQuery(
+            mu=mem.mean, kc=kc, inv_d=empty_d, W=empty_2d, C=empty_2d,
+            k_norm_sq=empty_c, w_sqrt=empty_d, precision=empty_2d, is_low_rank=False,
+        )
+
+    if config.whiten_mode == "low_rank_diag":
+        use_center = config.whiten_center & (mem.count >= 1.5)
+        mu = jnp.where(use_center, mem.mean, jnp.zeros_like(mem.mean))
+        inv_d = 1.0 / jnp.maximum(mem.lr_diag, 1e-8)
+        W = inv_d[:, None] * mem.lr_factors  # (D, r)
+        r = mem.lr_factors.shape[1]
+        core = jnp.eye(r, dtype=dtype) + jnp.matmul(mem.lr_factors.T, W, precision=_HI)
+        core = 0.5 * (core + core.T)
+        c_fac = jax.scipy.linalg.cho_factor(core, lower=True)
+        C = jax.scipy.linalg.cho_solve(c_fac, jnp.eye(r, dtype=dtype))
+        C = 0.5 * (C + C.T)
+        if config.similarity == "whitened_l1":
+            diag_p = jnp.maximum(inv_d - jnp.sum(jnp.matmul(W, C, precision=_HI) * W, axis=-1), 1e-6)
+            w_sqrt = jnp.sqrt(diag_p)
+            return PrecomputedWhitenedQuery(
+                mu=mu, kc=mem.keys, inv_d=inv_d, W=W, C=C,
+                k_norm_sq=empty_c, w_sqrt=w_sqrt, precision=empty_2d, is_low_rank=True,
+            )
+        kc = mem.keys - mu[None, :]
+        kW = jnp.matmul(kc, W, precision=_HI)  # (C, r)
+        kWC = jnp.matmul(kW, C, precision=_HI)
+        k_norm_sq = jnp.maximum(
+            jnp.sum((kc * kc) * inv_d[None, :], axis=-1) - jnp.sum(kWC * kW, axis=-1),
+            0.0,
+        )
+        return PrecomputedWhitenedQuery(
+            mu=mu, kc=kc, inv_d=inv_d, W=W, C=C,
+            k_norm_sq=k_norm_sq, w_sqrt=empty_d, precision=empty_2d, is_low_rank=True,
+        )
+
+    mu, P = compute_whitening_stats(mem, config)
+    if config.similarity == "whitened_l1":
+        diag_p = jnp.maximum(jnp.diag(P), 1e-6)
+        return PrecomputedWhitenedQuery(
+            mu=mu, kc=mem.keys, inv_d=empty_d, W=empty_2d, C=empty_2d,
+            k_norm_sq=empty_c, w_sqrt=jnp.sqrt(diag_p), precision=P, is_low_rank=False,
+        )
+    kc = mem.keys - mu[None, :]
+    kP = jnp.matmul(kc, P, precision=_HI)
+    k_norm_sq = jnp.maximum(jnp.sum(kP * kc, axis=-1), 0.0)
+    return PrecomputedWhitenedQuery(
+        mu=mu, kc=kc, inv_d=empty_d, W=empty_2d, C=empty_2d,
+        k_norm_sq=k_norm_sq, w_sqrt=empty_d, precision=P, is_low_rank=False,
+    )
+
+
+def _compute_similarities_precomputed(
+    mem: WhitenedSequenceMemoryState,
+    precomp: PrecomputedWhitenedQuery,
+    q: Array,
+    config: WhitenedSequenceMemoryConfig,
+    eps: float = 1e-8,
+) -> Array:
+    """Compute `(C,)` similarities reusing precomputed whitening stats & key norms."""
+    sim = config.similarity
+    if sim == "cosine":
+        qn = q / (jnp.linalg.norm(q) + eps)
+        return jnp.matmul(precomp.kc, qn, precision=_HI)
+    if sim == "dot":
+        return jnp.matmul(precomp.kc, q, precision=_HI)
+    if sim == "l1":
+        diff = jnp.abs(mem.keys - q[None, :])
+        scale = jnp.mean(jnp.abs(q)) + 1e-4
+        return jnp.exp(-jnp.mean(diff, axis=-1) / scale)
+    if sim == "whitened_l1":
+        diff = jnp.abs((mem.keys - q[None, :]) * precomp.w_sqrt[None, :])
+        scale = jnp.mean(jnp.abs((q - precomp.mu) * precomp.w_sqrt)) + 1e-4
+        return jnp.exp(-jnp.mean(diff, axis=-1) / scale)
+
+    qc = q - precomp.mu
+    if precomp.is_low_rank:
+        Wt_q = jnp.matmul(precomp.W.T, qc, precision=_HI)
+        Pq = precomp.inv_d * qc - jnp.matmul(
+            precomp.W, jnp.matmul(precomp.C, Wt_q, precision=_HI), precision=_HI
+        )
+    else:
+        Pq = jnp.matmul(precomp.precision, qc, precision=_HI)
+    dots = jnp.matmul(precomp.kc, Pq, precision=_HI)
+    if sim == "whitened_dot":
+        return dots
+    q_norm_sq = jnp.maximum(jnp.dot(qc, Pq, precision=_HI), 0.0)
+    cos = dots / jnp.sqrt((precomp.k_norm_sq + eps) * (q_norm_sq + eps))
+    return jnp.clip(cos, -1.0, 1.0)
+
+
+def query_whitened_sequence_memory_precomputed(
+    mem: WhitenedSequenceMemoryState,
+    precomp: PrecomputedWhitenedQuery,
     query_key: Array,
     config: WhitenedSequenceMemoryConfig = WhitenedSequenceMemoryConfig(),
     *,
     key: Optional[PRNGKeyArray] = None,
 ) -> RecallResult:
-    """Query the W-MCAHN store for the predicted next latent state $\\tilde{z}_t$.
-
-    Supports `config.recall_mode`:
-      - `"softmax"`: weighted expectation $\\sum_i a_i v_i$.
-      - `"top1"`: crisp argmax slot `values[top_idx]`.
-      - `"sample"`: categorical sample from `softmax(beta * sims)` (requires `key`,
-        otherwise falls back to `top1`).
-      - `"branch_aware"`: returns smooth softmax expectation when attention entropy
-        $H(a) \\le \\text{branch\\_entropy\\_threshold}$, and switches to discrete branch
-        selection (`sample` if `key` given, else `top1`) when ambiguous/branching.
-    """
+    """Fast equivalent of `query_whitened_sequence_memory` reusing `precomp`."""
     q = jnp.reshape(query_key, (-1,))
-    sims = _compute_similarities(mem, q, config)
+    sims = _compute_similarities_precomputed(mem, precomp, q, config)
+    return _finalize_recall(mem, sims, config, key=key)
+
+
+def _finalize_recall(
+    mem: WhitenedSequenceMemoryState,
+    sims: Array,
+    config: WhitenedSequenceMemoryConfig,
+    *,
+    key: Optional[PRNGKeyArray] = None,
+) -> RecallResult:
     has_any = jnp.any(mem.valid)
 
     masked_sims = jnp.where(mem.valid, sims, -1e9)
@@ -590,6 +718,29 @@ def query_whitened_sequence_memory(
         chosen_idx = jnp.where(is_branching, branch_idx, top_idx)
 
     return RecallResult(value=value, confidence=confidence, hit=hit, top_idx=chosen_idx, attn=attn)
+
+
+def query_whitened_sequence_memory(
+    mem: WhitenedSequenceMemoryState,
+    query_key: Array,
+    config: WhitenedSequenceMemoryConfig = WhitenedSequenceMemoryConfig(),
+    *,
+    key: Optional[PRNGKeyArray] = None,
+) -> RecallResult:
+    """Query the W-MCAHN store for the predicted next latent state $\\tilde{z}_t$.
+
+    Supports `config.recall_mode`:
+      - `"softmax"`: weighted expectation $\\sum_i a_i v_i$.
+      - `"top1"`: crisp argmax slot `values[top_idx]`.
+      - `"sample"`: categorical sample from `softmax(beta * sims)` (requires `key`,
+        otherwise falls back to `top1`).
+      - `"branch_aware"`: returns smooth softmax expectation when attention entropy
+        $H(a) \\le \\text{branch\\_entropy\\_threshold}$, and switches to discrete branch
+        selection (`sample` if `key` given, else `top1`) when ambiguous/branching.
+    """
+    q = jnp.reshape(query_key, (-1,))
+    sims = _compute_similarities(mem, q, config)
+    return _finalize_recall(mem, sims, config, key=key)
 
 
 def query_top_k_branches(

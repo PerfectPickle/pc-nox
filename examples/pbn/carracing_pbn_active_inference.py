@@ -40,7 +40,7 @@ from __future__ import annotations
 
 import os
 
-# Prevent known JAX/XLA GPU Triton GEMM issues & leave cuDNN/cuFFT scratch headroom
+# Prevent known JAX/XLA GPU Triton GEMM issues & keep cold compile times fast on desktop GPUs
 os.environ.setdefault("XLA_FLAGS", "--xla_gpu_autotune_level=0 --xla_gpu_enable_triton_gemm=false")
 os.environ.setdefault("XLA_PYTHON_CLIENT_PREALLOCATE", "false")
 
@@ -64,15 +64,13 @@ from pc_nox.models.pbn import (
     PbnAgentConfig,
     PbnEFEWeights,
     PbnLatentEFEWeights,
+    PbnPackedAgentState,
     build_pbn_agent,
-    pbn_agent_act,
-    pbn_agent_learn_reward,
-    pbn_agent_observe,
-    pbn_agent_predict_value,
+    make_packed_pbn_agent_kernels,
     predict_pbn_multihorizon,
-    reset_pbn_agent_episode,
     rollout_pbn_imagination,
     save_pbn_agent_checkpoint,
+    unpack_pbn_agent_state,
 )
 
 # CarRacing-v3 action & crop constants
@@ -151,6 +149,7 @@ class CarRacingWrapper:
             lap_complete_percent=lap_complete_percent,
             domain_randomize=domain_randomize,
             render_mode="rgb_array" if capture_rgb else None,
+            disable_env_checker=True,
         )
         self.stall = 0
 
@@ -158,8 +157,20 @@ class CarRacingWrapper:
         frame, _ = self.env.reset(seed=int(seed))
         self.stall = 0
         noop = np.zeros((3,), dtype=np.float32) if self.continuous else 0
-        for _ in range(12):
+        unwrapped = self.env.unwrapped
+        skip_intermediate_render = (not self.capture_rgb) and hasattr(unwrapped, "_render")
+        if skip_intermediate_render:
+            orig_render = unwrapped._render
+            try:
+                unwrapped._render = lambda _mode: unwrapped.state
+                for _ in range(11):
+                    _, _, _, _, _ = self.env.step(noop)
+            finally:
+                unwrapped._render = orig_render
             frame, _, _, _, _ = self.env.step(noop)
+        else:
+            for _ in range(12):
+                frame, _, _, _, _ = self.env.step(noop)
         obs = preprocess_frame(frame, self.obs_size)
         intero = np.asarray([0.0, 0.0, estimate_on_track(frame)], dtype=np.float32)
         rgb = self.env.render() if self.capture_rgb else None
@@ -183,17 +194,46 @@ class CarRacingWrapper:
         else:
             env_act = int(action)
 
-        for _ in range(self.action_repeat):
-            frame, r, terminated, truncated, _ = self.env.step(env_act)
-            raw_reward += float(r)
-            v = self.env.unwrapped.car.hull.linearVelocity
-            spd = float(np.hypot(v[0], v[1]))
-            speeds.append(spd)
-            bonus += self.speed_bonus * spd / 100.0
-            if self.capture_rgb:
-                rgb_frames.append(self.env.render())
-            if terminated or truncated:
-                break
+        unwrapped = self.env.unwrapped
+        skip_intermediate_render = (
+            (not self.capture_rgb) and (self.action_repeat > 1) and hasattr(unwrapped, "_render")
+        )
+        if skip_intermediate_render:
+            # Skip discarded intermediate pygame state_pixels renders (~6.4 ms each) while
+            # executing exact bit-identical Box2D physics, rewards, and TimeLimit accounting.
+            orig_render = unwrapped._render
+            rendered_final = False
+            try:
+                for rep_i in range(self.action_repeat):
+                    if rep_i < self.action_repeat - 1:
+                        unwrapped._render = lambda _mode: unwrapped.state
+                    else:
+                        unwrapped._render = orig_render
+                        rendered_final = True
+                    frame, r, terminated, truncated, _ = self.env.step(env_act)
+                    raw_reward += float(r)
+                    v = unwrapped.car.hull.linearVelocity
+                    spd = float(np.hypot(v[0], v[1]))
+                    speeds.append(spd)
+                    bonus += self.speed_bonus * spd / 100.0
+                    if terminated or truncated:
+                        break
+            finally:
+                unwrapped._render = orig_render
+            if not rendered_final:
+                frame = unwrapped._render("state_pixels")
+        else:
+            for _ in range(self.action_repeat):
+                frame, r, terminated, truncated, _ = self.env.step(env_act)
+                raw_reward += float(r)
+                v = unwrapped.car.hull.linearVelocity
+                spd = float(np.hypot(v[0], v[1]))
+                speeds.append(spd)
+                bonus += self.speed_bonus * spd / 100.0
+                if self.capture_rgb:
+                    rgb_frames.append(self.env.render())
+                if terminated or truncated:
+                    break
 
         self.stall = 0 if raw_reward > 0.0 else self.stall + 1
         if self.stall_limit > 0 and self.stall >= self.stall_limit and not terminated:
@@ -660,98 +700,83 @@ def run(args: argparse.Namespace, run_dir: Path) -> None:
 
     gas_prior = make_gas_prior(args.prior_gas)
 
-    # --- JIT-Compiled `PbnAgent` Kernels (Compile Once!) --- #
-    @eqx.filter_jit
-    def obs_train_jit(st, o_j, a_prev, i_j, k):
-        return pbn_agent_observe(
-            agent, st, o_j, action_taken=a_prev, intero_target=i_j,
-            goal_salience_fn=_road_goal_salience if args.enable_internal_attention else None,
-            train=True, key=k,
-        )
+    # --- Packed Buffer-Donated Fused `PbnAgent` Kernels (0.1 ms Dispatch!) --- #
+    kernels, packed_state = make_packed_pbn_agent_kernels(
+        agent,
+        state,
+        risk_fn=_carracing_risk_fn,
+        mh_risk_fn=_mh_intero_risk,
+        goal_salience_fn=_road_goal_salience if args.enable_internal_attention else None,
+        prior_probs=None if args.continuous else gas_prior,
+        eval_temperature=None if (args.continuous or args.greedy_eval) else float(args.eval_temperature),
+        distill_habit=(float(args.efe_distill_weight) > 0.0),
+    )
+    spec = kernels.spec
+    imag_h = int(args.efe_horizon) if eff_efe_blend > 0.0 else int(args.imagination_horizon)
 
-    @eqx.filter_jit
-    def obs_eval_jit(st, o_j, a_prev, i_j, k):
-        return pbn_agent_observe(
-            agent, st, o_j, action_taken=a_prev, intero_target=i_j,
-            goal_salience_fn=_road_goal_salience if args.enable_internal_attention else None,
-            train=False, update_memory=False, key=k,
-        )
-
-    @eqx.filter_jit
-    def act_train_jit(st, efe_w, mh_w, eps, noise_sc, k):
-        return pbn_agent_act(
-            agent, st,
-            risk_fn=_carracing_risk_fn,
-            mh_risk_fn=_mh_intero_risk,
-            mh_shortcut_weight=mh_w,
-            efe_weight=efe_w,
-            explore_eps=eps,
-            explore_noise_scale=noise_sc,
-            prior_probs=None if args.continuous else gas_prior,
-            deterministic=False,
-            distill_habit=(float(args.efe_distill_weight) > 0.0),
-            update_habit_norm=True,
-            key=k,
-        )
-
-    @eqx.filter_jit
-    def act_eval_jit(st, efe_w, mh_w, k):
-        return pbn_agent_act(
-            agent, st,
-            risk_fn=_carracing_risk_fn,
-            mh_risk_fn=_mh_intero_risk,
-            mh_shortcut_weight=mh_w,
-            efe_weight=efe_w,
-            eval_temperature=None if (args.continuous or args.greedy_eval) else float(args.eval_temperature),
-            deterministic=True,
-            distill_habit=False,
-            update_habit_norm=False,
-            key=k,
-        )
-
-    @eqx.filter_jit
-    def learn_rl_jit(st, rew, done, trunc, term_v, kl_p, prior_u):
-        return pbn_agent_learn_reward(
-            agent, st, rew, done=done, truncated=trunc, terminal_v=term_v,
-            kl_prior_coef=kl_p if args.continuous else None,
-            prior_raw_u=prior_u if args.continuous else None,
-        )
-
-    @eqx.filter_jit
-    def pred_val_jit(st):
-        return pbn_agent_predict_value(agent, st)
-
-    @eqx.filter_jit
-    def imagine_frames_jit(st, o_j, ctrl_seq, k):
+    @jax.jit
+    def imagine_strip_packed_jit(wm_b, hier_b, mh_b, ep_b, o_j, act_j, k):
+        model_s, _ = spec.wm.unpack(wm_b)
+        hier_s = spec.hier.unpack(hier_b)
+        mh_s = spec.mh.unpack(mh_b)
+        ep_t = spec.ep.unpack(ep_b)
+        cont_plan_m, committed_p = ep_t[1], ep_t[2]
+        last_y_comb, prev_z_s, prev_ctrl_s = ep_t[7], ep_t[13], ep_t[14]
+        if args.continuous:
+            if cont_plan_m is not None:
+                best_seq = cont_plan_m[:imag_h]
+            else:
+                best_seq = jnp.broadcast_to(act_j[None, :], (imag_h, PEDAL_DIM))
+        else:
+            if committed_p is not None and committed_p.ndim == 1:
+                seq_int = committed_p[:imag_h].astype(jnp.int32)
+            else:
+                seq_int = jnp.full((imag_h,), act_j.astype(jnp.int32), dtype=jnp.int32)
+            best_seq = jax.nn.one_hot(seq_int, NUM_ACTIONS, dtype=jnp.float32)
         roll = rollout_pbn_imagination(
-            st.model,
-            st.hier_state.tick_state.pbn_state,
+            model_s,
+            hier_s.tick_state.pbn_state,
+            horizon=best_seq.shape[0],
+            control_seq=best_seq,
+            x_init=o_j,
+            n_particles=eff_efe_particles,
+            mc_dropout=use_mc,
+            hier_state=hier_s if args.use_3tier else None,
+            hier_config=hcfg if args.use_3tier else None,
+            latent_levels=agent.pbn_system.latent_levels if args.use_3tier else None,
+            key=k,
+        )
+        fc = predict_pbn_multihorizon(mh_s, prev_z_s, action_summaries={max_mh: prev_ctrl_s})
+        mh_far_rgb = jnp.reshape(fc[max_mh].mean[: 3 * 7 * 7], (3, 7, 7))
+        return last_y_comb, roll.obs_mean, mh_far_rgb
+
+    @jax.jit
+    def imagine_frames_packed_jit(wm_b, hier_b, o_j, ctrl_seq, k):
+        model_s, _ = spec.wm.unpack(wm_b)
+        hier_s = spec.hier.unpack(hier_b)
+        roll = rollout_pbn_imagination(
+            model_s,
+            hier_s.tick_state.pbn_state,
             horizon=ctrl_seq.shape[0],
             control_seq=ctrl_seq,
             x_init=o_j,
             n_particles=eff_efe_particles,
             mc_dropout=use_mc,
-            hier_state=st.hier_state if args.use_3tier else None,
+            hier_state=hier_s if args.use_3tier else None,
             hier_config=hcfg if args.use_3tier else None,
             latent_levels=agent.pbn_system.latent_levels if args.use_3tier else None,
             key=k,
         )
         return roll.obs_mean
 
-    @eqx.filter_jit
-    def predict_mh_far_rgb_jit(st, ctrl_next):
-        fc = predict_pbn_multihorizon(st.mh_state, st.prev_z, action_summaries={max_mh: ctrl_next})
-        return jnp.reshape(fc[max_mh].mean[: 3 * 7 * 7], (3, 7, 7))
-
     # --- Evaluation Helper (Frozen Memory + Videos & Counterfactuals) --- #
-    def evaluate(ep_completed: int, viewer: LiveFrameViewer, eval_env: CarRacingWrapper):
+    def evaluate(ep_completed: int, viewer: LiveFrameViewer, eval_env: CarRacingWrapper, cur_packed: PbnPackedAgentState):
         eval_key = jr.PRNGKey(int(args.seed) + 999_999 + int(ep_completed))
         eval_rets, eval_speeds, eval_ontrack = [], [], []
         eval_t1, eval_comb, eval_t2, eval_t3, eval_trust, eval_replan, eval_s2t = [], [], [], [], [], [], []
         action_counts = np.zeros(NUM_ACTIONS, dtype=np.int64)
         cont_actions_log: List[np.ndarray] = []
         saved_paths: List[Path] = []
-        imag_h = int(args.efe_horizon) if eff_efe_blend > 0.0 else int(args.imagination_horizon)
 
         efe_w_ev = jnp.asarray(eff_efe_blend * min(1.0, max(0, ep_completed - 8) / 20.0), dtype=jnp.float32)
         mh_w_ev = jnp.asarray(float(args.w_mh_shortcut_pixel) * min(1.0, max(0, ep_completed - 15) / 25.0), dtype=jnp.float32)
@@ -759,7 +784,9 @@ def run(args: argparse.Namespace, run_dir: Path) -> None:
         for idx in range(args.eval_episodes):
             track_seed = 10_000 + idx
             o_np, i_np, rgb0 = eval_env.reset(track_seed)
-            st_ev = reset_pbn_agent_episode(agent, state, episode_id=10_000 + idx)
+            # Clone packed buffers so donated eval kernels never mutate live training state
+            ev_packed = cur_packed.clone()
+            ev_packed = kernels.reset_episode(ev_packed, episode_id=10_000 + idx)
             prev_act = jnp.zeros((PEDAL_DIM,), dtype=jnp.float32) if args.continuous else jnp.asarray(0, dtype=jnp.int32)
             video_frames: List[np.ndarray] = [rgb0] if (rgb0 is not None and idx == 0) else []
             imag_frames: List[np.ndarray] = []
@@ -770,32 +797,36 @@ def run(args: argparse.Namespace, run_dir: Path) -> None:
             ep_ret = 0.0
             speeds, ontracks = [], []
             for st_i in range(args.max_steps):
-                eval_key, ko, ka, ki = jr.split(eval_key, 4)
-                o_j, i_j = jnp.asarray(o_np), jnp.asarray(i_np)
-                st_ev, obs_info = obs_eval_jit(st_ev, o_j, prev_act, i_j, ko)
-                st_ev, act_j, act_info = act_eval_jit(st_ev, efe_w_ev, mh_w_ev, ka)
-
-                eval_replan.append(float(act_info["replan"]))
-                eval_s2t.append(float(act_info["s2_trust"]))
+                eval_key, ks, ki = jr.split(eval_key, 3)
+                o_j = jnp.asarray(o_np)
+                ev_packed, act_j, ev_m = kernels.step_eval(
+                    ev_packed,
+                    o_j,
+                    action_taken=prev_act,
+                    intero_target=i_np,
+                    efe_weight=efe_w_ev,
+                    mh_shortcut_weight=mh_w_ev,
+                    key=ks,
+                )
+                act_np = np.asarray(act_j)
+                ev_m_np = np.asarray(ev_m)
+                eval_replan.append(float(ev_m_np[4]))
+                eval_s2t.append(float(ev_m_np[5]))
                 if args.continuous:
-                    car_act = pedal_to_car_action(np.asarray(act_j))
+                    car_act = pedal_to_car_action(act_np)
                     cont_actions_log.append(car_act)
                     env_action = car_act
-                    plan_obj = act_info.get("plan")
-                    best_seq = plan_obj.plan_mean if plan_obj is not None else jnp.broadcast_to(act_j[None, :], (imag_h, PEDAL_DIM))
                 else:
-                    a = int(act_j)
+                    a = int(act_np)
                     action_counts[a] += 1
                     env_action = a
-                    plan_obj = act_info.get("plan")
-                    seq_int = plan_obj.best_sequence if plan_obj is not None else jnp.full((imag_h,), a, dtype=jnp.int32)
-                    best_seq = jax.nn.one_hot(seq_int, NUM_ACTIONS, dtype=jnp.float32)
 
                 if idx == 0 and args.save_imagination:
-                    imag_rgb = np.asarray(imagine_frames_jit(st_ev, o_j, best_seq, ki))
-                    mh_far_rgb = np.asarray(predict_mh_far_rgb_jit(st_ev, st_ev.prev_ctrl))
+                    y_comb_j, imag_rgb_j, mh_far_j = imagine_strip_packed_jit(
+                        ev_packed.wm, ev_packed.hier, ev_packed.mh, ev_packed.ep, o_j, act_j, ki
+                    )
                     imag_frames.append(
-                        make_imagination_strip(o_np, np.asarray(obs_info["y_hat_combined"]), imag_rgb, mh_far_rgb)
+                        make_imagination_strip(o_np, np.asarray(y_comb_j), np.asarray(imag_rgb_j), np.asarray(mh_far_j))
                     )
                     is_good_cf = (st_i >= 14 and float(i_np[2]) >= 0.55 and float(i_np[1]) >= 0.30)
                     is_fallback_cf = (st_i == min(30, max(args.max_steps // 2, 1)))
@@ -811,11 +842,11 @@ def run(args: argparse.Namespace, run_dir: Path) -> None:
                             )
                             for ci, (cf_name, cf_vec) in enumerate(cf_specs):
                                 cf_seq = jnp.broadcast_to(jnp.asarray(cf_vec, dtype=jnp.float32)[None, :], (cf_h, PEDAL_DIM))
-                                cf_rows.append((cf_name, np.asarray(imagine_frames_jit(st_ev, o_j, cf_seq, jr.fold_in(ki, ci + 1)))))
+                                cf_rows.append((cf_name, np.asarray(imagine_frames_packed_jit(ev_packed.wm, ev_packed.hier, o_j, cf_seq, jr.fold_in(ki, ci + 1)))))
                         else:
                             for cf_name, cf_a in (("Left (a=2)", 2), ("Gas (a=3)", 3), ("Right (a=1)", 1)):
                                 cf_seq = jax.nn.one_hot(jnp.full((cf_h,), cf_a, dtype=jnp.int32), NUM_ACTIONS, dtype=jnp.float32)
-                                cf_rows.append((cf_name, np.asarray(imagine_frames_jit(st_ev, o_j, cf_seq, jr.fold_in(ki, cf_a)))))
+                                cf_rows.append((cf_name, np.asarray(imagine_frames_packed_jit(ev_packed.wm, ev_packed.hier, o_j, cf_seq, jr.fold_in(ki, cf_a)))))
                         cf_saved_path = save_counterfactual_storyboard(
                             o_np,
                             cf_rows,
@@ -826,11 +857,11 @@ def run(args: argparse.Namespace, run_dir: Path) -> None:
                             saved_paths.append(cf_saved_path)
 
                 if st_i >= 1:
-                    eval_t1.append(float(obs_info["tier1_mse"]))
-                    eval_comb.append(float(obs_info["combined_mse"]))
-                    eval_t2.append(1.0 if int(obs_info["active_tier"]) == 1 else 0.0)
-                    eval_t3.append(1.0 if int(obs_info["active_tier"]) == 2 else 0.0)
-                    eval_trust.append(float(obs_info["tier3_trust"]))
+                    eval_t1.append(float(ev_m_np[0]))
+                    eval_comb.append(float(ev_m_np[1]))
+                    eval_t2.append(1.0 if int(round(float(ev_m_np[2]))) == 1 else 0.0)
+                    eval_t3.append(1.0 if int(round(float(ev_m_np[2]))) == 2 else 0.0)
+                    eval_trust.append(float(ev_m_np[3]))
 
                 o_np, i_np, raw_r, _, term, trunc, spd, rgbs = eval_env.step(env_action)
                 prev_act = act_j
@@ -885,8 +916,9 @@ def run(args: argparse.Namespace, run_dir: Path) -> None:
         for sp in saved_paths:
             print(f"    saved visual: {sp}", flush=True)
         if args.save_checkpoints:
+            st_ckpt = unpack_pbn_agent_state(cur_packed)
             ckpt = save_pbn_agent_checkpoint(
-                agent, state, path=run_dir / "checkpoints" / f"ep{ep_completed:04d}",
+                agent, st_ckpt, path=run_dir / "checkpoints" / f"ep{ep_completed:04d}",
                 metadata={"episode": ep_completed, "eval_mean_return": float(np.mean(eval_rets))},
             )
             print(f"    saved PbnAgent checkpoint: {ckpt}", flush=True)
@@ -908,7 +940,7 @@ def run(args: argparse.Namespace, run_dir: Path) -> None:
     try:
         for ep in range(args.episodes):
             o_np, i_np, _ = train_env.reset(args.seed + ep)
-            state = reset_pbn_agent_episode(agent, state, episode_id=ep)
+            packed_state = kernels.reset_episode(packed_state, episode_id=ep)
             prev_act = jnp.zeros((PEDAL_DIM,), dtype=jnp.float32) if args.continuous else jnp.asarray(0, dtype=jnp.int32)
 
             frac = max(0.0, 1.0 - ep / args.explore_decay_episodes) if args.explore_decay_episodes > 0 else 0.0
@@ -931,26 +963,39 @@ def run(args: argparse.Namespace, run_dir: Path) -> None:
                 0.0, [], [], [], [], [], [], []
             )
             steps_done = 0
+            prev_shaped_r = 0.0
+            has_prev_r = False
+            ended_early = False
 
             for st_i in range(args.max_steps):
-                key, ko, ka, kt = jr.split(key, 4)
-                o_j, i_j = jnp.asarray(o_np), jnp.asarray(i_np)
+                key, ks, kt = jr.split(key, 3)
 
-                if wm_active:
-                    state, obs_info = obs_train_jit(state, o_j, prev_act, i_j, ko)
-                else:
-                    state, obs_info = obs_eval_jit(state, o_j, prev_act, i_j, ko)
-
+                packed_state, act_j, m_vec = kernels.step_online(
+                    packed_state,
+                    o_np,
+                    action_taken=prev_act,
+                    intero_target=i_np,
+                    prev_reward=prev_shaped_r,
+                    has_prev_reward=has_prev_r,
+                    efe_weight=efe_w_j,
+                    mh_shortcut_weight=mh_w_j,
+                    explore_eps=explore_eps_j,
+                    explore_noise_scale=cont_noise_j,
+                    kl_prior_coef=kl_prior_j,
+                    prior_raw_u=prior_raw_u_j,
+                    train_wm=wm_active,
+                    key=ks,
+                )
+                act_np = np.asarray(act_j)
+                m_np = np.asarray(m_vec)
                 if st_i > 0:
-                    t1_list.append(float(obs_info["tier1_mse"]))
-                    comb_list.append(float(obs_info["combined_mse"]))
+                    t1_list.append(float(m_np[0]))
+                    comb_list.append(float(m_np[1]))
+                v_list.append(float(m_np[2]))
+                replan_list.append(float(m_np[3]))
+                s2t_list.append(float(m_np[4]))
 
-                state, act_j, act_info = act_train_jit(state, efe_w_j, mh_w_j, explore_eps_j, cont_noise_j, ka)
-                v_list.append(float(jnp.mean(act_info["v_pred"])))
-                replan_list.append(float(act_info["replan"]))
-                s2t_list.append(float(act_info["s2_trust"]))
-
-                env_action = pedal_to_car_action(np.asarray(act_j)) if args.continuous else int(act_j)
+                env_action = pedal_to_car_action(act_np) if args.continuous else int(act_np)
                 o_np, i_np, raw_r, shaped_r, terminated, truncated, spd, _ = train_env.step(env_action)
                 prev_act = act_j
                 ep_ret += raw_r
@@ -959,25 +1004,35 @@ def run(args: argparse.Namespace, run_dir: Path) -> None:
                 steps_done += 1
 
                 if terminated or truncated:
-                    # Observe terminal state first so world model sees transition & truncated critic bootstrap is exact
-                    if wm_active:
-                        state, _ = obs_train_jit(state, jnp.asarray(o_np), prev_act, jnp.asarray(i_np), kt)
-                    else:
-                        state, _ = obs_eval_jit(state, jnp.asarray(o_np), prev_act, jnp.asarray(i_np), kt)
-                    term_v = pred_val_jit(state) if truncated else jnp.zeros((len(agent.rl_horizons),), dtype=jnp.float32)
-                    state, _ = learn_rl_jit(
-                        state, jnp.asarray(shaped_r, dtype=jnp.float32),
-                        jnp.asarray(terminated), jnp.asarray(truncated),
-                        term_v, kl_prior_j, prior_raw_u_j,
+                    # Fused terminal observe + exact truncated critic bootstrap + TD buffer flush
+                    packed_state, _ = kernels.finish_episode_step(
+                        packed_state,
+                        o_np,
+                        action_taken=prev_act,
+                        intero_target=i_np,
+                        reward=shaped_r,
+                        done=terminated,
+                        truncated=truncated,
+                        kl_prior_coef=kl_prior_j,
+                        prior_raw_u=prior_raw_u_j,
+                        train_wm=wm_active,
+                        key=kt,
                     )
+                    ended_early = True
                     break
                 else:
-                    state, _ = learn_rl_jit(
-                        state, jnp.asarray(shaped_r, dtype=jnp.float32),
-                        jnp.asarray(False), jnp.asarray(False),
-                        jnp.zeros((len(agent.rl_horizons),), dtype=jnp.float32),
-                        kl_prior_j, prior_raw_u_j,
-                    )
+                    prev_shaped_r = shaped_r
+                    has_prev_r = True
+
+            if (not ended_early) and has_prev_r:
+                packed_state, _ = kernels.learn_reward(
+                    packed_state,
+                    prev_shaped_r,
+                    done=False,
+                    truncated=False,
+                    kl_prior_coef=kl_prior_j,
+                    prior_raw_u=prior_raw_u_j,
+                )
 
             recent_returns.append(ep_ret)
             if len(recent_returns) > 20:
@@ -996,10 +1051,10 @@ def run(args: argparse.Namespace, run_dir: Path) -> None:
                     flush=True,
                 )
             if eval_env is not None and completed % args.eval_every == 0:
-                evaluate(completed, viewer, eval_env)
+                evaluate(completed, viewer, eval_env, packed_state)
 
         if eval_env is not None and args.episodes % args.eval_every != 0:
-            evaluate(args.episodes, viewer, eval_env)
+            evaluate(args.episodes, viewer, eval_env, packed_state)
     finally:
         viewer.close()
         train_env.close()

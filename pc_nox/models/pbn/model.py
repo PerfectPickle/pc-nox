@@ -208,6 +208,7 @@ class PredictiveBrainNetwork(eqx.Module, ModelBase):
         dh_probes: Optional[Sequence[Optional[Array]]] = None,
         key: Optional[PRNGKeyArray] = None,
         inference: bool = False,
+        compute_online_reg: bool = True,
         batch_axis_name: Optional[str] = None,
     ) -> Tuple[PbnState, PbnStepOutputs, Tuple[Optional[Tuple[Array, ...]], ...]]:
         """Internal step also returning per-level memory `trace_infos` for e-prop."""
@@ -277,15 +278,19 @@ class PredictiveBrainNetwork(eqx.Module, ModelBase):
             encoder_outputs.append(enc_i)
 
             enc_reg_name = cfg.get(spec, "encoder_reg")
-            reg_loss_i, sr_next_i = online_sigreg_step(
-                enc_reg_name,
-                enc_i,
-                state_prev.sigreg_states[i],
-                key=reg_keys[i],
-                level_name=spec.name,
-                options=spec.opts_dict("encoder_reg_options"),
-                update_state=not inference,
-            )
+            if compute_online_reg:
+                reg_loss_i, sr_next_i = online_sigreg_step(
+                    enc_reg_name,
+                    enc_i,
+                    state_prev.sigreg_states[i],
+                    key=reg_keys[i],
+                    level_name=spec.name,
+                    options=spec.opts_dict("encoder_reg_options"),
+                    update_state=not inference,
+                )
+            else:
+                reg_loss_i = jnp.asarray(0.0, dtype=enc_i.dtype)
+                sr_next_i = state_prev.sigreg_states[i]
             online_reg_losses.append(reg_loss_i)
             sigreg_states_next.append(sr_next_i)
 
@@ -433,6 +438,7 @@ class PredictiveBrainNetwork(eqx.Module, ModelBase):
         attention_gains: Optional[AttentionGains] = None,
         key: Optional[PRNGKeyArray] = None,
         inference: bool = False,
+        compute_online_reg: bool = True,
         batch_axis_name: Optional[str] = None,
     ) -> Tuple[PbnState, PbnStepOutputs]:
         """Run one autoregressive time step $t$ (unbatched input ``x_t``)."""
@@ -444,6 +450,7 @@ class PredictiveBrainNetwork(eqx.Module, ModelBase):
             attention_gains=attention_gains,
             key=key,
             inference=inference,
+            compute_online_reg=compute_online_reg,
             batch_axis_name=batch_axis_name,
         )
         return state_next, outputs

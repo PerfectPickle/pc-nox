@@ -404,7 +404,9 @@ def pbn_replay_consolidation_step(
             u_in = u_row if has_act else None
             i_tgt = i_row if has_int else None
             st_mid, out_prev = m.step(xp, state0, control_input=u_in, key=sk, inference=False)
-            _, out_curr = m.step(xc, st_mid, control_input=None, inference=True)
+            _, out_curr = m.step(
+                xc, st_mid, control_input=None, inference=True, compute_online_reg=False
+            )
             comb = out_curr._replace(
                 encoder_outputs=out_prev.encoder_outputs,
                 memory_outputs=out_prev.memory_outputs,

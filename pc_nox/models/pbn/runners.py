@@ -311,6 +311,7 @@ def make_online_tick(
                 attention_gains=attention_gains,
                 key=k_curr,
                 inference=True,
+                compute_online_reg=False,
                 batch_axis_name=None,
             )
             combined_out = out_curr._replace(

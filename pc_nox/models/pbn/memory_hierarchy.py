@@ -201,6 +201,7 @@ class PbnMemoryHierarchyConfig:
     enable_tier1_replay: bool = False
     replay_config: Optional[PbnReplayConfig] = None
     auto_refresh_every: int = 0
+    prequery_next_priors: bool = True
 
     def __post_init__(self):
         if self.spatial_pool not in ("auto", "flatten", "mean"):
@@ -1138,6 +1139,7 @@ def make_pbn_hierarchy_step(
                 attention_gains=attention_gains,
                 key=k_curr_e,
                 inference=True,
+                compute_online_reg=False,
             )
             combined_out = out_curr._replace(
                 encoder_outputs=out_prev.encoder_outputs,
@@ -1562,51 +1564,54 @@ def make_pbn_hierarchy_step(
             t3_lat_ewma_next = hier_state.tier3_lat_err_ewma
 
         # 11. Pre-query updated memories for next step (trust-gated cached priors for inspection)
-        mem_key_curr = build_pbn_memory_key(
-            z_curr, u_curr, model_next, config, h_vec=h_curr
-        )
-        next_t2 = query_titans_hope_memory(titans_next, mem_key_curr, config.titans_config)
-        next_t3 = query_whitened_sequence_memory(wm_state, mem_key_curr, config.wmcahn_config, key=k_t3)
-        next_pk_res = (
-            query_product_key_memory(next_pk, mem_key_curr, config.product_key_config)
-            if (use_pk and next_pk is not None)
-            else None
-        )
-        next_t3_hit = jnp.asarray(config.enable_wmcahn) & next_t3.hit
-        next_t2_ready = jnp.asarray(config.enable_titans_hope) & next_t2.ready
-        next_t25_ready = (
-            jnp.asarray(use_pk) & (next_pk.steps >= jnp.asarray(2, dtype=jnp.int32))
-            if (use_pk and next_pk is not None)
-            else jnp.asarray(False)
-        )
+        if config.prequery_next_priors:
+            mem_key_curr = build_pbn_memory_key(
+                z_curr, u_curr, model_next, config, h_vec=h_curr
+            )
+            next_t2 = query_titans_hope_memory(titans_next, mem_key_curr, config.titans_config)
+            next_t3 = query_whitened_sequence_memory(wm_state, mem_key_curr, config.wmcahn_config, key=k_t3)
+            next_pk_res = (
+                query_product_key_memory(next_pk, mem_key_curr, config.product_key_config)
+                if (use_pk and next_pk is not None)
+                else None
+            )
+            next_t3_hit = jnp.asarray(config.enable_wmcahn) & next_t3.hit
+            next_t2_ready = jnp.asarray(config.enable_titans_hope) & next_t2.ready
+            next_t25_ready = (
+                jnp.asarray(use_pk) & (next_pk.steps >= jnp.asarray(2, dtype=jnp.int32))
+                if (use_pk and next_pk is not None)
+                else jnp.asarray(False)
+            )
 
-        blend_max = float(config.memory_blend if config.memory_blend is not None else 0.5)
-        sim_th = float(config.wmcahn_config.similarity_threshold or 0.75)
-        next_t3_conf = jnp.clip((next_t3.confidence - sim_th) / max(1.0 - sim_th, 1e-4), 0.0, 1.0)
-        next_t3_trusted = (
-            (t3_hits_next < jnp.asarray(2, dtype=jnp.int32))
-            | (t3_hit_ewma_next <= t1_on_t3_ewma_next * 1.05)
-            | (next_t3.confidence >= jnp.asarray(config.tier3_override_similarity, dtype=jnp.float32))
-        )
-        next_t3_tr_ratio = jnp.where(
-            t3_hits_next < jnp.asarray(2, dtype=jnp.int32),
-            jnp.asarray(1.0, dtype=jnp.float32),
-            jnp.clip((t1_on_t3_ewma_next + 1e-6) / (t3_hit_ewma_next + 1e-6), 0.0, 1.0),
-        )
-        next_use_t3 = next_t3_hit & (next_t3_trusted if config.adaptive_tier3_trust else jnp.asarray(True))
-        next_use_t25 = (~next_use_t3) & next_t25_ready & (t25_lat_ewma_next <= t1_lat_ewma_next * 1.05)
-        next_use_t2 = (~next_use_t3) & (~next_use_t25) & next_t2_ready & (t2_lat_ewma_next <= t1_lat_ewma_next * 1.05)
-        next_blend = jnp.where(
-            next_use_t3,
-            blend_max * next_t3_tr_ratio * (0.35 + 0.65 * next_t3_conf),
-            jnp.where(next_use_t25 | next_use_t2, 0.5 * blend_max, jnp.asarray(0.0, dtype=jnp.float32)),
-        )
-        next_z_prior = jnp.where(
-            next_use_t3,
-            next_t3.value,
-            jnp.where(next_use_t25, next_pk_res.value if next_pk_res is not None else next_t2.value, next_t2.value),
-        )
-        next_mem_priors = unpack_pbn_context(next_z_prior, model_next, levels, next_blend, config)
+            blend_max = float(config.memory_blend if config.memory_blend is not None else 0.5)
+            sim_th = float(config.wmcahn_config.similarity_threshold or 0.75)
+            next_t3_conf = jnp.clip((next_t3.confidence - sim_th) / max(1.0 - sim_th, 1e-4), 0.0, 1.0)
+            next_t3_trusted = (
+                (t3_hits_next < jnp.asarray(2, dtype=jnp.int32))
+                | (t3_hit_ewma_next <= t1_on_t3_ewma_next * 1.05)
+                | (next_t3.confidence >= jnp.asarray(config.tier3_override_similarity, dtype=jnp.float32))
+            )
+            next_t3_tr_ratio = jnp.where(
+                t3_hits_next < jnp.asarray(2, dtype=jnp.int32),
+                jnp.asarray(1.0, dtype=jnp.float32),
+                jnp.clip((t1_on_t3_ewma_next + 1e-6) / (t3_hit_ewma_next + 1e-6), 0.0, 1.0),
+            )
+            next_use_t3 = next_t3_hit & (next_t3_trusted if config.adaptive_tier3_trust else jnp.asarray(True))
+            next_use_t25 = (~next_use_t3) & next_t25_ready & (t25_lat_ewma_next <= t1_lat_ewma_next * 1.05)
+            next_use_t2 = (~next_use_t3) & (~next_use_t25) & next_t2_ready & (t2_lat_ewma_next <= t1_lat_ewma_next * 1.05)
+            next_blend = jnp.where(
+                next_use_t3,
+                blend_max * next_t3_tr_ratio * (0.35 + 0.65 * next_t3_conf),
+                jnp.where(next_use_t25 | next_use_t2, 0.5 * blend_max, jnp.asarray(0.0, dtype=jnp.float32)),
+            )
+            next_z_prior = jnp.where(
+                next_use_t3,
+                next_t3.value,
+                jnp.where(next_use_t25, next_pk_res.value if next_pk_res is not None else next_t2.value, next_t2.value),
+            )
+            next_mem_priors = unpack_pbn_context(next_z_prior, model_next, levels, next_blend, config)
+        else:
+            next_mem_priors = hier_state.next_memory_priors
 
         hier_state_next = PbnMemoryHierarchyState(
             tick_state=tick_state_next,

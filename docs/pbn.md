@@ -174,6 +174,24 @@ for t in range(50):
     )
 ```
 
+For maximum online GPU throughput on full-featured `PbnAgent` instances (where `PbnAgentState` spans 800+ array leaves across Tier-1 weights, AdamW state, 3-tier memory, multi-horizon Bayesian heads, and RL habit/critic buffers), use `make_packed_pbn_agent_kernels` (`pc_nox.models.pbn.runtime`). It partitions dynamic leaves into 6 subsystem-grouped flat per-dtype device buffers (`wm`, `hier`, `ens`, `mh`, `rl`, `ep`) via `FlatPyTreeSpec` and dispatches subsystem-donated (`donate_argnums`) JIT kernels so `act` and `learn_reward` never copy or touch the 38 MB world-model/memory buffers, eliminating ~50–60 ms/step of host PyTree marshalling overhead while preserving exact numerical parity with `pbn_agent_*`:
+
+```python
+from pc_nox.models.pbn import make_packed_pbn_agent_kernels, unpack_pbn_agent_state
+
+kernels, packed = make_packed_pbn_agent_kernels(
+    agent,
+    intero_preference=jnp.array([1.0, 1.0]),
+)
+packed = kernels.reset_episode(packed, episode_id=0)
+packed, action, metrics_vec = kernels.step_online(
+    packed, x_t, action_taken=prev_act, intero_target=intero_t,
+    prev_reward=prev_r, has_prev_reward=(t > 0), key=jr.PRNGKey(100 + t),
+)
+# Unpack anytime for inspection or checkpointing:
+state = unpack_pbn_agent_state(packed)
+```
+
 For lower-level composition of the 3-tier memory hierarchy, native top-down memory decoding, multi-horizon forecasting, and pixel or latent Active Inference planners (see [pbn_agentic_fusions.md](experimental_fusions/pbn_agentic_fusions.md) for all equations and benchmarks):
 
 ```python

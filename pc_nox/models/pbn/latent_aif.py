@@ -961,6 +961,7 @@ class PbnLatentContinuousPlanResult(NamedTuple):
     plan_std: Array
     best_sequence: Array
     best_efe: PbnLatentEFEBreakdown
+    plan_centers: Optional[Array] = None
 
 
 def plan_pbn_latent_continuous_efe(
@@ -984,6 +985,7 @@ def plan_pbn_latent_continuous_efe(
     init_elites: Optional[Array] = None,
     n_centers: int = 1,
     init_centers: Optional[Array] = None,
+    init_centers_valid: Optional[Array] = None,
     cbo_alpha: float = 6.0,
     cbo_drift: float = 0.4,
     cbo_diffusion: float = 0.35,
@@ -1057,7 +1059,7 @@ def plan_pbn_latent_continuous_efe(
     def eval_batch(c_seqs: Array) -> PbnLatentEFEBreakdown:
         return jax.vmap(eval_one)(c_seqs)
 
-    action, mean, std, best_seq, best_efe = _solve_continuous_efe_plan(
+    action, mean, std, best_seq, best_efe, plan_centers = _solve_continuous_efe_plan(
         lambda c_seqs, _k: eval_batch(c_seqs),
         horizon=h_int,
         action_dim=act_dim,
@@ -1079,6 +1081,7 @@ def plan_pbn_latent_continuous_efe(
         init_elites=init_elites,
         n_centers=n_centers,
         init_centers=init_centers,
+        init_centers_valid=init_centers_valid,
         cbo_alpha=cbo_alpha,
         cbo_drift=cbo_drift,
         cbo_diffusion=cbo_diffusion,
@@ -1086,6 +1089,7 @@ def plan_pbn_latent_continuous_efe(
         grad_step_size=grad_step_size,
         grad_clip_norm=grad_clip_norm,
         eval_scalar_fn=(lambda c_seq: eval_one(c_seq).total_efe) if int(grad_refine_steps) > 0 else None,
+        return_centers=True,
         key=key,
     )
     return PbnLatentContinuousPlanResult(
@@ -1094,6 +1098,7 @@ def plan_pbn_latent_continuous_efe(
         plan_std=std,
         best_sequence=best_seq,
         best_efe=best_efe,
+        plan_centers=plan_centers,
     )
 
 

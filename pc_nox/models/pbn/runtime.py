@@ -155,6 +155,8 @@ def _extract_ep(s: PbnAgentState):
         s.episode_id,
         s.has_prev,
         s.steps,
+        s.cont_plan_centers,
+        s.cont_plan_centers_valid,
     )
 
 
@@ -184,6 +186,8 @@ def _assemble_agent_state(wm, hier, ens, mh, rl, ep) -> PbnAgentState:
         episode_id,
         has_prev,
         steps,
+        cont_plan_centers,
+        cont_plan_centers_valid,
     ) = ep
     return PbnAgentState(
         model=model,
@@ -216,6 +220,8 @@ def _assemble_agent_state(wm, hier, ens, mh, rl, ep) -> PbnAgentState:
         episode_id=episode_id,
         has_prev=has_prev,
         steps=steps,
+        cont_plan_centers=cont_plan_centers,
+        cont_plan_centers_valid=cont_plan_centers_valid,
     )
 
 

@@ -469,3 +469,153 @@ def test_agent_mh_cov_mode_and_hybrid_bf16_decoder(mh_cov_mode):
     )
     assert act.dtype == jnp.float32 and jnp.all(jnp.isfinite(act))
     assert jnp.all(jnp.isfinite(m_vec))
+
+
+def test_persistent_warmstart_cbo_centers_multimodal_iters1_and_diversity():
+    """Warm-started multi-center CBO-MPPI must converge at n_iters=1 on a bimodal obstacle and preserve diversity."""
+    from typing import NamedTuple
+    from pc_nox.models.pbn.agentic import _solve_continuous_efe_plan
+
+    class _DummyEFE(NamedTuple):
+        total_efe: jax.Array
+
+    h_int, a_dim, n_c = 5, 1, 4
+
+    def eval_double_well(cands, _k):
+        u = cands[:, :, 0]
+        obstacle = 25.0 * jnp.exp(-18.0 * (u ** 2))
+        left_well = 1.5 * ((u + 0.7) ** 2) + 1.2
+        right_well = 0.8 * ((u - 0.8) ** 2)
+        return _DummyEFE(total_efe=jnp.mean(obstacle + jnp.minimum(left_well, right_well), axis=1))
+
+    step_jit = jax.jit(
+        lambda mean, centers, valid, k: _solve_continuous_efe_plan(
+            eval_double_well,
+            horizon=h_int,
+            action_dim=a_dim,
+            action_low=-1.0,
+            action_high=1.0,
+            n_samples=32,
+            n_elites=8,
+            n_iters=1,
+            init_mean=mean,
+            init_std=0.45,
+            beta_elite=4.0,
+            min_std=0.05,
+            ema_alpha=0.75,
+            noise_beta=1.5,
+            n_centers=n_c,
+            init_centers=centers,
+            init_centers_valid=valid,
+            cbo_alpha=6.0,
+            cbo_drift=0.45,
+            cbo_diffusion=0.30,
+            return_centers=True,
+            key=k,
+        )
+    )
+
+    mean = jnp.zeros((h_int, a_dim), dtype=jnp.float32)
+    centers = jnp.zeros((n_c, h_int, a_dim), dtype=jnp.float32)
+    valid = jnp.asarray(False, dtype=jnp.bool_)
+    key = jr.PRNGKey(404)
+
+    for step_i in range(6):
+        key, k_s = jr.split(key)
+        act, mean, _, _, _, centers = step_jit(mean, centers, valid, k_s)
+        valid = jnp.asarray(True, dtype=jnp.bool_)
+        assert centers.shape == (n_c, h_int, a_dim)
+        assert jnp.all(jnp.isfinite(centers))
+        # Shift forward 1 step just like receding-horizon online MPC
+        mean = jnp.concatenate([mean[1:], mean[-1:]], axis=0)
+        centers = jnp.concatenate([centers[:, 1:, :], centers[:, -1:, :]], axis=1)
+
+    # After 6 online 1-iter steps, slot 0 must avoid the u=0 wall and alternative centers stay diverse
+    assert float(jnp.abs(act[0])) > 0.45
+    dists_to_win = jnp.sqrt(jnp.sum((centers[1:] - centers[0:1]) ** 2, axis=(1, 2)))
+    assert float(jnp.min(dists_to_win)) > 0.15
+
+
+def test_agent_persistent_cbo_centers_packed_chunking_and_checkpoint(tmp_path):
+    """PbnAgent persists, shifts (across commit steps), resets, and checkpoints cont_plan_centers."""
+    from pc_nox.models.pbn import load_pbn_agent_checkpoint, save_pbn_agent_checkpoint
+
+    cfg = PbnAgentConfig(
+        widths=(8, 12),
+        memory_kind="dpc_cgc",
+        enable_3tier=False,
+        action_mode="continuous",
+        action_low=(-1.0, -1.0),
+        action_high=(1.0, 1.0),
+        intero_dim=2,
+        planning_space="observation",
+        efe_horizon=4,
+        efe_cem_samples=12,
+        efe_cem_elites=4,
+        efe_cem_iters=1,
+        efe_n_centers=3,
+        efe_particles=1,
+        efe_mc_dropout=False,
+        efe_blend=0.25,
+        plan_commit_steps=2,
+        replan_surprise_z=100.0,  # guarantee step 2 pops committed chunk
+        enable_multihorizon=False,
+        enable_habit=True,
+        enable_rl=True,
+        rl_value_horizons=(2, 4),
+    )
+    agent = build_pbn_agent(8, config=cfg, key=jr.PRNGKey(51))
+    assert agent.state.cont_plan_centers is not None
+    assert agent.state.cont_plan_centers.shape == (3, 4, 2)
+    assert bool(agent.state.cont_plan_centers_valid) is False
+
+    kernels, packed = make_packed_pbn_agent_kernels(agent, agent.state, distill_habit=False)
+    packed = kernels.reset_episode(packed, episode_id=0)
+
+    x0 = jr.normal(jr.PRNGKey(52), (8,), dtype=jnp.float32) * 0.2
+    a0 = jnp.zeros((2,), dtype=jnp.float32)
+    i0 = jnp.zeros((2,), dtype=jnp.float32)
+
+    # Step 0 with efe_weight=0.0 skips System-2 -> centers remain invalid
+    packed, act, _ = kernels.step_online(
+        packed, x0, action_taken=a0, intero_target=i0, efe_weight=0.0, key=jr.PRNGKey(53)
+    )
+    st0 = unpack_pbn_agent_state(packed)
+    assert bool(st0.cont_plan_centers_valid) is False
+
+    # Step 1 with efe_weight=0.25 runs CBO-MPPI -> centers become valid & non-zero
+    packed, act, m1 = kernels.step_online(
+        packed, x0, action_taken=act, intero_target=i0, efe_weight=0.25, key=jr.PRNGKey(54)
+    )
+    st1 = unpack_pbn_agent_state(packed)
+    assert float(m1[3]) == 1.0  # replan=True
+    assert bool(st1.cont_plan_centers_valid) is True
+    assert float(jnp.max(jnp.abs(st1.cont_plan_centers))) > 0.0
+
+    # Step 2 pops committed chunk -> replan=False AND centers shifted forward 1 step
+    packed, act, m2 = kernels.step_online(
+        packed, x0, action_taken=act, intero_target=i0, efe_weight=0.25, key=jr.PRNGKey(55)
+    )
+    st2 = unpack_pbn_agent_state(packed)
+    assert float(m2[3]) == 0.0  # replan=False (committed pop)
+    assert bool(st2.cont_plan_centers_valid) is True
+    np.testing.assert_allclose(
+        np.asarray(st2.cont_plan_centers[:, :-1, :]),
+        np.asarray(st1.cont_plan_centers[:, 1:, :]),
+        atol=1e-6,
+    )
+
+    # Checkpoint roundtrip preserves cont_plan_centers & validity flag
+    ckpt = save_pbn_agent_checkpoint(agent, st2, path=tmp_path / "cbo_ckpt")
+    loaded = load_pbn_agent_checkpoint(ckpt, key=jr.PRNGKey(51))
+    np.testing.assert_allclose(
+        np.asarray(loaded.state.cont_plan_centers),
+        np.asarray(st2.cont_plan_centers),
+        atol=1e-6,
+    )
+    assert bool(loaded.state.cont_plan_centers_valid) is True
+
+    # Episode reset clears centers validity
+    packed = kernels.reset_episode(packed, episode_id=1)
+    st_rst = unpack_pbn_agent_state(packed)
+    assert bool(st_rst.cont_plan_centers_valid) is False

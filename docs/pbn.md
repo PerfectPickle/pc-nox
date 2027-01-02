@@ -192,7 +192,7 @@ packed, action, metrics_vec = kernels.step_online(
 state = unpack_pbn_agent_state(packed)
 ```
 
-Additional throughput controls on `PbnAgentConfig` include `mh_cov_mode` (`"auto"`, `"sherman_morrison"`, `"low_rank_diag"`, or `"diagonal"` with `mh_cov_rank`) for faster multi-horizon Bayesian updates, `rollout_dtype` (`"float32"` or `"bfloat16"`) for read-only imagination forward passes (keeping Tier-1 learning, SIGReg, 3-tier memory whitening, and EFE reductions in FP32), `plan_commit_steps > 1` for surprise-gated action chunking, and `planning_space="hybrid" | "latent"`.
+Additional throughput controls on `PbnAgentConfig` include `mh_cov_mode` (`"auto"`, `"sherman_morrison"`, `"low_rank_diag"`, or `"diagonal"` with `mh_cov_rank`) for faster multi-horizon Bayesian updates, `rollout_dtype` (`"float32"` or `"bfloat16"`) for read-only imagination forward passes (keeping Tier-1 learning, SIGReg, 3-tier memory whitening, and EFE reductions in FP32), `plan_commit_steps > 1` for surprise-gated action chunking, persistent warm-started multi-center CBO-MPPI (`efe_n_centers > 1`, carrying and shifting `cont_plan_centers` with a diversity floor across timesteps so multimodal planning works cleanly even at `efe_cem_iters=1`), and `planning_space="hybrid" | "latent"`.
 
 For lower-level composition of the 3-tier memory hierarchy, native top-down memory decoding, multi-horizon forecasting, and pixel or latent Active Inference planners (see [pbn_agentic_fusions.md](experimental_fusions/pbn_agentic_fusions.md) for all equations and benchmarks):
 

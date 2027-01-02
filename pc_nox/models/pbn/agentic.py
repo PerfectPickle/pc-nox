@@ -1008,6 +1008,7 @@ def _solve_continuous_efe_plan(
     init_elites: Optional[Array] = None,
     n_centers: int = 1,
     init_centers: Optional[Array] = None,
+    init_centers_valid: Optional[Array] = None,
     cbo_alpha: float = 6.0,
     cbo_drift: float = 0.4,
     cbo_diffusion: float = 0.35,
@@ -1015,8 +1016,9 @@ def _solve_continuous_efe_plan(
     grad_step_size: float = 0.1,
     grad_clip_norm: float = 1.0,
     eval_scalar_fn: Optional[Callable[[Array], Array]] = None,
+    return_centers: bool = False,
     key: PRNGKeyArray,
-) -> Tuple[Array, Array, Array, Array, Any]:
+) -> Tuple[Any, ...]:
     r"""Shared pure-JAX MPPI-iCEM / CBO-MPPI / opt-in GradCEM continuous EFE solver.
 
     Combines:
@@ -1054,22 +1056,33 @@ def _solve_continuous_efe_plan(
     if n_c > 1:
         l_per_c = max(2, int(n_samples) // n_c)
         k_init, k_loop = jr.split(key)
+        c_noise = _sample_colored_antithetic(
+            k_init, n_c - 1, h_int, act_dim, a_rho, antithetic=antithetic
+        )
+        extra_c = jnp.clip(mean[None, :, :] + (1.25 * std[None, :, :]) * c_noise, low, high)
+        fresh_centers = jnp.concatenate([mean[None, :, :], extra_c], axis=0)
         if init_centers is not None and init_centers.shape == (n_c, h_int, act_dim):
-            centers = jnp.clip(jnp.asarray(init_centers, dtype=jnp.float32), low, high)
+            warm_centers = jnp.clip(jnp.asarray(init_centers, dtype=jnp.float32), low, high)
+            if init_centers_valid is not None:
+                centers = jnp.where(
+                    jnp.asarray(init_centers_valid, dtype=jnp.bool_),
+                    warm_centers,
+                    fresh_centers,
+                )
+            else:
+                centers = warm_centers
         else:
-            c_noise = _sample_colored_antithetic(
-                k_init, n_c - 1, h_int, act_dim, a_rho, antithetic=antithetic
-            )
-            extra_c = jnp.clip(mean[None, :, :] + (1.25 * std[None, :, :]) * c_noise, low, high)
-            centers = jnp.concatenate([mean[None, :, :], extra_c], axis=0)
+            centers = fresh_centers
 
         beta_eff = float(beta_elite) if (beta_elite is not None and float(beta_elite) > 0.0) else 4.0
+        std_norm = jnp.sqrt(jnp.sum(std * std) + 1e-8)
+        min_div_dist = 0.35 * std_norm
         iter_keys = jr.split(k_loop, iters)
 
         def _cbo_step(carry, inp):
             cur_centers, cur_std = carry
             iter_idx, it_key = inp
-            ks, ke, kd = jr.split(it_key, 3)
+            ks, ke, kd, kr = jr.split(it_key, 4)
             c_keys = jr.split(ks, n_c)
 
             def _sample_center(c_m, c_k):
@@ -1133,18 +1146,31 @@ def _solve_continuous_efe_plan(
             is_last = iter_idx >= (iters - 1)
             nxt_centers = jnp.where(is_last, cur_centers, cand_centers)
             nxt_std = jnp.where(is_last, cur_std, cand_std)
-            i_star = jnp.argmin(free_e)
-            m_seq = m_loc[i_star]
-            return (nxt_centers, nxt_std), (m_seq, b_seq, b_efe)
 
-        (_, std), (mppi_all, best_seq_all, best_efe_all) = jax.lax.scan(
+            # Persistent warm-start centers for next timestep:
+            # slot 0 = clean undiffused winning basin; slots 1..C-1 = CBO-updated alternative
+            # modes with a diversity floor so centers never degenerate onto slot 0 on unimodal stretches.
+            order = jnp.argsort(free_e)
+            m_seq = m_loc[order[0]]
+            alt_c = cand_centers[order[1:]]
+            d_win = jnp.sqrt(jnp.sum((alt_c - m_seq[None, :, :]) ** 2, axis=(1, 2), keepdims=True) + 1e-8)
+            re_eps = _sample_colored_antithetic(kr, n_c - 1, h_int, act_dim, a_rho, antithetic=antithetic)
+            re_alt = jnp.clip(m_seq[None, :, :] + (0.85 * std[None, :, :]) * re_eps, low, high)
+            alt_kept = jnp.where(d_win < min_div_dist, re_alt, alt_c)
+            persist_c = jnp.concatenate([m_seq[None, :, :], alt_kept], axis=0)
+            return (nxt_centers, nxt_std), (m_seq, b_seq, b_efe, persist_c)
+
+        (_, std), (mppi_all, best_seq_all, best_efe_all, persist_all) = jax.lax.scan(
             _cbo_step, (centers, std), (jnp.arange(iters, dtype=jnp.int32), iter_keys)
         )
         mppi_seq = mppi_all[-1]
         best_seq = best_seq_all[-1]
         best_efe = jax.tree_util.tree_map(lambda a: a[-1], best_efe_all)
+        final_centers = persist_all[-1]
 
         out_act = best_seq[0] if return_mode == "best" else mppi_seq[0]
+        if return_centers:
+            return out_act, mppi_seq, std, best_seq, best_efe, final_centers
         return out_act, mppi_seq, std, best_seq, best_efe
 
     # --- Path B: Single-Center MPPI-iCEM (with Colored Noise, Antithetic, Elite Memory & Opt-In GradCEM) ---
@@ -1233,6 +1259,8 @@ def _solve_continuous_efe_plan(
 
     use_mppi_out = (beta_elite is not None) and (return_mode != "best")
     out_act = jnp.clip(e_mean[0], low, high) if use_mppi_out else best_seq[0]
+    if return_centers:
+        return out_act, mean, std, best_seq, best_efe, None
     return out_act, mean, std, best_seq, best_efe
 
 
@@ -1358,11 +1386,12 @@ def plan_pbn_discrete_efe(
 class PbnContinuousPlanResult(NamedTuple):
     """Output of `plan_pbn_continuous_efe`."""
 
-    action: Array              # (action_dim,) chosen first continuous action
-    plan_mean: Array           # (H, action_dim) converged CEM mean plan
-    plan_std: Array            # (H, action_dim) converged CEM std
-    best_sequence: Array       # (H, action_dim) lowest-EFE continuous sequence
+    action: Array                  # (action_dim,) chosen first continuous action
+    plan_mean: Array               # (H, action_dim) converged CEM mean plan
+    plan_std: Array                # (H, action_dim) converged CEM std
+    best_sequence: Array           # (H, action_dim) lowest-EFE continuous sequence
     best_efe: PbnEFEBreakdown
+    plan_centers: Optional[Array] = None  # (n_centers, H, action_dim) warm-start CBO centers when n_centers > 1
 
 
 def plan_pbn_continuous_efe(
@@ -1389,6 +1418,7 @@ def plan_pbn_continuous_efe(
     init_elites: Optional[Array] = None,
     n_centers: int = 1,
     init_centers: Optional[Array] = None,
+    init_centers_valid: Optional[Array] = None,
     cbo_alpha: float = 6.0,
     cbo_drift: float = 0.4,
     cbo_diffusion: float = 0.35,
@@ -1450,7 +1480,7 @@ def plan_pbn_continuous_efe(
 
         return jax.vmap(eval_one)(c_seqs, p_keys)
 
-    action, mean, std, best_seq, best_efe = _solve_continuous_efe_plan(
+    action, mean, std, best_seq, best_efe, plan_centers = _solve_continuous_efe_plan(
         eval_batch,
         horizon=h_int,
         action_dim=act_dim,
@@ -1472,9 +1502,11 @@ def plan_pbn_continuous_efe(
         init_elites=init_elites,
         n_centers=n_centers,
         init_centers=init_centers,
+        init_centers_valid=init_centers_valid,
         cbo_alpha=cbo_alpha,
         cbo_drift=cbo_drift,
         cbo_diffusion=cbo_diffusion,
+        return_centers=True,
         key=key,
     )
     return PbnContinuousPlanResult(
@@ -1483,6 +1515,7 @@ def plan_pbn_continuous_efe(
         plan_std=std,
         best_sequence=best_seq,
         best_efe=best_efe,
+        plan_centers=plan_centers,
     )
 
 

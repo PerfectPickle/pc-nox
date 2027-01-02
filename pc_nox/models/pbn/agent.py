@@ -327,6 +327,8 @@ class PbnAgentState(eqx.Module):
     episode_id: Array
     has_prev: Array
     steps: Array
+    cont_plan_centers: Optional[Array] = None
+    cont_plan_centers_valid: Optional[Array] = None
 
 
 @dataclass
@@ -696,6 +698,13 @@ def build_pbn_agent(
         if config.action_mode == "continuous"
         else None
     )
+    use_cbo_centers = (config.action_mode == "continuous") and (int(config.efe_n_centers) > 1)
+    cont_plan_centers = (
+        jnp.zeros((int(config.efe_n_centers), int(config.efe_horizon), act_dim), dtype=jnp.float32)
+        if use_cbo_centers
+        else None
+    )
+    cont_plan_centers_valid = jnp.asarray(False, dtype=jnp.bool_) if use_cbo_centers else None
     att_init = _unit_attention_gains(pbn_sys.model) if config.enable_internal_attention else None
 
     h_int = int(config.efe_horizon)
@@ -740,6 +749,8 @@ def build_pbn_agent(
         episode_id=jnp.asarray(0, dtype=jnp.int32),
         has_prev=jnp.asarray(False),
         steps=jnp.asarray(0, dtype=jnp.int32),
+        cont_plan_centers=cont_plan_centers,
+        cont_plan_centers_valid=cont_plan_centers_valid,
     )
 
     meta = {
@@ -803,6 +814,13 @@ def reset_pbn_agent_episode(
         if agent.config.action_mode == "continuous"
         else None
     )
+    use_cbo_centers = (agent.config.action_mode == "continuous") and (int(agent.config.efe_n_centers) > 1)
+    centers_reset = (
+        jnp.zeros((int(agent.config.efe_n_centers), int(agent.config.efe_horizon), agent.action_dim), dtype=jnp.float32)
+        if use_cbo_centers
+        else None
+    )
+    centers_valid_reset = jnp.asarray(False, dtype=jnp.bool_) if use_cbo_centers else None
     td_reset = (
         _init_td_buffer(agent.belief_dim, agent.config.action_mode, agent.action_dim, agent.rl_horizons)
         if state.td_buffer is not None
@@ -815,6 +833,8 @@ def reset_pbn_agent_episode(
             s.td_buffer,
             s.cem_state,
             s.cont_plan_mean,
+            s.cont_plan_centers,
+            s.cont_plan_centers_valid,
             s.committed_plan,
             s.plan_steps_remaining,
             s.last_surprise_z,
@@ -841,6 +861,8 @@ def reset_pbn_agent_episode(
             td_reset,
             cem_reset,
             cont_reset,
+            centers_reset,
+            centers_valid_reset,
             jnp.zeros_like(state.committed_plan),
             jnp.asarray(0, dtype=jnp.int32),
             jnp.asarray(0.0, dtype=jnp.float32),
@@ -1003,6 +1025,8 @@ def pbn_agent_observe(
         episode_id=state.episode_id,
         has_prev=jnp.asarray(True),
         steps=state.steps + jnp.asarray(1, dtype=jnp.int32),
+        cont_plan_centers=state.cont_plan_centers,
+        cont_plan_centers_valid=state.cont_plan_centers_valid,
     )
 
     metrics = {
@@ -1491,6 +1515,24 @@ def pbn_agent_act(
             else:
                 init_m = None
 
+            if st.cont_plan_centers is not None and int(cfg.efe_n_centers) > 1:
+                c_tail = st.cont_plan_centers[:, -1:, :]
+                shifted_c = jnp.concatenate([st.cont_plan_centers[:, 1:, :], c_tail], axis=1)
+                if init_m is not None:
+                    # Anchor slot 0 (winning basin) to habit-blended mean while keeping alternative
+                    # modes (slots 1..C-1) temporally coherent and un-averaged!
+                    init_c = shifted_c.at[0].set(init_m)
+                else:
+                    init_c = shifted_c
+                init_c_valid = (
+                    st.has_prev & st.cont_plan_centers_valid
+                    if st.cont_plan_centers_valid is not None
+                    else st.has_prev
+                )
+            else:
+                init_c = None
+                init_c_valid = None
+
             if cfg.planning_space == "observation":
                 return plan_pbn_continuous_efe(
                     st.model,
@@ -1509,6 +1551,8 @@ def pbn_agent_act(
                     noise_beta=float(cfg.efe_noise_beta),
                     elite_keep_frac=float(cfg.efe_elite_keep_frac),
                     n_centers=int(cfg.efe_n_centers),
+                    init_centers=init_c,
+                    init_centers_valid=init_c_valid,
                     obs_preference=obs_preference,
                     obs_pref_precision=obs_pref_precision,
                     intero_preference=intero_preference,
@@ -1536,6 +1580,8 @@ def pbn_agent_act(
                 noise_beta=float(cfg.efe_noise_beta),
                 elite_keep_frac=float(cfg.efe_elite_keep_frac),
                 n_centers=int(cfg.efe_n_centers),
+                init_centers=init_c,
+                init_centers_valid=init_c_valid,
                 grad_refine_steps=int(cfg.efe_grad_refine_steps),
                 latent_preference=latent_preference,
                 latent_pref_precision=latent_pref_precision,
@@ -1624,10 +1670,22 @@ def pbn_agent_act(
         ctrl = _encode_action_control(action, cfg, agent.action_dim)
         rem_after = min(commit_n - 1, max(h_int - 1, 0))
         next_chunk = jnp.concatenate([plan_c.plan_mean[1:], plan_c.plan_mean[-1:]], axis=0)
+        next_centers = (
+            plan_c.plan_centers
+            if (st.cont_plan_centers is not None and plan_c.plan_centers is not None)
+            else st.cont_plan_centers
+        )
+        next_centers_valid = (
+            jnp.asarray(ran_s2, dtype=jnp.bool_)
+            if st.cont_plan_centers_valid is not None
+            else None
+        )
         next_state = eqx.tree_at(
             lambda s: (
                 s.continuous_habit,
                 s.cont_plan_mean,
+                s.cont_plan_centers,
+                s.cont_plan_centers_valid,
                 s.committed_plan,
                 s.plan_steps_remaining,
                 s.last_phi,
@@ -1641,6 +1699,8 @@ def pbn_agent_act(
             (
                 c_hab,
                 plan_c.plan_mean,
+                next_centers,
+                next_centers_valid,
                 next_chunk,
                 jnp.where(ran_s2, jnp.asarray(rem_after, dtype=jnp.int32), jnp.asarray(0, dtype=jnp.int32)),
                 phi,
@@ -1736,13 +1796,18 @@ def pbn_agent_act(
                 beh_mu = _continuous_action_to_raw_u(action, lo, hi)
             raw_u_exec = _continuous_action_to_raw_u(action, lo, hi)
             ctrl = _encode_action_control(action, cfg, agent.action_dim)
+            shifted_centers_pop = (
+                jnp.concatenate([st.cont_plan_centers[:, 1:, :], st.cont_plan_centers[:, -1:, :]], axis=1)
+                if st.cont_plan_centers is not None
+                else None
+            )
             next_state = eqx.tree_at(
                 lambda s: (
-                    s.continuous_habit, s.committed_plan, s.plan_steps_remaining,
+                    s.continuous_habit, s.cont_plan_centers, s.committed_plan, s.plan_steps_remaining,
                     s.last_phi, s.last_act_for_rl, s.last_v_pred, s.last_beh_mu, s.last_beh_std, s.prev_ctrl,
                 ),
                 st,
-                (c_hab, shifted_plan, rem_next, phi, raw_u_exec, v_cur, beh_mu, beh_std, ctrl),
+                (c_hab, shifted_centers_pop, shifted_plan, rem_next, phi, raw_u_exec, v_cur, beh_mu, beh_std, ctrl),
                 is_leaf=lambda x: x is None,
             )
 
@@ -2027,6 +2092,8 @@ def _agent_extras_dict(state: PbnAgentState) -> Dict[str, Any]:
         "episode_id": state.episode_id,
         "has_prev": state.has_prev,
         "steps": state.steps,
+        "cont_plan_centers": state.cont_plan_centers,
+        "cont_plan_centers_valid": state.cont_plan_centers_valid,
     }
 
 
@@ -2074,9 +2141,17 @@ def load_pbn_agent_checkpoint(
         optim=agent.pbn_system.param_optim,
         key=key,
     )
-    extras = eqx.tree_deserialise_leaves(
-        ckpt_dir / "pbn_agent_extras.eqx", _agent_extras_dict(agent.state)
-    )
+    extras_template = _agent_extras_dict(agent.state)
+    try:
+        extras = eqx.tree_deserialise_leaves(ckpt_dir / "pbn_agent_extras.eqx", extras_template)
+    except (ValueError, RuntimeError):
+        # Backwards-compatible load for legacy checkpoints saved before `cont_plan_centers`
+        legacy_template = {
+            k: v for k, v in extras_template.items() if k not in ("cont_plan_centers", "cont_plan_centers_valid")
+        }
+        extras = eqx.tree_deserialise_leaves(ckpt_dir / "pbn_agent_extras.eqx", legacy_template)
+        extras["cont_plan_centers"] = agent.state.cont_plan_centers
+        extras["cont_plan_centers_valid"] = agent.state.cont_plan_centers_valid
     restored_state = PbnAgentState(
         model=sys_loaded.model,
         wm_opt_state=sys_loaded.opt_state if sys_loaded.opt_state is not None else agent.state.wm_opt_state,

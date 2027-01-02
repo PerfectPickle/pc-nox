@@ -24,15 +24,15 @@ visualisation).
 
 Usage
 -----
-    # Default 1000-episode continuous online PbnAgent (v3/v4 stack):
-    python examples/pbn/carracing_pbn_active_inference.py
+    # Default 1000-episode continuous online PbnAgent (fast warmup + ~55 st/s with autotune):
+    python examples/pbn/carracing_pbn_active_inference.py --xla-autotune --jax-cache-dir ~/.cache/pc_nox_xla
 
-    # Headless run with CBO-MPPI (4 centers) and surprise-gated action chunking:
-    python examples/pbn/carracing_pbn_active_inference.py --efe-n-centers 4 --plan-commit-steps 2 --no-render-eval
+    # Exact 1-step-replan CBO-MPPI (N=32x2, C=2, commit=1):
+    python examples/pbn/carracing_pbn_active_inference.py --efe-cem-candidates 32 --efe-cem-iters 2 --efe-n-centers 2 --plan-commit-steps 1 --no-render-eval
 
     # Fast latent or hybrid planning spaces (or pure RL with --efe-blend 0):
-    python examples/pbn/carracing_pbn_active_inference.py --planning-space hybrid --planning-levels multi_scale --no-render-eval
-    python examples/pbn/carracing_pbn_active_inference.py --planning-space latent --no-render-eval
+    python examples/pbn/carracing_pbn_active_inference.py --planning-space hybrid --rollout-dtype bfloat16 --no-render-eval
+    python examples/pbn/carracing_pbn_active_inference.py --planning-space latent --xla-autotune --no-render-eval
     python examples/pbn/carracing_pbn_active_inference.py --discrete --no-render-eval
 """
 
@@ -672,6 +672,7 @@ def run(args: argparse.Namespace, run_dir: Path) -> None:
         enable_tier1_replay=bool(args.use_tier1_replay),
         replay_mode=str(args.replay_mode),
         replay_every=int(args.replay_every),
+        replay_min_fill=int(args.replay_min_fill),
         replay_lr_scale=float(args.replay_lr_scale),
         auto_refresh_every=int(args.auto_refresh_every),
         control_timing="transition",
@@ -693,7 +694,7 @@ def run(args: argparse.Namespace, run_dir: Path) -> None:
         efe_cem_samples=int(args.efe_cem_candidates),
         efe_cem_elites=max(4, int(args.efe_cem_candidates) // 4),
         efe_cem_iters=int(args.efe_cem_iters),
-        efe_init_std=(0.45, 0.45) if args.continuous else 0.5,
+        efe_init_std=(0.45, float(args.efe_accel_std)) if args.continuous else 0.5,
         efe_particles=eff_efe_particles,
         efe_mc_dropout=use_mc,
         efe_noise_beta=float(args.efe_noise_beta),
@@ -735,7 +736,7 @@ def run(args: argparse.Namespace, run_dir: Path) -> None:
         habit_hidden_dim=int(args.policy_hidden_dim),
         habit_ema_decay=float(args.ema_decay),
         habit_ema_gate_positive=bool(args.ema_gate_positive),
-        habit_kl_ema_coef=max(float(args.kl_ema_coef), 0.15) if args.continuous else float(args.kl_ema_coef),
+        habit_kl_ema_coef=float(args.kl_ema_coef),
         habit_kl_prior_coef=float(args.kl_prior_coef),
         habit_entropy_coef=float(args.cont_entropy_coef if args.continuous else args.entropy_coef),
         habit_init_mean_bias=(0.0, 0.35) if args.continuous else None,
@@ -920,6 +921,20 @@ def run(args: argparse.Namespace, run_dir: Path) -> None:
         )
         return roll.obs_mean
 
+    def _scheduled_efe_weight(ep_idx: int) -> float:
+        if eff_efe_blend <= 0.0:
+            return 0.0
+        early_w = eff_efe_blend if args.efe_blend_early is None else float(args.efe_blend_early)
+        if early_w <= eff_efe_blend:
+            return eff_efe_blend * min(1.0, max(0, ep_idx - 8) / 20.0)
+        if ep_idx <= 8:
+            return 0.0
+        if ep_idx < 20:
+            return early_w * ((ep_idx - 8) / 12.0)
+        dec_end = max(int(args.efe_blend_decay_episodes), 21)
+        t = min(1.0, max(0.0, (ep_idx - 20) / float(dec_end - 20)))
+        return early_w + (eff_efe_blend - early_w) * t
+
     # --- Evaluation Helper (Frozen Memory + Videos & Counterfactuals) --- #
     def evaluate(ep_completed: int, viewer: LiveFrameViewer, eval_env: CarRacingWrapper, cur_packed: PbnPackedAgentState):
         eval_key = jr.PRNGKey(int(args.seed) + 999_999 + int(ep_completed))
@@ -929,7 +944,7 @@ def run(args: argparse.Namespace, run_dir: Path) -> None:
         cont_actions_log: List[np.ndarray] = []
         saved_paths: List[Path] = []
 
-        efe_w_ev = jnp.asarray(eff_efe_blend * min(1.0, max(0, ep_completed - 8) / 20.0), dtype=jnp.float32)
+        efe_w_ev = jnp.asarray(_scheduled_efe_weight(ep_completed), dtype=jnp.float32)
         mh_w_ev = jnp.asarray(float(args.w_mh_shortcut_pixel) * min(1.0, max(0, ep_completed - 15) / 25.0), dtype=jnp.float32)
 
         for idx in range(args.eval_episodes):
@@ -1106,7 +1121,7 @@ def run(args: argparse.Namespace, run_dir: Path) -> None:
                 dtype=jnp.float32,
             )
             prior_raw_u_j = jnp.asarray((0.0, 0.35 * p_frac), dtype=jnp.float32)
-            efe_w_j = jnp.asarray(eff_efe_blend * min(1.0, max(0, ep - 8) / 20.0), dtype=jnp.float32)
+            efe_w_j = jnp.asarray(_scheduled_efe_weight(ep), dtype=jnp.float32)
             mh_w_j = jnp.asarray(float(args.w_mh_shortcut_pixel) * min(1.0, max(0, ep - 15) / 25.0), dtype=jnp.float32)
             wm_active = (args.freeze_wm_after < 0) or (ep < args.freeze_wm_after)
 
@@ -1254,8 +1269,8 @@ def parse_args(argv: Optional[List[str]] = None) -> argparse.Namespace:
                    help="PBN hierarchy levels used for latent/hybrid planning & memory (default: auto)")
     p.add_argument("--rollout-dtype", choices=("float32", "bfloat16"), default="float32",
                    help="Read-only imagination rollout precision (default: float32; 'bfloat16' uses TensorCores)")
-    p.add_argument("--mh-cov-mode", choices=("auto", "sherman_morrison", "low_rank_diag", "diagonal"), default="auto",
-                   help="Multi-horizon Bayesian head covariance mode (default: auto)")
+    p.add_argument("--mh-cov-mode", choices=("auto", "sherman_morrison", "low_rank_diag", "diagonal"), default="low_rank_diag",
+                   help="Multi-horizon Bayesian head covariance mode (default: low_rank_diag)")
     p.add_argument("--mh-cov-rank", type=int, default=16,
                    help="Low-rank Woodbury covariance rank when --mh-cov-mode low_rank_diag (default: 16)")
     p.add_argument("--xla-autotune", action="store_true", default=False,
@@ -1292,6 +1307,8 @@ def parse_args(argv: Optional[List[str]] = None) -> argparse.Namespace:
     p.add_argument("--no-tier1-replay", dest="use_tier1_replay", action="store_false")
     p.add_argument("--replay-mode", choices=("keyframe", "generative_latent"), default="keyframe")
     p.add_argument("--replay-every", type=int, default=16)
+    p.add_argument("--replay-min-fill", type=int, default=4,
+                   help="Minimum replay buffer entries before Tier-1 CLS replay activates (default: 4)")
     p.add_argument("--replay-lr-scale", type=float, default=0.25)
     p.add_argument("--auto-refresh-every", type=int, default=0)
     p.add_argument("--conv-decoder", choices=("conv_upsample", "conv_transpose"), default="conv_upsample")
@@ -1309,6 +1326,12 @@ def parse_args(argv: Optional[List[str]] = None) -> argparse.Namespace:
     p.add_argument("--policy-grad-accum", type=int, default=4)
     p.add_argument("--efe-blend", "--cont-efe-blend", dest="efe_blend", type=float, default=0.25,
                    help="System-2 EFE strength in [0, 1] vs System-1 RL (0=pure RL, 1=pure EFE, default: 0.25)")
+    p.add_argument("--efe-blend-early", type=float, default=None,
+                   help="Optional higher early System-2 EFE strength (ep 20 -> decay_episodes) to accelerate early on-track learning")
+    p.add_argument("--efe-blend-decay-episodes", type=int, default=120,
+                   help="Episode by which --efe-blend-early anneals down to --efe-blend (default: 120)")
+    p.add_argument("--efe-accel-std", type=float, default=0.45,
+                   help="Initial MPPI/CEM std on the continuous accel pedal axis (default: 0.45)")
     p.add_argument("--cont-entropy-coef", type=float, default=0.005)
     p.add_argument("--eval-every", type=int, default=100)
     p.add_argument("--eval-episodes", type=int, default=3)
@@ -1322,8 +1345,8 @@ def parse_args(argv: Optional[List[str]] = None) -> argparse.Namespace:
     p.add_argument("--efe-elite-keep-frac", type=float, default=0.3)
     p.add_argument("--efe-n-centers", type=int, default=1, help="Number of CBO-MPPI centers (1=MPPI-iCEM, >1=CBO-MPPI)")
     p.add_argument("--efe-grad-refine-steps", type=int, default=0, help="Opt-in GradCEM elite gradient steps (latent/hybrid)")
-    p.add_argument("--plan-commit-steps", type=int, default=1,
-                   help="Open-loop action chunk commitment steps before replanning (1=every step, default: 1)")
+    p.add_argument("--plan-commit-steps", type=int, default=2,
+                   help="Open-loop action chunk commitment steps before replanning (1=every step, default: 2)")
     p.add_argument("--replan-surprise-z", type=float, default=2.0)
     p.add_argument("--s2-ood-surprise-z", type=float, default=3.0)
     p.add_argument("--s2-min-trust", type=float, default=0.15)
